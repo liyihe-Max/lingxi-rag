@@ -1,0 +1,16 @@
+# 统一换行，避免跨平台 diff 噪音
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.pdf binary
+*.xlsx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+
+# 中文路径正常显示
+*.md text working-tree-encoding=UTF-8
+*.json text working-tree-encoding=UTF-8
+*.js text working-tree-encoding=UTF-8
+*.jsx text working-tree-encoding=UTF-8
+*.py text working-tree-encoding=UTF-8
