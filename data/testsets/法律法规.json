@@ -1,0 +1,242 @@
+[
+ {
+  "id": "LAW-001",
+  "question": "劳动合同期限为一年以上不满三年的，试用期最长不得超过多久？",
+  "expected_answer": "不得超过二个月。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "第十九条 劳动合同期限一年以上不满三年的，试用期不得超过二个月",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-002",
+  "question": "劳动者在试用期的工资不得低于劳动合同约定工资的百分之多少？",
+  "expected_answer": "不得低于本单位相同岗位最低档工资或者劳动合同约定工资的百分之八十，并不得低于用人单位所在地的最低工资标准。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "第二十条 劳动者在试用期的工资不得低于本单位相同岗位最低档工资或者劳动合同约定工资的百分之八十，并不得低于用人单位所在地的最低工资标准",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-003",
+  "question": "已建立劳动关系但未同时订立书面劳动合同的，应当自用工之日起多长时间内订立书面劳动合同？",
+  "expected_answer": "应当自用工之日起一个月内订立书面劳动合同。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "已建立劳动关系，未同时订立书面劳动合同的，应当自用工之日起一个月内订立书面劳动合同",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-004",
+  "question": "竞业限制的期限最长不得超过几年？",
+  "expected_answer": "不得超过二年。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "竞业限制期限，不得超过二年",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-005",
+  "question": "经营劳务派遣业务的注册资本不得少于多少人民币？",
+  "expected_answer": "不得少于人民币二百万元。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "第五十七条 经营劳务派遣业务应当具备下列条件：（一）注册资本不得少于人民币二百万元",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-006",
+  "question": "非全日制用工劳动者在同一用人单位平均每日和每周工作时间上限分别是多少？",
+  "expected_answer": "一般平均每日工作时间不超过四小时，每周工作时间累计不超过二十四小时。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "第六十八条 非全日制用工，是指以小时计酬为主，劳动者在同一用人单位一般平均每日工作时间不超过四小时，每周工作时间累计不超过二十四小时的用工形式",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-007",
+  "question": "非全日制用工的劳动报酬结算支付周期最长不得超过多少日？",
+  "expected_answer": "最长不得超过十五日。",
+  "target_doc": "中华人民共和国劳动合同法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国劳动合同法.pdf"
+  ],
+  "evidence": "非全日制用工劳动报酬结算支付周期最长不得超过十五日",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-008",
+  "question": "个人信息保护法自哪一天起施行？",
+  "expected_answer": "自2021年11月1日起施行。",
+  "target_doc": "中华人民共和国个人信息保护法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国个人信息保护法.pdf"
+  ],
+  "evidence": "第七十四条 本法自2021 年11 月1 日起施行",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-009",
+  "question": "个人信息处理者能否以个人不同意处理其个人信息为由拒绝提供产品或服务？",
+  "expected_answer": "不得以个人不同意处理其个人信息或者撤回同意为由，拒绝提供产品或者服务。",
+  "target_doc": "中华人民共和国个人信息保护法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国个人信息保护法.pdf"
+  ],
+  "evidence": "第十六条 个人信息处理者不得以个人不同意处理其个人信息或者撤回同意为由，拒绝提供产品或者服务",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-010",
+  "question": "个人信息处理者违法处理个人信息情节严重时，罚款上限是多少？",
+  "expected_answer": "并处五千万元以下或者上一年度营业额百分之五以下罚款。",
+  "target_doc": "中华人民共和国个人信息保护法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国个人信息保护法.pdf"
+  ],
+  "evidence": "情节严重的，由省级以上履行个人信息保护职责的部门责令改正，没收违法所得，并处五千万元以下或者上一年度营业额百分之五以下罚款",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-011",
+  "question": "数据安全法自哪一天起施行？",
+  "expected_answer": "自2021年9月1日起施行。",
+  "target_doc": "中华人民共和国数据安全法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国数据安全法.pdf"
+  ],
+  "evidence": "第五十五条 本法自2021 年9 月1 日起施行",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-012",
+  "question": "数据安全法所称的数据处理包括哪些环节？",
+  "expected_answer": "包括数据的收集、存储、使用、加工、传输、提供、公开等。",
+  "target_doc": "中华人民共和国数据安全法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国数据安全法.pdf"
+  ],
+  "evidence": "数据处理，包括数据的收集、存储、使用、加工、传输、提供、公开等",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-013",
+  "question": "违反国家核心数据管理制度、危害国家主权安全和发展利益的，罚款区间是多少？",
+  "expected_answer": "处二百万元以上一千万元以下罚款。",
+  "target_doc": "中华人民共和国数据安全法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国数据安全法.pdf"
+  ],
+  "evidence": "违反国家核心数据管理制度，危害国家主权、安全和发展利益的，由有关主管部门处二百万元以上一千万元以下罚款",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-014",
+  "question": "关键信息基础设施的运营者应当多久对其网络安全性和风险进行一次检测评估？",
+  "expected_answer": "每年至少进行一次检测评估，并将检测评估情况和改进措施报送相关部门。",
+  "target_doc": "中华人民共和国网络安全法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国网络安全法.pdf"
+  ],
+  "evidence": "第四十条 关键信息基础设施的运营者应当自行或者委托网络安全服务机构对其网络的安全性和可能存在的风险每年至少进行一次检测评估",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-015",
+  "question": "用户不提供真实身份信息时，网络运营者应当如何处理？",
+  "expected_answer": "网络运营者不得为其提供相关服务。",
+  "target_doc": "中华人民共和国网络安全法.pdf",
+  "target_doc_ids": [
+   "中华人民共和国网络安全法.pdf"
+  ],
+  "evidence": "用户不提供真实身份信息的，网络运营者不得为其提供相关服务",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-016",
+  "question": "向人民法院请求保护民事权利的诉讼时效期间是几年？",
+  "expected_answer": "三年。法律另有规定的依照其规定。",
+  "target_doc": "中华人民共和国民法典.pdf",
+  "target_doc_ids": [
+   "中华人民共和国民法典.pdf"
+  ],
+  "evidence": "第一百八十八条 向人民法院请求保护民事权利的诉讼时效期间为三年",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-017",
+  "question": "民法典规定多少周岁以上的自然人为成年人？",
+  "expected_answer": "十八周岁以上的自然人为成年人，不满十八周岁的自然人为未成年人。",
+  "target_doc": "中华人民共和国民法典.pdf",
+  "target_doc_ids": [
+   "中华人民共和国民法典.pdf"
+  ],
+  "evidence": "第十七条 十八周岁以上的自然人为成年人。不满十八周岁的自然人为未成年人",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-018",
+  "question": "租赁合同的租赁期限最长不得超过多少年？",
+  "expected_answer": "不得超过二十年，超过二十年的部分无效。",
+  "target_doc": "中华人民共和国民法典.pdf",
+  "target_doc_ids": [
+   "中华人民共和国民法典.pdf"
+  ],
+  "evidence": "第七百零五条 租赁期限不得超过二十年。超过二十年的，超过部分无效",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-019",
+  "question": "协议离婚中，自婚姻登记机关收到离婚登记申请之日起多少日内任何一方可以撤回申请？",
+  "expected_answer": "三十日内任何一方不愿意离婚的，可以向婚姻登记机关撤回离婚登记申请。",
+  "target_doc": "中华人民共和国民法典.pdf",
+  "target_doc_ids": [
+   "中华人民共和国民法典.pdf"
+  ],
+  "evidence": "第一千零七十七条 自婚姻登记机关收到离婚登记申请之日起三十日内，任何一方不愿意离婚的，可以向婚姻登记机关撤回离婚登记申请",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ },
+ {
+  "id": "LAW-020",
+  "question": "居住权是有偿还是无偿设立？何时设立？",
+  "expected_answer": "居住权无偿设立，但当事人另有约定的除外；设立居住权应当向登记机构申请登记，居住权自登记时设立。",
+  "target_doc": "中华人民共和国民法典.pdf",
+  "target_doc_ids": [
+   "中华人民共和国民法典.pdf"
+  ],
+  "evidence": "第三百六十八条 居住权无偿设立，但是当事人另有约定的除外。设立居住权的，应当向登记机构申请居住权登记。居住权自登记时设立",
+  "category": "法律法规",
+  "type": "single_doc_fact"
+ }
+]

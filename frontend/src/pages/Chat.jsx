@@ -1,0 +1,392 @@
+import React, { useEffect, useRef, useState } from 'react';
+import Icon from '../icons.jsx';
+import { useStore } from '../store.jsx';
+import { catInfo, displayName, refPage, CHAT_DEFAULTS } from '../lib.js';
+import { Modal, Confirm, Field, Markdown, Loading } from '../ui.jsx';
+
+const SUGGESTIONS = [
+  '劳动合同期限一年以上不满三年的，试用期最长多久？',
+  '一家公司能在不同网点各开一个基本户吗？',
+  '个人信息处理者处理个人信息需要满足什么条件？',
+];
+
+function CiteModal({ cite, idx, onClose }) {
+  const page = refPage(cite);
+  return (
+    <Modal title={`引用 [ID:${idx}] · 切片溯源`} onClose={onClose}>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        <span className="badge badge-blue"><Icon name="doc" size={12} />{cite.document_name || cite.document_keyword || '未知文档'}</span>
+        {page != null && <span className="badge badge-amber">第 {page} 页</span>}
+        {cite.similarity != null && <span className="badge badge-gray">相似度 {Number(cite.similarity).toFixed(4)}</span>}
+      </div>
+      <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 10, padding: 14, fontSize: 13.5, lineHeight: 1.8, whiteSpace: 'pre-wrap' }}>
+        {cite.content}
+      </div>
+      <p style={{ fontSize: 12, color: 'var(--text-3)', margin: '10px 0 0' }}>
+        以上为知识库切片原文，回答中的对应论述均可在此溯源核验。
+      </p>
+    </Modal>
+  );
+}
+
+function NewSessionModal({ onClose }) {
+  const { categoryDatasets, createSession, toast } = useStore();
+  const [name, setName] = useState('新会话');
+  const [ids, setIds] = useState(categoryDatasets[0] ? [categoryDatasets[0].id] : []);
+  const [saving, setSaving] = useState(false);
+  const toggleDs = (id) => setIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+  const submit = async () => {
+    setSaving(true);
+    try { await createSession({ name: name.trim() || '新会话', datasetIds: ids }); onClose(); }
+    catch (e) { toast(`创建失败：${e.message}`, 'error'); setSaving(false); }
+  };
+  return (
+    <Modal
+      title="新建会话"
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn btn-primary" disabled={!ids.length || saving} onClick={submit}>
+            {saving ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="plus" size={14} />}创建会话
+          </button>
+        </>
+      }
+    >
+      <Field label="会话名称" required>
+        <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={40} />
+      </Field>
+      <Field label="检索知识库（可多选）" required hint={`默认参数：top_n=${CHAT_DEFAULTS.top_n} · 阈值 ${CHAT_DEFAULTS.similarity_threshold} · 关键词权重 ${CHAT_DEFAULTS.keywords_similarity_weight}（实测最优）`}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 220, overflowY: 'auto' }}>
+          {categoryDatasets.map((d) => (
+            <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', border: `1px solid ${ids.includes(d.id) ? 'var(--primary-border)' : 'var(--border)'}`, background: ids.includes(d.id) ? 'var(--primary-soft)' : 'var(--bg)', borderRadius: 10, cursor: 'pointer', fontSize: 13 }}>
+              <input type="checkbox" className="checkbox" checked={ids.includes(d.id)} onChange={() => toggleDs(d.id)} />
+              <span>{catInfo(d.name)?.icon || '📚'}</span>
+              <span style={{ flex: 1, fontWeight: 600 }}>{displayName(d.name)}</span>
+              <span className="muted" style={{ fontSize: 12 }}>{d.chunk_count ?? 0} 切片</span>
+            </label>
+          ))}
+        </div>
+      </Field>
+    </Modal>
+  );
+}
+
+function SessionSettings({ session, onClose }) {
+  const { categoryDatasets, updateSession, toast } = useStore();
+  const [ids, setIds] = useState(session.dataset_ids || []);
+  const [topN, setTopN] = useState(session.top_n ?? 20);
+  const [threshold, setThreshold] = useState(session.similarity_threshold ?? 0);
+  const [saving, setSaving] = useState(false);
+  const toggleDs = (id) => setIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+  const submit = async () => {
+    setSaving(true);
+    try {
+      await updateSession(session.id, { dataset_ids: ids, top_n: topN, similarity_threshold: threshold });
+      onClose();
+    } catch (e) { toast(`保存失败：${e.message}`, 'error'); setSaving(false); }
+  };
+  return (
+    <Modal
+      title="会话设置"
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn btn-primary" disabled={!ids.length || saving} onClick={submit}>保存</button>
+        </>
+      }
+    >
+      <Field label="检索知识库（可多选）" required hint={!ids.length ? '至少选择一个知识库' : `已选 ${ids.length} 个库，回答将跨库检索`}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
+          {categoryDatasets.map((d) => (
+            <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', border: `1px solid ${ids.includes(d.id) ? 'var(--primary-border)' : 'var(--border)'}`, background: ids.includes(d.id) ? 'var(--primary-soft)' : 'var(--bg)', borderRadius: 10, cursor: 'pointer', fontSize: 13 }}>
+              <input type="checkbox" className="checkbox" checked={ids.includes(d.id)} onChange={() => toggleDs(d.id)} />
+              <span>{catInfo(d.name)?.icon || '📚'}</span>
+              <span style={{ flex: 1, fontWeight: 600 }}>{displayName(d.name)}</span>
+              <span className="muted" style={{ fontSize: 12 }}>{d.chunk_count ?? 0} 切片</span>
+            </label>
+          ))}
+        </div>
+      </Field>
+      <div className="field-row">
+        <Field label="top_n" hint="实测推荐 20">
+          <input className="input" type="number" min={1} max={100} value={topN} onChange={(e) => setTopN(Math.max(1, Math.min(100, Number(e.target.value) || 20)))} />
+        </Field>
+        <Field label={`相似度阈值：${Number(threshold).toFixed(2)}`} hint="实测推荐 0，表示不过滤">
+          <input type="range" min={0} max={1} step={0.05} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} style={{ width: '100%', accentColor: 'var(--primary)' }} aria-label="相似度阈值" />
+        </Field>
+      </div>
+    </Modal>
+  );
+}
+
+function AiMessage({ msg, onCite, onRetry }) {
+  const [panelOpen, setPanelOpen] = useState(false);
+  const refs = msg.refs || [];
+  return (
+    <div className="msg ai">
+      <div className="msg-avatar"><Icon name="logo" size={16} /></div>
+      <div style={{ maxWidth: '78%', minWidth: 0, flex: 1 }}>
+        <div className="msg-bubble" style={{ maxWidth: '100%' }}>
+          {msg.error ? (
+            <div className="notfound-box" style={{ background: 'var(--error-soft)', borderColor: '#fecaca', color: '#991b1b' }}>
+              <Icon name="warn" size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div style={{ flex: 1 }}>
+                <b>请求失败</b>
+                <div style={{ marginTop: 4, fontSize: 12.5 }}>{msg.error}</div>
+                {msg.retryQuestion && (
+                  <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={onRetry}>
+                    <Icon name="refresh" size={13} />点击重试
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : msg.notFound ? (
+            <div className="notfound-box">
+              <Icon name="warn" size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <b>知识库中未找到相关内容</b>
+                <div style={{ marginTop: 4, fontSize: 12.5 }}>
+                  当前所选知识库中没有与该问题匹配的切片。为避免误导，系统不会编造答案。建议：换个问法、在会话设置中扩大知识库范围，或先上传相关文档。
+                </div>
+              </div>
+            </div>
+          ) : msg.content ? (
+            <Markdown text={msg.content} refs={refs} onCite={onCite} streaming={msg.streaming} />
+          ) : (
+            <span className="muted" style={{ fontSize: 13 }}>
+              <Icon name="refresh" size={13} className="spin" style={{ verticalAlign: -2 }} /> 正在检索知识库并生成回答（长答案可能需要 30-60 秒）…
+            </span>
+          )}
+          {!msg.streaming && !msg.error && (
+            <div className="msg-foot">
+              <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
+              <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s</span>
+              {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
+              {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
+            </div>
+          )}
+        </div>
+        {refs.length > 0 && !msg.streaming && (
+          <div className="cite-panel">
+            <button className="cite-panel-head" onClick={() => setPanelOpen((v) => !v)} aria-expanded={panelOpen}>
+              <Icon name="link" size={13} />
+              本次回答引用 {refs.length} 个切片
+              <span style={{ marginLeft: 'auto' }}>{panelOpen ? '收起 ▲' : '展开 ▼'}</span>
+            </button>
+            {panelOpen && refs.map((r, i) => (
+              <div key={r.id || i} className="cite-item" role="button" tabIndex={0} onClick={() => onCite(r, i)} onKeyDown={(e) => { if (e.key === 'Enter') onCite(r, i); }}>
+                <span className="ci-idx">[ID:{i}]</span>
+                <div style={{ minWidth: 0 }}>
+                  <div className="ci-text">{r.content}</div>
+                  <div className="ci-src">{r.document_name || r.document_keyword}{refPage(r) != null ? ` · 第 ${refPage(r)} 页` : ''}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function ChatPage() {
+  const {
+    conn, sessions, activeSessionId, setActiveSessionId, messages, deleteSession,
+    sendMessage, stopGeneration, regenerate, retryMessage, generating, navigate, loadChats,
+  } = useStore();
+  const [input, setInput] = useState('');
+  const [cite, setCite] = useState(null);
+  const [delSession, setDelSession] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [newSession, setNewSession] = useState(false);
+  const [sideMobile, setSideMobile] = useState(false);
+  const scrollRef = useRef(null);
+  const taRef = useRef(null);
+
+  const session = sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
+  const list = session ? messages[session.id] || [] : [];
+  const sessionLabel = session ? displayName(String(session.name || '').replace(/-chat$/, '')) : '智能问答';
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [list, generating]);
+
+  const send = (text) => {
+    const t = (text ?? input).trim();
+    if (!t || !session || generating || conn.status !== 'ok') return;
+    sendMessage(session.id, t);
+    setInput('');
+    if (taRef.current) taRef.current.style.height = 'auto';
+  };
+
+  const onKey = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+
+  if (conn.status !== 'ok') {
+    return (
+      <main className="page">
+        <div className="card">
+          {conn.status === 'checking' ? <Loading text="正在检测后端连接…" /> : (
+            <div className="empty">
+              <div className="empty-icon"><Icon name="warn" size={30} /></div>
+              <h3>后端未连接</h3>
+              <p>问答需要真实后端支持，不会显示模拟回答。请先配置连接。</p>
+              <button className="btn btn-primary" onClick={() => navigate('settings')}>去配置连接</button>
+            </div>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <div className="chat-layout">
+      {sideMobile && <div className="sidebar-mask" style={{ display: 'block' }} onClick={() => setSideMobile(false)} />}
+      <aside className={`chat-side${sideMobile ? ' mobile-open' : ''}`}>
+        <div className="chat-side-head">
+          <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => { setNewSession(true); setSideMobile(false); }}>
+            <Icon name="plus" size={15} />新建会话
+          </button>
+        </div>
+        <div className="session-list">
+          {sessions.length === 0 && (
+            <p className="muted" style={{ fontSize: 12.5, textAlign: 'center', padding: 16 }}>
+              暂无会话<br />
+              <button className="btn-link" onClick={loadChats}>重新加载</button>
+            </p>
+          )}
+          {sessions.map((s) => (
+            <div
+              key={s.id}
+              className={`session-item${session?.id === s.id ? ' active' : ''}`}
+              role="button"
+              tabIndex={0}
+              onClick={() => { setActiveSessionId(s.id); setSideMobile(false); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') setActiveSessionId(s.id); }}
+            >
+              <Icon name="chat" size={14} />
+              <span className="s-name">{s.name}</span>
+              <button className="s-del" onClick={(e) => { e.stopPropagation(); setDelSession(s); }} aria-label={`删除会话 ${s.name}`}>
+                <Icon name="trash" size={13} />
+              </button>
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      <div className="chat-main">
+        <div className="chat-head">
+          <button className="btn btn-ghost btn-icon mobile-menu-btn" onClick={() => setSideMobile(true)} aria-label="会话列表">
+            <Icon name="menu" size={17} />
+          </button>
+          <span className="ch-title">{sessionLabel}</span>
+          {session && (
+            <span className="muted" style={{ fontSize: 12 }}>
+              {(session.dataset_ids || []).length} 个知识库 · top_n {session.top_n ?? 20} · 阈值 {Number(session.similarity_threshold ?? 0).toFixed(2)}
+            </span>
+          )}
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+            {list.some((m) => m.role === 'user') && !generating && (
+              <button className="btn btn-sm" onClick={() => regenerate(session.id)}><Icon name="refresh" size={13} />重新生成</button>
+            )}
+            {session && (
+              <button className="btn btn-sm" onClick={() => setShowSettings(true)}><Icon name="settings" size={13} />会话设置</button>
+            )}
+          </div>
+        </div>
+
+        <div className="chat-scroll" ref={scrollRef}>
+          {list.length === 0 ? (
+            <div className="chat-inner">
+              <div className="chat-hero">
+                <div className="hero-logo"><Icon name="logo" size={30} /></div>
+                <h2>基于您的知识库，有据可查地回答</h2>
+                <p>每个论述都带 [ID:n] 引用角标，点击即可溯源到切片原文 · 检索不到时明确告知，绝不编造</p>
+              </div>
+              <div className="suggest-row" style={{ justifyContent: 'center' }}>
+                {SUGGESTIONS.map((s) => (
+                  <button key={s} className="suggest-chip" onClick={() => send(s)} disabled={!session || generating}>{s}</button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="chat-inner">
+              {list.map((m) =>
+                m.role === 'user' ? (
+                  <div key={m.id} className="msg user">
+                    <div className="msg-avatar">我</div>
+                    <div className="msg-bubble">{m.content}</div>
+                  </div>
+                ) : (
+                  <AiMessage
+                    key={m.id}
+                    msg={m}
+                    onCite={(ref, idx) => setCite({ ref, idx })}
+                    onRetry={() => retryMessage(session.id, m.id)}
+                  />
+                )
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="chat-input-wrap">
+          {list.length > 0 && !generating && (
+            <div className="suggest-row">
+              {SUGGESTIONS.slice(0, 2).map((s) => (
+                <button key={s} className="suggest-chip" onClick={() => send(s)}>{s}</button>
+              ))}
+            </div>
+          )}
+          <div className="chat-input-box">
+            <textarea
+              ref={taRef}
+              rows={2}
+              value={input}
+              placeholder={session ? '输入问题，Enter 发送，Shift+Enter 换行…' : '请先新建会话'}
+              disabled={!session}
+              onChange={(e) => {
+                setInput(e.target.value);
+                e.target.style.height = 'auto';
+                e.target.style.height = Math.min(140, e.target.scrollHeight) + 'px';
+              }}
+              onKeyDown={onKey}
+              aria-label="问题输入框"
+            />
+            <div className="chat-input-actions">
+              <span className="hint">
+                <Icon name="shield" size={12} style={{ verticalAlign: -2 }} /> 回答仅基于所选知识库生成，支持引用溯源
+              </span>
+              {generating ? (
+                <button className="btn btn-danger" onClick={stopGeneration}><Icon name="stop" size={14} />停止生成</button>
+              ) : (
+                <button className="btn btn-primary" onClick={() => send()} disabled={!input.trim() || !session}>
+                  <Icon name="send" size={14} />发送
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {cite && <CiteModal cite={cite.ref} idx={cite.idx} onClose={() => setCite(null)} />}
+      {showSettings && session && <SessionSettings session={session} onClose={() => setShowSettings(false)} />}
+      {newSession && <NewSessionModal onClose={() => setNewSession(false)} />}
+      {delSession && (
+        <Confirm
+          title="删除会话"
+          message={`确定删除会话「${delSession.name}」吗？全部消息记录将被清除，此操作不可恢复。`}
+          onConfirm={() => deleteSession(delSession.id).catch(() => {})}
+          onClose={() => setDelSession(null)}
+        />
+      )}
+    </div>
+  );
+}

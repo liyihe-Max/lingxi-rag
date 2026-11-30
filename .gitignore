@@ -1,0 +1,20 @@
+# 密钥与本地配置（绝不入库）
+backend/.env
+backend/config.json
+*.log
+
+# 依赖与构建产物
+node_modules/
+dist/
+__pycache__/
+*.pyc
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 本地临时文件
+.tmp_*
+*.bundle.mjs

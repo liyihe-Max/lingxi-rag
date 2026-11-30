@@ -1,0 +1,5 @@
+.env
+proxy.log
+__pycache__/
+*.pyc
+config.json
