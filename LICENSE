@@ -1,27 +1,48 @@
-MIT License
+灵犀 RAG（Lingxi RAG）专有许可协议
+Proprietary License — All Rights Reserved
 
-Copyright (c) 2026 liyihe-Max
+版权所有 (c) 2026 liyihe-Max。保留所有权利。
+Copyright (c) 2026 liyihe-Max. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+------------------------------------------------------------------
+一、授权范围
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+未经著作权人事先书面许可，任何个人或组织不得实施下列行为：
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. 商业使用：不得将本软件及其衍生作品（含源代码、前端界面、提示词、
+   评测集与知识库数据）用于任何直接或间接的商业目的，包括但不限于
+   销售、租赁、收费服务、SaaS 对外提供、内部商业系统部署、商业产品
+   集成、投标交付。
+2. 再分发：不得复制、发布、上传、公开传播、镜像、转售本软件或其任何
+   部分，不得以本软件为基础发布衍生作品。
+3. 模型训练：不得将本软件的任何内容（含代码、文档、评测题、知识库
+   文本）用于训练、微调、蒸馏任何机器学习模型或构建训练数据集。
+4. 去除标识：不得删除或隐藏本文件及源代码中的版权声明与作者标识。
 
----
+二、允许的行为
 
-注意：data/datasets/bank-rag-benchmark/ 下的文档与测试案例来自开源项目
-Bank RAG Benchmark，遵循 Creative Commons Attribution 4.0 International
-(CC BY 4.0) 许可，其许可文本见该目录下的 LICENSE 文件。
+1. 著作权人本人可不受限制地使用、修改与部署本软件。
+2. 经著作权人书面授权的第三方，仅在授权书明确列明的范围内使用。
+
+三、免责声明
+
+本软件按"现状"提供，不附带任何明示或默示的担保，包括但不限于对
+适销性、特定用途适用性和不侵权的担保。在任何情况下，著作权人均不
+对因使用本软件而产生的任何索赔、损害或其他责任负责。
+
+四、第三方素材
+
+本仓库内含的第三方文档素材（白皮书、年报、企业制度、银行 FAQ、
+法律法规文本、开源评测集等）版权归其各自权利人所有，不属于本许可
+的授权范围。详见 NOTICE.md。使用前请自行确认来源方的授权条款。
+
+------------------------------------------------------------------
+ENGLISH SUMMARY
+
+This software and all associated files are proprietary. No permission is
+granted to use, copy, modify, merge, publish, distribute, sublicense,
+sell, or train models on any part of this work, except by the copyright
+holder or under a separate written license. All rights reserved.
+
+Third-party documents included in this repository remain the property of
+their respective owners and are NOT covered by this license. See NOTICE.md.
