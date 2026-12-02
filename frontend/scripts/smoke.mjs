@@ -4,7 +4,7 @@ import assert from 'node:assert';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  docStatus, resolveRef, refPage, buildParserConfig, CATEGORY_MAP, CATEGORY_CHAT_IDS,
+  docStatus, resolveRef, refPage, buildParserConfig, PARSERS, defaultParserFor, parserUsesChunkParams,
   CHAT_DEFAULTS, CHUNKER_KEY, shortModel, isLocalModel, BENCHMARK_RUNS,
 } from '../src/lib.js';
 
@@ -33,8 +33,16 @@ assert.equal(refPage({ positions: [] }), null);
 assert.equal(refPage(null), null);
 
 // 3. 常量与建库结构
-assert.equal(Object.keys(CATEGORY_MAP).length, 5);
-assert.equal(Object.keys(CATEGORY_CHAT_IDS).length, 5);
+// 库列表改为从后端实时拉取（原 CATEGORY_MAP / CATEGORY_CHAT_IDS 硬编码已移除）
+assert.equal(PARSERS.length, 5);
+assert.deepEqual(PARSERS.map((p) => p.id), ['general', 'laws', 'manual', 'paper', 'qa']);
+assert.equal(defaultParserFor('企业规章制度'), 'laws');
+assert.equal(defaultParserFor('客服FAQ问答库'), 'qa');
+assert.equal(defaultParserFor('资料库2'), 'general');
+// 结构模板不吃「切片大小/重叠」参数
+assert.ok(parserUsesChunkParams('general'));
+assert.ok(!parserUsesChunkParams('laws'));
+assert.deepEqual(buildParserConfig(128, 0, 'laws'), {});
 assert.deepEqual(CHAT_DEFAULTS, { top_n: 20, similarity_threshold: 0, keywords_similarity_weight: 0.7 });
 const pc = buildParserConfig(128, 0);
 assert.deepEqual(pc[CHUNKER_KEY], { chunk_token_size: 128, overlapped_percent: 0 });
