@@ -88,6 +88,29 @@ def _mask(key: str) -> str:
 
 CFG = _load_config()
 
+# ---- 百炼（DashScope 系）配置：出卷双盲复核 + 扫描件/图片 OCR ----
+# Key 存 proxy/.env 的 DASHSCOPE_API_KEY（不进 config.json 回显、不进公开仓库）。
+# ⚠️ 通道识别（2026-12-02 实测）：sk-sp- 开头是【订阅套餐】Key（Token Plan / Coding Plan），
+# 与按量付费 sk- Key 的 Base URL 不互通，混用报 401。按前缀自动选通道：
+#   sk-sp- → Token Plan：token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+#            （实测本 Key 在该通道鉴权通过；Coding Plan 通道 401）
+#   sk-    → 按量付费：dashscope.aliyuncs.com/compatible-mode/v1
+# 模型也随通道不同：Token Plan 实测可用 qwen3.7-plus（文本+视觉，独立于出题的
+# DeepSeek 家族，满足双盲复核"不同家族"要求）；按量付费通道用 qwen-plus / qwen-vl-ocr。
+# 套餐限制：Token Plan 无专用 OCR 模型（qwen-vl-ocr 不在列表），扫描件/图片 GT
+# 由 qwen3.7-plus 视觉通路逐页读字替代（实测整字读出无误）。
+def _bailian_cfg() -> dict:
+    key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+    if key.startswith("sk-sp-"):
+        return {"key": key,
+                "base": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                "review_model": "qwen3.7-plus", "ocr_model": "qwen3.7-plus", "plan": "token-plan"}
+    return {"key": key,
+            "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "review_model": "qwen-plus", "ocr_model": "qwen-vl-ocr", "plan": "pay-as-you-go"}
+
+BAILIAN = _bailian_cfg()
+
 # 允许的前端源（bolt dev server）
 ALLOWED_ORIGINS = os.environ.get(
     "ALLOWED_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173"
@@ -145,6 +168,50 @@ def _client(base_url: str | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url=base_url or CFG["base_url"], timeout=_timeout, trust_env=False
     )
+
+
+# ---- 百炼 chat 调用（OpenAI 兼容协议）----
+# 与 _client 相同 trust_env=False：外网请求也不走本机工具代理（间歇 502 的坑）。
+async def _bailian_chat(messages: list, model: str | None = None,
+                        max_tokens: int = 2048, temperature: float = 0.0,
+                        timeout: float = 180.0) -> str:
+    """调百炼 chat completions，返回文本内容。失败抛 RuntimeError（带 HTTP 状态与响应片段）。
+    enable_thinking=False：qwen3.7-plus 默认带思考（实测 2 字回复烧 19 个思考 token），
+    复核/OCR 只要结论不要过程，关掉省额度；网关不认该参数时自动去掉重试一次。"""
+    if not BAILIAN["key"]:
+        raise RuntimeError("百炼 API Key 未配置（proxy/.env 的 DASHSCOPE_API_KEY）")
+    body = {"model": model or BAILIAN["review_model"], "messages": messages,
+            "max_tokens": max_tokens, "temperature": temperature,
+            "enable_thinking": False}
+    async with httpx.AsyncClient(base_url=BAILIAN["base"], trust_env=False,
+                                 timeout=httpx.Timeout(timeout, connect=15.0)) as c:
+        for attempt in (0, 1):
+            r = await c.post("/chat/completions", json=body,
+                             headers={"Authorization": f"Bearer {BAILIAN['key']}"})
+            if r.status_code == 400 and attempt == 0 and "enable_thinking" in r.text:
+                body.pop("enable_thinking", None)
+                continue
+            break
+        if r.status_code != 200:
+            raise RuntimeError(f"百炼 {body['model']} HTTP {r.status_code}: {r.text[:200]}")
+        d = r.json()
+        return ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+
+def _bailian_json(raw: str):
+    """容错解析模型输出的 JSON（剥 markdown 代码块 / 前后杂文）。失败返回 None。"""
+    s = str(raw or "").strip()
+    if s.startswith("```"):
+        s = s.split("```")[1] if "```" in s[3:] else s[3:]
+        s = s.replace("json\n", "", 1).strip()
+    for lo, hi in (("{", "}"), ("[", "]")):
+        a, b = s.find(lo), s.rfind(hi)
+        if a >= 0 and b > a:
+            try:
+                return json.loads(s[a:b + 1])
+            except Exception:
+                continue
+    return None
 
 
 @app.get("/rag/health")
@@ -337,6 +404,118 @@ def _verify_item(it: dict, passages: list) -> dict:
     return it
 
 
+# ---- 扫描件/图片 GT：百炼视觉 OCR（2026-12-02）----
+# 扫描版 PDF（无文字层）与图片文件，本地提取器读不出字。走百炼视觉模型逐页读字：
+#   按量付费通道 → qwen-vl-ocr（专用 OCR，表格→HTML、公式→LaTeX）
+#   Token Plan 套餐 → qwen3.7-plus 视觉通路（套餐无专用 OCR 模型，实测整字读出无误）
+# ⚠️ OCR 与 pdfplumber 毛病相反：OCR 顺序对但可能"编字"（幻觉），故 OCR 文本只作
+# GT 参考（出卷素材/体检裁判），前端体检对 ocr 来源的判定会注明"OCR 识别，非逐字铁证"。
+_OCR_MAX_PAGES = 20   # 单次最多 OCR 页数（套餐按请求计额度，防大 PDF 烧穿）
+_OCR_PROMPT = ("逐字读出这一页里的全部文字内容，保持原有阅读顺序；"
+               "表格用文本行表示（每行单元格用空格分隔）；公式尽量写成 LaTeX。"
+               "只输出读到的内容本身，不要任何解释、不要编造看不清的字（看不清用[?]标记）。")
+
+async def _ocr_image_bytes(png: bytes, mime: str = "image/png") -> str:
+    import base64
+    content = [
+        {"type": "image_url", "image_url": {"url": f"data:{mime};base64," + base64.b64encode(png).decode()}},
+        {"type": "text", "text": _OCR_PROMPT},
+    ]
+    return await _bailian_chat([{"role": "user", "content": content}],
+                               model=BAILIAN["ocr_model"], max_tokens=4096, timeout=240.0)
+
+async def _ocr_source_text(data: bytes, filename: str) -> str:
+    """扫描件 PDF / 图片 → 逐页 OCR 文本。页数超上限时截断并在文末注明。"""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff", ".tif"):
+        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
+        return await _ocr_image_bytes(data, mime)
+    # 扫描 PDF：pymupdf 渲染逐页 PNG（仅渲染用途，文字提取主路仍是 pdfplumber）
+    import pymupdf
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    try:
+        n = min(len(doc), _OCR_MAX_PAGES)
+        parts = []
+        for i in range(n):
+            pix = doc[i].get_pixmap(matrix=pymupdf.Matrix(2, 2))
+            t = await _ocr_image_bytes(pix.tobytes("png"))
+            if t.strip():
+                parts.append(t.strip())
+        text = "\n\n".join(parts)
+        if len(doc) > n:
+            text += f"\n\n[注：仅 OCR 前 {n} 页 / 共 {len(doc)} 页]"
+        return text
+    finally:
+        doc.close()
+
+
+# ---- 双盲复核（VietMed-MCQ 口径，arXiv 2601.03792）----
+# 出题模型（RAGFlow 侧 DeepSeek）自己出的题自己说了算不算数：字符串校验只能证明
+# "没抄错"，证明不了"题目可答且答案唯一正确"。故让【另一家族】的百炼模型
+# 遮住标准答案、只给题目+原文重答一遍，两答案一致才收；不一致重出（有限次数）。
+_BLIND_ROUNDS = 2          # 初始出题 + 最多 2 轮重出
+_BLIND_CONCURRENCY = 4     # 并发复核数（套餐限流保护）
+
+_BLIND_PROMPT = (
+    "你是阅卷复核员。下面给你一道题和它的依据原文（原文是唯一信息来源）。\n"
+    "请只依据原文回答这道题，答案要完整、自包含（含数字与单位）。\n"
+    "若原文不足以回答，answer 填 \"无法回答\"。\n"
+    "只输出 JSON 对象：{\"answer\": \"...\"}，不要解释。\n\n"
+    "【题目】{q}\n\n【依据原文】\n{src}"
+)
+
+_JUDGE_PROMPT = (
+    "判断两个答案对同一道题是否【实质一致】：核心事实、数字、单位、条件都相同即一致，"
+    "措辞/详略/语序差异不影响；数字不同、条件不同、一方无法回答则不一致。\n"
+    "只输出 JSON 对象：{\"same\": true 或 false}。\n\n"
+    "【题目】{q}\n【答案A】{a}\n【答案B】{b}"
+)
+
+async def _blind_review_one(it: dict, passages: list, sem: asyncio.Semaphore) -> dict:
+    """单题双盲复核：遮答案重答 → 一致性判定。就地写 review 字段。
+    review: {status: 'pass'|'fail'|'error', blind_answer, reason?}"""
+    src = next((p["text"] for p in passages if p["doc"] == it.get("target_doc")), "")
+    if not src.strip():
+        it["review"] = {"status": "error", "reason": "找不到该题目标文档的出题素材"}
+        return it
+    async with sem:
+        try:
+            raw = await _bailian_chat(
+                [{"role": "user", "content": _BLIND_PROMPT.replace("{q}", it["question"]).replace("{src}", src[:12000])}],
+                max_tokens=1024)
+            d = _bailian_json(raw)
+            blind = str((d or {}).get("answer") or "").strip()
+            if not blind:
+                it["review"] = {"status": "error", "reason": "复核模型未返回合法答案"}
+                return it
+            raw2 = await _bailian_chat(
+                [{"role": "user", "content": _JUDGE_PROMPT.replace("{q}", it["question"])
+                    .replace("{a}", it["expected_answer"]).replace("{b}", blind)}],
+                max_tokens=256)
+            d2 = _bailian_json(raw2)
+            same = bool((d2 or {}).get("same"))
+            it["review"] = {"status": "pass" if same else "fail", "blind_answer": blind[:300]}
+            if not same:
+                it["review"]["reason"] = "双盲重答与标准答案不一致"
+        except Exception as ex:
+            it["review"] = {"status": "error", "reason": str(ex)[:200]}
+    return it
+
+
+async def _blind_review(items: list, passages: list, job: dict) -> tuple[list, list]:
+    """批量双盲复核。fail 的题剔除（由调用方决定是否重出）；error 的题保留但标记
+    （百炼故障不该把整卷废掉——诚实降级，前端可见"未复核"）。返回 (kept, dropped)。"""
+    if not BAILIAN["key"]:
+        for it in items:
+            it["review"] = {"status": "error", "reason": "百炼 Key 未配置，未复核"}
+        return items, []
+    sem = asyncio.Semaphore(_BLIND_CONCURRENCY)
+    await asyncio.gather(*(_blind_review_one(it, passages, sem) for it in items))
+    kept = [it for it in items if it.get("review", {}).get("status") != "fail"]
+    dropped = [it for it in items if it.get("review", {}).get("status") == "fail"]
+    return kept, dropped
+
+
 async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix: str):
     """单题型出题：调 chat 模型 → 容错解析 JSON 数组。返回 (items, error)。"""
     prompt = _QTYPE_PROMPTS[qtype].format(n=n) + _QTYPE_COMMON + f"文档原文：\n{material}"
@@ -522,6 +701,8 @@ async def gen_testset_status(job_id: str = ""):
         "items": job.get("items") or [], "count": len(job.get("items") or []),
         "errors": job.get("errors") or [], "error": job.get("error"),
         "category": job.get("category") or "",
+        "reviewing": job.get("reviewing"),   # 正在双盲复核的题型（null=无）
+        "blindReview": bool(BAILIAN["key"]), # 本卷是否带双盲复核
     }
 
 
@@ -571,23 +752,47 @@ async def _gen_testset_core(body: dict, job: dict):
                     docs = [d for d in docs if d.get("name") in doc_names]
                 if not docs:
                     raise RuntimeError("该知识库没有可用文档")
-                # 每份文档取前若干切片作为出题素材，控制总量避免超长上下文。
-                # 含推理题时取更多切片（30个/12000字），保证单文档内多处信息可被综合。
+                # 🔴 取样源独立于被测库切片（2026-12-02 改造，用户质疑"基于解析结果出卷
+                # 测不出解析问题"后拍板）：素材改走【源文件提取】（与体检的源文件裁判
+                # 同一套 _extract_text），绝不喂 RAGFlow 的切法——否则解析丢的内容
+                # 根本进不了考卷，体检永远"全对"，等于自己给自己出题自己批。
+                # 参照 ragas generate_with_langchain_docs（自己读原始文档）口径。
+                # 源文件提取失败/扫描件无 OCR 时【显式报错跳过】，不悄悄退回切片。
+                # 含推理题时每篇取更多字（12000），保证单文档内多处信息可被综合。
                 need_reason = "reasoning" in qtypes
-                per_chunks = 30 if need_reason else 12
                 per_chars = 12000 if need_reason else 4000
+                skipped_docs = []
                 for d in docs[:10]:
-                    r = await c.get(
-                        f"/api/v1/datasets/{ds_id}/documents/{d['id']}/chunks",
-                        params={"page": 1, "page_size": per_chunks},
-                        headers=headers, timeout=30.0,
-                    )
-                    if r.status_code != 200:
+                    name = d.get("name") or "未命名文档"
+                    try:
+                        r = await c.get(f"/api/v1/datasets/{ds_id}/documents/{d['id']}",
+                                        headers=headers, timeout=120.0, follow_redirects=True)
+                        if r.status_code != 200:
+                            skipped_docs.append(f"{name}（源文件下载 HTTP {r.status_code}）")
+                            continue
+                        out = _extract_text(r.content, name)
+                    except ValueError as ve:
+                        skipped_docs.append(f"{name}（{ve}）")
                         continue
-                    chunks = (r.json().get("data") or {}).get("chunks") or []
-                    text = "\n".join(str(x.get("content") or "") for x in chunks)[:per_chars]
+                    except Exception as ex:
+                        skipped_docs.append(f"{name}（源文件提取失败: {ex}）")
+                        continue
+                    text = out.get("text") or ""
+                    if not text.strip() and (out.get("scanned") or out.get("image")):
+                        # 扫描件/图片：走百炼视觉 OCR 拿 GT（Key 未配则跳过并说明）
+                        try:
+                            text = await _ocr_source_text(r.content, name)
+                        except Exception as ex:
+                            skipped_docs.append(f"{name}（扫描件/图片 OCR 失败: {ex}）")
+                            continue
                     if text.strip():
-                        passages.append({"doc": d.get("name") or "未命名文档", "text": text})
+                        passages.append({"doc": name, "text": text[:per_chars]})
+                    else:
+                        skipped_docs.append(f"{name}（源文件无文字内容）")
+                if skipped_docs:
+                    job["errors"] = list(job.get("errors") or []) + [
+                        "以下文档未参与出题（取样源=源文件，不退回库切片）：" + "；".join(skipped_docs)]
+                    _save_job(job)
     except Exception as ex:
         raise RuntimeError(f"读取文档失败: {ex}")
 
@@ -601,28 +806,60 @@ async def _gen_testset_core(body: dict, job: dict):
     material_long = "\n\n".join(f"【文档#{i + 1}：{p['doc']}】\n{p['text']}" for i, p in enumerate(passages))[:60000]
     prefix = {"fact": "F", "paraphrase": "P", "reasoning": "R"}
     items, errors = [], []
+    # 双盲复核可关（body.blind_review=false，兼容旧测试脚本）；默认开。
+    do_blind = body.get("blind_review", True) is not False and bool(BAILIAN["key"])
     async with _client(base) as c:
         for qt in qtypes:
             if job.get("status") == "cancelled":
                 break  # 用户已取消：不再出后续题型
             mat = material_long if qt == "reasoning" else material_std
-            got, err = await _gen_one_type(c, headers, qt, quota[qt], mat, prefix[qt])
-            if job.get("status") == "cancelled":
-                break
-            if err:
-                errors.append(err)
-            for it in got:
-                it = _verify_item(it, passages)
-                td = it["target_doc"]
-                items.append({
-                    **it,
-                    "target_doc": td,
-                    "target_doc_ids": [td] if td else [],
-                    "category": str(body.get("category") or ""),
-                })
-            n_bad = sum(1 for x in items if not x.get("evidence_verified"))
+            need = quota[qt]
+            accepted = []
+            seq = 0
+            dropped_total = 0
+            for rnd in range(_BLIND_ROUNDS if do_blind else 1):
+                if job.get("status") == "cancelled":
+                    break
+                got, err = await _gen_one_type(c, headers, qt, need, mat, prefix[qt])
+                if err:
+                    errors.append(err)
+                batch = []
+                for it in got:
+                    it = _verify_item(it, passages)
+                    td = it["target_doc"]
+                    batch.append({
+                        **it,
+                        "target_doc": td,
+                        "target_doc_ids": [td] if td else [],
+                        "category": str(body.get("category") or ""),
+                    })
+                if do_blind and batch:
+                    job["reviewing"] = qt   # 前端进度可见"复核中"
+                    _save_job(job)
+                    kept, dropped = await _blind_review(batch, passages, job)
+                    job["reviewing"] = None
+                    dropped_total += len(dropped)
+                    if dropped:
+                        errors.append(f"{qt} 第{rnd + 1}轮：{len(dropped)} 题双盲复核不一致，已剔除"
+                                      + ("并重出" if rnd + 1 < _BLIND_ROUNDS and len(accepted) + len(kept) < quota[qt] else ""))
+                    batch = kept
+                # 编号在收题时统一重排（重出轮次接续，不留空洞）
+                for it in batch:
+                    seq += 1
+                    it["id"] = f"{prefix[qt]}-{seq:03d}"
+                    accepted.append(it)
+                need = quota[qt] - len(accepted)
+                if need <= 0 or not got:
+                    break   # 配额已满 / 出题模型这轮没产出（再重试大概率同样失败）
+            items.extend(accepted[:quota[qt]])
+            if do_blind and len(accepted) < quota[qt]:
+                errors.append(f"{qt}：双盲复核后仅收 {len(accepted)}/{quota[qt]} 题（重出 {_BLIND_ROUNDS} 轮仍未满额）")
+            n_bad = sum(1 for x in accepted if not x.get("evidence_verified"))
             if n_bad:
                 errors.append(f"{qt}：{n_bad} 题的 evidence 未能逐字命中出题素材（已标记，建议人工复核或重出）")
+            n_rev_err = sum(1 for x in accepted if x.get("review", {}).get("status") == "error")
+            if n_rev_err:
+                errors.append(f"{qt}：{n_rev_err} 题未能完成双盲复核（百炼调用失败，已保留并标记，建议人工抽查）")
             # 每完成一个题型立即落盘：刷新后前端能拿到已生成的部分
             if job.get("status") == "cancelled":
                 break
@@ -728,8 +965,25 @@ async def doc_text(dataset_id: str = "", document_id: str = "", filename: str = 
         except Exception:
             cached = None
     if cached is not None and not locate.strip():
-        return {"ok": True, "text": cached["text"], "chars": len(cached["text"]),
-                "scanned": cached.get("scanned", False), "image": cached.get("image", False), "cached": True}
+        c_text, c_ocr, c_ocr_err = cached["text"], False, None
+        # 扫描件/图片且本地无字：优先用 OCR 缓存（.ocr.json），来源标记 ocr=true
+        if not str(c_text).strip() and (cached.get("scanned") or cached.get("image")):
+            ocr_p = os.path.join(DOC_TEXT_DIR, f"{ds_id}_{doc_id}.ocr.json")
+            if os.path.exists(ocr_p):
+                try:
+                    oc = json.load(open(ocr_p, encoding="utf-8"))
+                    if str(oc.get("text") or "").strip():
+                        c_text, c_ocr = oc["text"], True
+                except Exception:
+                    pass
+            if not c_ocr and not BAILIAN["key"]:
+                c_ocr_err = "百炼 Key 未配置，扫描件/图片无法 OCR"
+        r = {"ok": True, "text": c_text, "chars": len(c_text),
+             "scanned": cached.get("scanned", False), "image": cached.get("image", False),
+             "ocr": c_ocr, "cached": True}
+        if c_ocr_err:
+            r["ocr_error"] = c_ocr_err
+        return r
     if not CFG["api_key"]:
         return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=500)
     headers = {"Authorization": f"Bearer {CFG['api_key']}"}
@@ -758,11 +1012,40 @@ async def doc_text(dataset_id: str = "", document_id: str = "", filename: str = 
         except ValueError as ve:
             return JSONResponse({"ok": False, "error": str(ve)}, status_code=415)
         text = out["text"]
+        ocr_used, ocr_error = False, None
+        # 扫描件/图片：本地读不出字 → 百炼视觉 OCR 拿 GT（2026-12-02）。
+        # OCR 文本单独缓存（.ocr.json），不污染本地提取缓存——OCR 可能编字，
+        # 来源必须可区分：ocr=true 时前端注明"OCR 识别参考，非逐字铁证"。
+        if not text.strip() and (out.get("scanned") or out.get("image")) and BAILIAN["key"]:
+            ocr_p = os.path.join(DOC_TEXT_DIR, f"{ds_id}_{doc_id}.ocr.json")
+            oc = None
+            if os.path.exists(ocr_p):
+                try:
+                    oc = json.load(open(ocr_p, encoding="utf-8"))
+                except Exception:
+                    oc = None
+            if oc and str(oc.get("text") or "").strip():
+                text, ocr_used = oc["text"], True
+            else:
+                try:
+                    text = await _ocr_source_text(data, fname)
+                    ocr_used = bool(text.strip())
+                    if ocr_used:
+                        try:
+                            json.dump({"text": text, "model": BAILIAN["ocr_model"]},
+                                      open(ocr_p, "w", encoding="utf-8"), ensure_ascii=False)
+                        except Exception:
+                            pass
+                except Exception as ex:
+                    ocr_error = str(ex)[:200]   # OCR 失败不阻断：仍返回 scanned/image 标记
         result = {"ok": True, "text": text, "chars": len(text),
-                  "scanned": out.get("scanned", False), "image": out.get("image", False), "cached": False}
-        if text.strip() or out.get("scanned") or out.get("image"):
+                  "scanned": out.get("scanned", False), "image": out.get("image", False),
+                  "ocr": ocr_used, "cached": False}
+        if ocr_error:
+            result["ocr_error"] = ocr_error
+        if (text.strip() and not ocr_used) or out.get("scanned") or out.get("image"):
             try:
-                json.dump({"text": text, "scanned": out.get("scanned", False), "image": out.get("image", False)},
+                json.dump({"text": out["text"], "scanned": out.get("scanned", False), "image": out.get("image", False)},
                           open(cache_p, "w", encoding="utf-8"), ensure_ascii=False)
             except Exception:
                 pass

@@ -272,10 +272,22 @@ export function suggestParser(filename, dsName, probe = null) {
   const byCat = defaultParserFor(dsName);
   const catLabel = parserLabel(byCat);
   if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'tif', 'tiff'].includes(ext)) {
-    return { id: 'general', reason: '图片文件：文字需 OCR 识别', warn: '引擎当前模板不含 OCR，图片内容可能读不进来；建议转成带文字层的 PDF 或文本后再传' };
+    // probe.ocr=true：代理已用百炼视觉模型读出文字（2026-12-02），内容信号可用
+    if (probe?.ocr && probe?.text) {
+      const sig = contentParserSignal(probe.text);
+      if (sig) return { ...sig, reason: sig.reason + '（图片经 OCR 识别）' };
+      return { id: 'general', reason: '图片经 OCR 识别出文字，按固定切片解析', warn: 'OCR 识别可能有误差，入库后建议抽查切片内容' };
+    }
+    return { id: 'general', reason: '图片文件：文字需 OCR 识别', warn: '引擎当前模板不含 OCR，图片内容可能读不进来；配置百炼 Key 后代理可自动 OCR，或转成文本后再传' };
   }
   if (ext === 'pdf' && (probe?.scanned || (probe && !probe.image && !(probe.chars > 0)))) {
-    return { id: 'general', reason: '扫描版 PDF：无文字层', warn: '提取不到文字层，普通解析读进来是空的；需带 OCR 的解析器（引擎侧待接入），或先转成文字版 PDF' };
+    // 扫描 PDF 但代理已 OCR 出文字：按 OCR 文本的内容信号推荐（注明 OCR 来源）
+    if (probe?.ocr && probe?.text) {
+      const sig = contentParserSignal(probe.text);
+      if (sig) return { ...sig, reason: sig.reason + '（扫描件经 OCR 识别）', warn: 'OCR 识别可能有误差，入库后建议抽查切片内容' };
+      return { id: 'general', reason: '扫描件经 OCR 识别出文字，按固定切片解析', warn: 'OCR 识别可能有误差，入库后建议抽查切片内容' };
+    }
+    return { id: 'general', reason: '扫描版 PDF：无文字层', warn: '提取不到文字层，普通解析读进来是空的；配置百炼 Key 后代理可自动逐页 OCR，或先转成文字版 PDF' };
   }
   // 内容信号优先：正文里有明确结构就按结构选，库名只作兜底（治《劳动合同法》进问答库这类误判）
   const structural = ['pdf', 'txt', 'md', 'markdown', 'docx', 'doc', 'html', 'htm'];

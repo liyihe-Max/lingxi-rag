@@ -86,7 +86,7 @@ export function StoreProvider({ children }) {
       let sug;
       try {
         const t = await api.docText(ds.id, p.doc.id, p.name);
-        sug = suggestParser(p.name, ds.name, { scanned: !!t?.scanned, image: !!t?.image, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' });
+        sug = suggestParser(p.name, ds.name, { scanned: !!t?.scanned, image: !!t?.image, ocr: !!t?.ocr, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' });
       } catch {
         sug = { ...p.sug, reason: p.sug.reason + '（源文本探测失败，按库名推荐）' };
       }
@@ -938,8 +938,8 @@ export function StoreProvider({ children }) {
           toast(`出题失败：${nj.error}`, 'error');
           break;
         }
-        // running：更新进度（已完成题型 + 已生成题数）
-        const nj = { ...j, doneTypes: r.doneTypes || [], count: r.count || 0 };
+        // running：更新进度（已完成题型 + 已生成题数 + 正在双盲复核的题型）
+        const nj = { ...j, doneTypes: r.doneTypes || [], count: r.count || 0, reviewing: r.reviewing || null };
         setGenJob(nj); persistGenJob(nj);
         await new Promise((res) => setTimeout(res, 4000));
       }

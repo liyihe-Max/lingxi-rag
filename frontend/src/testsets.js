@@ -80,7 +80,7 @@ export function normalizeTestset(arr, fallbackCat = '') {
     const a = String(it.expected_answer ?? it.answer ?? '').trim();
     if (!q || !a) { skipped.push(i + 1); return; }
     const td = String(it.target_doc || '').trim();
-    items.push({
+    const row = {
       id: String(it.id || `Q-${String(items.length + 1).padStart(3, '0')}`),
       question: q,
       expected_answer: a,
@@ -90,7 +90,17 @@ export function normalizeTestset(arr, fallbackCat = '') {
       evidence: String(it.evidence || '').trim(),
       category: String(it.category || fallbackCat || ''),
       type: String(it.type || 'custom_fact'),
-    });
+    };
+    // 出卷质检/双盲复核结果随卷保存（2026-12-02）：考卷可信度可追溯。
+    // review.status: pass=另一模型遮答案重答一致 / error=未能复核（人工抽查）
+    if (typeof it.evidence_verified === 'boolean') {
+      row.evidence_verified = it.evidence_verified;
+      row.evidence_hit_ratio = it.evidence_hit_ratio ?? null;
+    }
+    if (it.review && typeof it.review === 'object') {
+      row.review = { status: String(it.review.status || ''), reason: it.review.reason || undefined };
+    }
+    items.push(row);
   });
   if (!items.length) return { ok: false, error: '没有一道题包含 question 与 expected_answer' };
   return { ok: true, items, skipped };

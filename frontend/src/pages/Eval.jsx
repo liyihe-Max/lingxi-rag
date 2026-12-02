@@ -95,6 +95,15 @@ function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
                 <span className="ev-q-id">{it.id || `Q-${i + 1}`}</span>
                 <span className={`badge ${m.badge}`} title={m.desc}>{m.label}</span>
+                {it.review?.status === 'pass' && (
+                  <span className="badge badge-green" title="双盲复核通过：另一家族模型遮住标准答案、只凭题目+原文重答，与标准答案实质一致">双盲✓</span>
+                )}
+                {it.review?.status === 'error' && (
+                  <span className="badge badge-amber" title={`未能完成双盲复核（${it.review.reason || '百炼调用失败'}），建议人工抽查这道题`}>未复核</span>
+                )}
+                {it.evidence_verified === false && (
+                  <span className="badge badge-amber" title={`evidence 未能逐字命中出题素材（命中率 ${Math.round((it.evidence_hit_ratio || 0) * 100)}%），建议人工核对`}>依据待核</span>
+                )}
                 {it.target_doc && <span className="muted" style={{ fontSize: 11.5, marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '50%' }}>{it.target_doc}</span>}
               </div>
               <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.6 }}>{it.question}</div>
@@ -647,20 +656,22 @@ async function checkEvidence(dsId, row, allDatasets) {
   if (lib.docId) {
     try {
       const t = await api.docText(dsId, lib.docId, lib.docName, row.evidence || '');
-      if (t?.ok) src = { text: t.text || '', scanned: !!t.scanned, image: !!t.image, locate: t.locate || null };
+      if (t?.ok) src = { text: t.text || '', scanned: !!t.scanned, image: !!t.image, ocr: !!t.ocr, ocrError: t.ocr_error || '', locate: t.locate || null };
     } catch { /* 接口不可用（旧代理/不支持的格式）→ 走降级追查 */ }
   }
   if (src) {
     const srcN = evNorm(src.text);
-    if (src.image) {
+    // 扫描件/图片：代理已自动走百炼视觉 OCR（2026-12-02）。OCR 拿到字 → 走四指标，
+    // 但 OCR 可能"编字"（幻觉），结论一律注明"OCR 识别参考，非逐字铁证"。
+    if (src.image && !srcN) {
       return { ...base, verdict: 'parse_loss',
-        note: '源文件是图片——内容全靠 OCR（看图识字）读出，解析器不带 OCR 或识别不准都会丢内容。本地无法直接核对图片文字',
-        next: '给该文档换带 OCR 的解析器重新入库；或人工打开图片核对原话是否存在' };
+        note: `源文件是图片且未能 OCR 读出文字${src.ocrError ? `（${src.ocrError}）` : '（百炼 Key 未配置或识别失败）'}——解析器不带 OCR 时内容全丢`,
+        next: '配置百炼 Key 后重试（自动 OCR）；或人工打开图片核对原话是否存在' };
     }
     if (!srcN && src.scanned) {
       return { ...base, verdict: 'parse_loss',
-        note: '源文件是扫描版 PDF（没有文字层）——解析器不带 OCR 时整页内容都会丢，这就是缺证据的原因',
-        next: '给该文档换带 OCR 的解析器重新入库' };
+        note: `源文件是扫描版 PDF（没有文字层）且未能 OCR 读出文字${src.ocrError ? `（${src.ocrError}）` : ''}——解析器不带 OCR 时整页内容都会丢`,
+        next: '配置百炼 Key 后重试（自动逐页 OCR）；或给该文档换带 OCR 的解析器重新入库' };
     }
     // ===== 四指标定性（照 OmniDocBench 口径，2026-12-02 改造）=====
     // 旧实现只比「最长连续子串」，把「字丢没丢」和「顺序对不对」混为一谈，
@@ -677,6 +688,9 @@ async function checkEvidence(dsId, row, allDatasets) {
     const sRatio = evN.length ? sHit.len / evN.length : 0;
     const pm = { src: srcM, lib: libM };
     const P = (x) => `${Math.round(x * 100)}%`;
+    // OCR 来源（扫描件/图片）：字是"认"出来的不是"抄"出来的，可能编字——
+    // 所有结论追加免责声明，且 parse_loss 不称"铁证"（诚实口径）。
+    const ocrNote = src.ocr ? '〔源文件文字由 OCR 识别（扫描件/图片），可能存在识别误差，本结论供参考、非逐字铁证〕' : '';
     const srcKind = classifyParse(srcM).kind;
     // 源文件侧「字基本都在」的三种形态：完整命中 / 中间插入 / 顺序错乱 / 零碎差异
     const srcHasWords = ['exact', 'inserted', 'order_broken', 'minor'].includes(srcKind);
@@ -690,7 +704,7 @@ async function checkEvidence(dsId, row, allDatasets) {
       ? { src: srcM.tableTeds, lib: libM.tableTeds } : null;
     if (tbl && srcHasWords && tbl.src - tbl.lib >= 0.25 && lCov >= PM_TH.covHigh) {
       return { ...base, pm, verdict: 'table_broken', srcRatio: sCov, frag, locate: src.locate,
-        note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字基本没丢；但表格结构相似度从源文件 ${P(tbl.src)} 掉到库 ${P(tbl.lib)}——解析把表格的行列结构拆散了`,
+        note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字基本没丢；但表格结构相似度从源文件 ${P(tbl.src)} 掉到库 ${P(tbl.lib)}——解析把表格的行列结构拆散了${ocrNote}`,
         next: '换支持表格识别的解析器（如 paper/带版面识别）重新入库；表格题答错多半是行列错位而非缺字' };
     }
 
@@ -702,45 +716,45 @@ async function checkEvidence(dsId, row, allDatasets) {
       if (gap <= 0.02) {
         if (libM.exact) {
           return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
-            note: `库里字覆盖 ${P(lCov)}、源文件 ${P(sCov)}——解析完好`,
+            note: `库里字覆盖 ${P(lCov)}、源文件 ${P(sCov)}——解析完好${ocrNote}`,
             next: '解析无罪。这道题若答错，去调试台查召回或看生成层' };
         }
         const libKind = classifyParse(libM).kind;
         if (libKind === 'order_broken') {
           return { ...base, pm, verdict: 'order_broken', srcRatio: sCov, frag, locate: src.locate,
-            note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字一个没丢；但库内阅读顺序逆序 ${P(libM.orderEdit)}（${libM.orderFound}/${libM.orderPieces} 片段可定位）——解析把版面顺序排错了${noise}`,
+            note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字一个没丢；但库内阅读顺序逆序 ${P(libM.orderEdit)}（${libM.orderFound}/${libM.orderPieces} 片段可定位）——解析把版面顺序排错了${noise}${ocrNote}`,
             next: '不是考卷的错，也不是丢字。换保留阅读顺序的解析器/分块方式（如按标题分块、开版面识别）重新入库' };
         }
         if (libKind === 'inserted' || libKind === 'minor') {
           return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
-            note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字基本没丢；两侧都是「中间有插入/零碎差异」而非缺字${noise}`,
+            note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字基本没丢；两侧都是「中间有插入/零碎差异」而非缺字${noise}${ocrNote}`,
             next: '解析基本完好，不必重入库。这道题若答错，去调试台查召回或看生成层' };
         }
         return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
-          note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}——解析没有丢字${noise}`,
+          note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}——解析没有丢字${noise}${ocrNote}`,
           next: '解析基本完好。这道题若答错，去调试台查召回或看生成层' };
       }
       // ② 库比源文件少一点点（<5%）→ 零碎差异，不值得重入库
       if (gap < 0.05) {
         return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
-          note: `字覆盖：源文件 ${P(sCov)} → 库 ${P(lCov)}，只差 ${P(gap)}，多为公式符号/连字符类零碎差异${noise}`,
+          note: `字覆盖：源文件 ${P(sCov)} → 库 ${P(lCov)}，只差 ${P(gap)}，多为公式符号/连字符类零碎差异${noise}${ocrNote}`,
           next: '解析基本完好，不必重入库。这道题若答错，去调试台查召回或看生成层' };
       }
       // ③ 库明显比源文件少 → 解析真丢字（铁证：源文件里有、库里没有）
       return { ...base, pm, verdict: 'parse_loss', srcRatio: sCov, locate: src.locate, frag,
         srcContext: ctxOf(),
-        note: `字覆盖：源文件 ${P(sCov)} → 库 ${P(lCov)}，解析少读了 ${P(gap)} 的字${src.locate ? `，见第 ${src.locate.page} 页` : ''}${noise}`,
+        note: `字覆盖：源文件 ${P(sCov)} → 库 ${P(lCov)}，解析少读了 ${P(gap)} 的字${src.locate ? `，见第 ${src.locate.page} 页` : ''}${noise}${ocrNote}`,
         next: '换解析器重新入库（图表/公式密集可试 paper），再重跑这道题' };
     }
     // 源文件侧字就不全 → 缺的字在「解析前的提取」这一步就没有，不是解析器的锅。
     // 但要区分两种：源文件也读不到（考卷抄错 / 图表公式本地读不出）vs 源文件读得到一部分。
     if (sCov >= PM_TH.covMid) {
       return { ...base, pm, verdict: 'bad_evidence', srcRatio: sCov, frag,
-        note: `字覆盖：源文件仅 ${P(sCov)}（库 ${P(lCov)}）——缺的字在提取阶段就没有，不是解析丢的：考卷 evidence 抄写/改写有误，或这段是图表/公式（本地提取器读不出）`,
+        note: `字覆盖：源文件仅 ${P(sCov)}（库 ${P(lCov)}）——缺的字在提取阶段就没有，不是解析丢的：考卷 evidence 抄写/改写有误，或这段是图表/公式（本地提取器读不出）${ocrNote}`,
         next: '解析器无罪。核对这道题的 evidence 是否逐字照抄原文；若原文是图表/公式，需带 OCR/版面识别的解析器才能读进来' };
     }
     return { ...base, pm, verdict: 'bad_evidence', srcRatio: sCov,
-      note: `源文件里字覆盖仅 ${P(sCov)}（最长连续 ${sHit.len} 字）——考卷的 evidence 抄错/改写了，或 target_doc 挂错文档。不是解析的问题`,
+      note: `源文件里字覆盖仅 ${P(sCov)}（最长连续 ${sHit.len} 字）——考卷的 evidence 抄错/改写了，或 target_doc 挂错文档。不是解析的问题${ocrNote}`,
       next: '核对出卷来源，修正这道题的 evidence（逐字照抄原文）或 target_doc 后重跑；新版出题已带逐字质检，可重新生成考卷' };
   }
   // 降级：源文件文本拿不到 → 全库检索追查
@@ -917,7 +931,7 @@ function ReparseModal({ datasetId, docName, onClose }) {
         if (/\.(pdf|txt|md|markdown|docx|doc|html|htm|xlsx|xls|csv)$/i.test(d.name)) {
           try {
             const t = await api.docText(datasetId, d.id, d.name);
-            probe = { scanned: !!t?.scanned, image: !!t?.image, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' };
+            probe = { scanned: !!t?.scanned, image: !!t?.image, ocr: !!t?.ocr, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' };
           } catch { /* 探测失败退回库名推荐 */ }
         }
         const s = suggestParser(d.name, ds?.name || '', probe);
@@ -1992,6 +2006,7 @@ export default function EvalPage() {
             <b>后台出题中</b>：「{genJob.dsName}」正在生成考卷
             {genJob.qtypes?.length > 0 && <>（{genJob.qtypes.map((k) => QTYPES[k]?.short || k).join('+')}）</>}
             ，已完成 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类、{genJob.count || 0} 题。
+            {genJob.reviewing && <>正在对「{QTYPES[genJob.reviewing]?.short || genJob.reviewing}」做双盲复核（另一模型遮答案重答，一致才收）。</>}
             可随意切换页面或刷新，完成后自动保存考卷并弹出预览。
           </Banner>
         </div>
