@@ -234,13 +234,19 @@ export function contentParserSignal(text) {
   }
 
   // 3) 编号体系（RAGFlow bullets_category）：法条体系(0/2)或英文章节(3) → laws；数字编号(1) → manual
-  const { category, max } = bulletsCategory(lines);
+  const { category, hits, max } = bulletsCategory(lines);
   const ratio = max / lines.length;
   if (category >= 0 && max >= 5 && ratio >= 0.02) {
-    if (category === 0 || category === 2 || category === 3) {
-      return { id: 'laws', reason: `内容按「第X章/节/条」编号成文（${max} 个编号行，占 ${(ratio * 100).toFixed(0)}%），按条款切` };
+    // 工程修正（超出 RAGFlow 原版，实测依据）：制度文档常见「第X条」骨架 + 条内「1. 2. 3.」细目，
+    // 细目行数会压过条款行数（薪酬制度实测 18 vs 16），原版取最大会误判 manual。
+    // 法条骨架（编/章/节/条）是更强信号：只要法条体系自身成体系（≥5 行且占比 ≥2%）就优先 laws。
+    const lawBest = Math.max(hits[0], hits[2], hits[3]);
+    if (lawBest >= 5 && lawBest / lines.length >= 0.02) {
+      return { id: 'laws', reason: `内容按「第X章/节/条」编号成文（${lawBest} 个编号行，占 ${(lawBest / lines.length * 100).toFixed(0)}%），按条款切` };
     }
-    return { id: 'manual', reason: `内容为数字编号层级结构（${max} 个编号行），按标题层级切` };
+    if (category === 1) {
+      return { id: 'manual', reason: `内容为数字编号层级结构（${max} 个编号行），按标题层级切` };
+    }
   }
   return null;
 }
