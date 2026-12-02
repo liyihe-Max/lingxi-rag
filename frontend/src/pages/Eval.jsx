@@ -8,6 +8,8 @@ import {
   BUILTIN_CATS, loadCustomTestsets, saveCustomTestset,
   deleteCustomTestset, normalizeTestset, resolveTestset, QTYPES, qtypeOf, qtypeStats,
 } from '../testsets.js';
+// 解析质量四指标（照 OmniDocBench 口径拆分：字覆盖 / 编辑距离 / 阅读顺序 / 表格结构）
+import { normText, parseMetrics, classify as classifyParse, looksLikeTable, TH as PM_TH } from '../parseMetrics.js';
 
 const pct = (v) => (v == null ? '—' : `${Math.round(v * 100)}%`);
 
@@ -492,13 +494,10 @@ function AccRing({ value, size = 132 }) {
 // ---------- 证据在库体检（P1-6：解析层归因，纯文本比对不走大模型） ----------
 // 思路来自 HiChunk/HiCBench 的 Evidence Recall：拿考卷 evidence（原文依据）当标准答案，
 // 检查它是否完整落在该文档的切片里 → 分清「解析丢内容」还是「检索没召回」。
-const evNorm = (s) => String(s || '')
-  // 先去 HTML 标签：laws/manual 等结构模板把表格存成 <table><tr><td> HTML，
-  // 标签字母不是标点，不去掉会"内容明明在库却判缺失"（艾艾精工持股表实测踩到）
-  .replace(/<[^>]+>/g, ' ')
-  .replace(/[，。？！；：、（）()\[\]【】《》〈〉「」『』"'""''·…—\-\s]/g, '')
-  .replace(/,/g, '')
-  .toLowerCase();
+// 归一化统一走 parseMetrics.normText，避免两处口径漂移（去 HTML 标签 + 去标点空白 + 小写）。
+// 去 HTML 标签的原因：laws/manual 等结构模板把表格存成 <table><tr><td>，
+// 标签字母不是标点，不去掉会"内容明明在库却判缺失"（艾艾精工持股表实测踩到）。
+const evNorm = normText;
 const stripExt = (s) => String(s || '').replace(/\.[a-z0-9]+$/i, '');
 // 最长连续命中片段：evidence 里能在库文本中找到的最长连续子串（采样步长4，二分长度）
 function longestHit(evN, libN) {
@@ -535,7 +534,14 @@ async function fetchDocChunks(dsId, doc) {
   // 按页码+坐标排序还原阅读顺序（positions: [页,x1,x2,y1,y2]）
   const posOf = (c) => { const p = c.positions?.[0]; return p ? [p[0], p[3], p[1]] : [9999, 0, 0]; };
   chunks.sort((a, b) => { const pa = posOf(a), pb = posOf(b); return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2]; });
-  return { docName: doc.name, chunkN: chunks.length, libN: chunks.map((c) => evNorm(c.content)).join(''), singleN: chunks.map((c) => evNorm(c.content)) };
+  // libRaw 保留原始文本：四指标的「整词通道」要靠原始空格切词，
+  // 归一化后空格全没了就切不出词（上一版冤案的根因之一）。
+  return {
+    docName: doc.name, chunkN: chunks.length,
+    libN: chunks.map((c) => evNorm(c.content)).join(''),
+    singleN: chunks.map((c) => evNorm(c.content)),
+    libRaw: chunks.map((c) => String(c.content || '')).join('\n'),
+  };
 }
 async function loadDocChunks(dsId, targetDoc) {
   const key = `${dsId}:${targetDoc}`;
@@ -656,44 +662,85 @@ async function checkEvidence(dsId, row, allDatasets) {
         note: '源文件是扫描版 PDF（没有文字层）——解析器不带 OCR 时整页内容都会丢，这就是缺证据的原因',
         next: '给该文档换带 OCR 的解析器重新入库' };
     }
+    // ===== 四指标定性（照 OmniDocBench 口径，2026-12-02 改造）=====
+    // 旧实现只比「最长连续子串」，把「字丢没丢」和「顺序对不对」混为一谈，
+    // 导致 R-010（双栏把 BERT/BASE 拆行、Parameters 断成 Param-+eters）、
+    // P-007（脚注整段插进句中）这类一个字没丢的题被判「考卷依据有误」——全是冤案。
+    // 现在两侧各算四项独立指标，再相减定责：
+    //   srcM = 源文件（解析前）vs 考卷   libM = 库切片（解析后）vs 考卷
+    // 源文件侧的 inserted/order_broken 属【提取噪声】（pdfplumber 读双栏本来就这样），
+    // 不能算解析器的锅；只有「库明显比源文件差」才是真丢字。
+    const srcM = parseMetrics(row.evidence, src.text);
+    const libM = parseMetrics(row.evidence, lib.libRaw || lib.libN);
+    const sCov = srcM.coverage, lCov = libM.coverage;
     const sHit = longestHit(evN, srcN);
     const sRatio = evN.length ? sHit.len / evN.length : 0;
-    // 「差一点点」档的定性（2026-12-02）：源文件也读不全这段 → 考卷抄写误差，解析无罪；
-    // 源文件读得更全 → 解析确实少读了字，按缺口大小给结论（不再是含糊的「疑似」）。
-    if (partial) {
-      const miss = Math.max(0, evN.length - len);
-      // 源文件读到的不比库多（±2% 容差）→ 缺的字在「解析前的提取」这一步就没有，
-      // 不是解析器的锅：要么考卷 evidence 抄写/改写有误，要么这段是图表/公式，
-      // 本地提取器（pdfplumber）本身就读不出来。两种都不该判解析丢内容。
-      // 实测 R-003：库 68% / 源 68% 完全相等，若按「源更全」判就冤枉了解析器。
-      if (sRatio <= ratio + 0.02) {
-        return { ...base, verdict: 'bad_evidence', srcRatio: sRatio, frag,
-          note: `库里对上 ${Math.round(ratio * 100)}%，源文件解析前也只对上 ${Math.round(sRatio * 100)}%——缺的字在提取阶段就没有，不是解析丢的：考卷 evidence 抄写/改写有误，或这段是图表/公式（本地提取器读不出）`,
-          next: '解析器无罪。核对这道题的 evidence 是否逐字照抄原文；若原文是图表/公式，需带 OCR/版面识别的解析器才能读进来' };
+    const pm = { src: srcM, lib: libM };
+    const P = (x) => `${Math.round(x * 100)}%`;
+    const srcKind = classifyParse(srcM).kind;
+    // 源文件侧「字基本都在」的三种形态：完整命中 / 中间插入 / 顺序错乱 / 零碎差异
+    const srcHasWords = ['exact', 'inserted', 'order_broken', 'minor'].includes(srcKind);
+    const ctxOf = () => {
+      const at = srcN.indexOf(sHit.frag);
+      return at >= 0 ? srcN.slice(Math.max(0, at - 15), at + sHit.frag.length + 15) : undefined;
+    };
+    // 表格题：结构相似度单列（OmniDocBench 的 TEDS 项）。
+    // 「字都在但行列散了」是表格解析的典型故障，字覆盖率看不出来，必须单独判。
+    const tbl = srcM.tableTeds != null && libM.tableTeds != null
+      ? { src: srcM.tableTeds, lib: libM.tableTeds } : null;
+    if (tbl && srcHasWords && tbl.src - tbl.lib >= 0.25 && lCov >= PM_TH.covHigh) {
+      return { ...base, pm, verdict: 'table_broken', srcRatio: sCov, frag, locate: src.locate,
+        note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字基本没丢；但表格结构相似度从源文件 ${P(tbl.src)} 掉到库 ${P(tbl.lib)}——解析把表格的行列结构拆散了`,
+        next: '换支持表格识别的解析器（如 paper/带版面识别）重新入库；表格题答错多半是行列错位而非缺字' };
+    }
+
+    if (srcHasWords) {
+      const gap = sCov - lCov;
+      const noise = srcKind === 'inserted' ? '（源文件提取时中间被插入脚注/邻栏内容，属提取噪声）'
+        : srcKind === 'order_broken' ? '（源文件提取时阅读顺序被打乱，属提取噪声）' : '';
+      // ① 库里的字也不比源文件少 → 解析没丢字。若仍连不成串，是顺序/插入问题。
+      if (gap <= 0.02) {
+        if (libM.exact) {
+          return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
+            note: `库里字覆盖 ${P(lCov)}、源文件 ${P(sCov)}——解析完好`,
+            next: '解析无罪。这道题若答错，去调试台查召回或看生成层' };
+        }
+        const libKind = classifyParse(libM).kind;
+        if (libKind === 'order_broken') {
+          return { ...base, pm, verdict: 'order_broken', srcRatio: sCov, frag, locate: src.locate,
+            note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字一个没丢；但库内阅读顺序逆序 ${P(libM.orderEdit)}（${libM.orderFound}/${libM.orderPieces} 片段可定位）——解析把版面顺序排错了${noise}`,
+            next: '不是考卷的错，也不是丢字。换保留阅读顺序的解析器/分块方式（如按标题分块、开版面识别）重新入库' };
+        }
+        if (libKind === 'inserted' || libKind === 'minor') {
+          return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
+            note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}，字基本没丢；两侧都是「中间有插入/零碎差异」而非缺字${noise}`,
+            next: '解析基本完好，不必重入库。这道题若答错，去调试台查召回或看生成层' };
+        }
+        return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
+          note: `字覆盖：库 ${P(lCov)} / 源文件 ${P(sCov)}——解析没有丢字${noise}`,
+          next: '解析基本完好。这道题若答错，去调试台查召回或看生成层' };
       }
-      // 源文件比库读得更全：解析确有缺口。缺口 <5% 属零碎（空格/连字符/公式符号），
-      // 不影响答题；≥5% 才值得重入库。阈值为工程判断。
-      const gapRatio = miss / evN.length;
-      if (gapRatio < 0.05) {
-        return { ...base, verdict: 'partial_minor', srcRatio: sRatio, frag,
-          note: `源文件对上 ${Math.round(sRatio * 100)}%，库里 ${Math.round(ratio * 100)}%——只差 ${miss} 字（${Math.round(gapRatio * 100)}%），多为公式符号/连字符/空格类零碎差异，一般不影响答题`,
+      // ② 库比源文件少一点点（<5%）→ 零碎差异，不值得重入库
+      if (gap < 0.05) {
+        return { ...base, pm, verdict: 'partial_minor', srcRatio: sCov, frag,
+          note: `字覆盖：源文件 ${P(sCov)} → 库 ${P(lCov)}，只差 ${P(gap)}，多为公式符号/连字符类零碎差异${noise}`,
           next: '解析基本完好，不必重入库。这道题若答错，去调试台查召回或看生成层' };
       }
-      return { ...base, verdict: 'parse_loss', srcRatio: sRatio, locate: src.locate, frag,
-        srcContext: srcN.slice(Math.max(0, srcN.indexOf(sHit.frag) - 15), srcN.indexOf(sHit.frag) + sHit.frag.length + 15),
-        note: `源文件对上 ${Math.round(sRatio * 100)}%，库里只有 ${Math.round(ratio * 100)}%——解析少读了 ${miss} 字（${Math.round(gapRatio * 100)}%）${src.locate ? `，见第 ${src.locate.page} 页` : ''}`,
+      // ③ 库明显比源文件少 → 解析真丢字（铁证：源文件里有、库里没有）
+      return { ...base, pm, verdict: 'parse_loss', srcRatio: sCov, locate: src.locate, frag,
+        srcContext: ctxOf(),
+        note: `字覆盖：源文件 ${P(sCov)} → 库 ${P(lCov)}，解析少读了 ${P(gap)} 的字${src.locate ? `，见第 ${src.locate.page} 页` : ''}${noise}`,
         next: '换解析器重新入库（图表/公式密集可试 paper），再重跑这道题' };
     }
-    if (sRatio >= 0.6) {
-      const at = srcN.indexOf(sHit.frag);
-      const loc = src.locate;
-      return { ...base, verdict: 'parse_loss', srcRatio: sRatio, locate: loc,
-        srcContext: srcN.slice(Math.max(0, at - 15), at + sHit.frag.length + 15),
-        note: `原话在源文件里（匹配 ${Math.round(sRatio * 100)}%${loc ? `，第 ${loc.page} 页` : ''}），但切片里没有——铁证：解析把这段丢了（如 PDF 图表/公式/扫描页没读进来）`,
-        next: `去知识库详情页给该文档换解析器（如 PDF 改 paper/ocr）重新入库${loc ? `，重点核对第 ${loc.page} 页是否读全` : ''}，再重跑这道题` };
+    // 源文件侧字就不全 → 缺的字在「解析前的提取」这一步就没有，不是解析器的锅。
+    // 但要区分两种：源文件也读不到（考卷抄错 / 图表公式本地读不出）vs 源文件读得到一部分。
+    if (sCov >= PM_TH.covMid) {
+      return { ...base, pm, verdict: 'bad_evidence', srcRatio: sCov, frag,
+        note: `字覆盖：源文件仅 ${P(sCov)}（库 ${P(lCov)}）——缺的字在提取阶段就没有，不是解析丢的：考卷 evidence 抄写/改写有误，或这段是图表/公式（本地提取器读不出）`,
+        next: '解析器无罪。核对这道题的 evidence 是否逐字照抄原文；若原文是图表/公式，需带 OCR/版面识别的解析器才能读进来' };
     }
-    return { ...base, verdict: 'bad_evidence', srcRatio: sRatio,
-      note: `源文件里也没有这段原话（最长仅匹配 ${sHit.len} 字）——考卷的 evidence 抄错/改写了，或 target_doc 挂错文档。不是解析的问题`,
+    return { ...base, pm, verdict: 'bad_evidence', srcRatio: sCov,
+      note: `源文件里字覆盖仅 ${P(sCov)}（最长连续 ${sHit.len} 字）——考卷的 evidence 抄错/改写了，或 target_doc 挂错文档。不是解析的问题`,
       next: '核对出卷来源，修正这道题的 evidence（逐字照抄原文）或 target_doc 后重跑；新版出题已带逐字质检，可重新生成考卷' };
   }
   // 降级：源文件文本拿不到 → 全库检索追查
@@ -730,6 +777,10 @@ const EV_VERDICT = {
   missing: { cls: 'badge-red', icon: 'warn', txt: '证据完全不在库', next: '去知识库详情页看该文档切片，换解析器或重入库' },
   wrong_doc: { cls: 'badge-amber', icon: 'warn', txt: '原文在别的文档', next: '下载目标文档源文件搜原话做最终确认：有 → 解析丢内容；没有 → 考卷标错文档' },
   parse_loss: { cls: 'badge-red', icon: 'warn', txt: '解析丢内容（铁证）', next: '换解析器重新入库' },
+  // 以下两档为四指标改造新增（2026-12-02）：字没丢，但顺序/表格结构被解析破坏。
+  // 单列出来是为了不再把这类题误判成「考卷依据有误」——实测 R-010/P-007 全是冤案。
+  order_broken: { cls: 'badge-red', icon: 'warn', txt: '阅读顺序错乱（字没丢）', next: '换保留阅读顺序的解析器/分块方式重新入库；不是考卷的错' },
+  table_broken: { cls: 'badge-red', icon: 'warn', txt: '表格结构拆散（字没丢）', next: '换支持表格识别的解析器重新入库；不是考卷的错' },
   bad_evidence: { cls: 'badge-amber', icon: 'warn', txt: '考卷依据有误', next: '修正考卷 evidence/target_doc 后重跑' },
   nodoc: { cls: 'badge-red', icon: 'warn', txt: '文档不在库', next: '先去知识库页上传/确认目标文档' },
   none: { cls: 'badge-gray', icon: 'warn', txt: '无法体检', next: '' },
@@ -931,6 +982,49 @@ function ReparseModal({ datasetId, docName, onClose }) {
   );
 }
 
+// ---------- 四指标读数条（OmniDocBench 口径，2026-12-02） ----------
+// 四项各自独立展示，绝不合并成一个总分 —— 合并就会互相掩盖：
+// 「字都在但顺序乱」和「字丢了」总分可能一样，行动项却完全不同。
+// 每项都标注方向（↑越高越好 / ↓越低越好），避免用户看反。
+function ParseMetricsBar({ pm }) {
+  if (!pm?.src || !pm?.lib) return null;
+  const P = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
+  const items = [
+    { k: 'cov', name: '字覆盖率', dir: '↑', src: pm.src.coverage, lib: pm.lib.coverage,
+      tip: '依据里的字有多少能在文本中找到（不管顺序）。这项低才是真丢字' },
+    { k: 'edit', name: '编辑距离', dir: '↓', src: pm.src.textEdit, lib: pm.lib.textEdit,
+      tip: '最接近的段落与依据的差异程度。字覆盖高但这项高 = 中间被插了东西，不是丢字' },
+    // 顺序项：一个片段都定位不到时内部记 1（=未知，不是「完全逆序」），
+    // 直接显示 100% 会误导成「顺序全乱」。故 found=0 时显示「—」。
+    { k: 'order', name: '阅读顺序逆序', dir: '↓',
+      src: pm.src.orderFound ? pm.src.orderEdit : null,
+      lib: pm.lib.orderFound ? pm.lib.orderEdit : null,
+      tip: '命中片段的先后次序被打乱的比例。双栏交错会在这里暴露，字覆盖率不受影响。多句依据按句分别判、取最差一句',
+      warn: (m) => m.orderExcerpted ? '依据含省略号（摘写拼接），顺序不适用'
+        : !m.orderReliable
+          ? (m.orderFound ? `仅 ${m.orderFound}/${m.orderPieces} 片段可定位，样本不足` : '无片段可定位，不判定')
+          : null },
+    { k: 'teds', name: '表格结构', dir: '↑', src: pm.src.tableTeds, lib: pm.lib.tableTeds,
+      tip: '表格行列结构与单元格内容的保留程度（TEDS 简化版）。非表格题不显示' },
+  ].filter((it) => it.k !== 'teds' || (it.src != null && it.lib != null));
+  return (
+    <div className="ev-pm-bar" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11.5, marginTop: 2 }}>
+      {items.map((it) => {
+        const w = it.warn ? it.warn(pm.lib) : null;
+        return (
+          <span key={it.k} title={it.tip}
+            style={{ display: 'inline-flex', gap: 4, alignItems: 'baseline', padding: '2px 7px', borderRadius: 6, background: 'rgba(127,127,127,.10)' }}>
+            <span className="muted">{it.name}{it.dir}</span>
+            <b>{P(it.lib)}</b>
+            <span className="muted">/ 源 {P(it.src)}</span>
+            {w && <span style={{ color: '#b45309' }}>（{w}）</span>}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 function EvidenceCheck({ row, datasetId }) {
   const { categoryDatasets } = useStore();
   const [state, setState] = React.useState(null); // null | {loading} | result | {error}
@@ -963,6 +1057,7 @@ function EvidenceCheck({ row, datasetId }) {
                     {state.docName} · {state.chunkN} 切片 · 依据 {state.evLen} 字，最长连续在库 {state.hitLen} 字（{Math.round((state.ratio || 0) * 100)}%）
                   </span>
                 )}
+                <ParseMetricsBar pm={state.pm} />
                 {state.note && <div style={{ fontSize: 12, color: '#b45309' }}>{state.note}</div>}
                 {state.frag && state.verdict !== 'full' && state.verdict !== 'wrong_doc' && (
                   <div className="muted" style={{ fontSize: 11.5 }}>在库最长片段：「{state.frag.slice(0, 60)}{state.frag.length > 60 ? '…' : ''}」</div>
@@ -977,7 +1072,7 @@ function EvidenceCheck({ row, datasetId }) {
                   <div className="muted" style={{ fontSize: 11 }}>已自动全库追查：检索定位 {state.scan.verified} 篇候选文档并逐篇核对，均未找到</div>
                 )}
                 {(state.next || v.next) && <div style={{ fontSize: 12 }}><b>下一步：</b>{state.next || v.next}</div>}
-                {state.verdict === 'parse_loss' && state.docName && (
+                {['parse_loss', 'order_broken', 'table_broken'].includes(state.verdict) && state.docName && (
                   <span style={{ display: 'inline-flex', gap: 8, marginTop: 4 }}>
                     <button className="btn btn-sm btn-primary"
                       aria-label="查看出错位置"
@@ -1026,6 +1121,9 @@ const EV_BATCH_GROUPS = [
   { k: 'ok', txt: '完整在库', cls: 'badge-green', vs: ['full'] },
   { k: 'split', txt: '在库但被切断', cls: 'badge-amber', vs: ['split'] },
   { k: 'loss', txt: '解析丢内容（铁证）', cls: 'badge-red', vs: ['parse_loss'] },
+  // 四指标新增：字没丢但版面被破坏，与「丢字」分开统计，行动项也不同
+  { k: 'order', txt: '阅读顺序错乱（字没丢）', cls: 'badge-red', vs: ['order_broken'] },
+  { k: 'table', txt: '表格结构拆散（字没丢）', cls: 'badge-red', vs: ['table_broken'] },
   { k: 'minor', txt: '零碎差异（解析基本完好）', cls: 'badge-blue', vs: ['partial_minor'] },
   { k: 'partial', txt: '部分/大段缺失（疑似）', cls: 'badge-red', vs: ['partial', 'mostly_missing', 'missing'] },
   { k: 'paper', txt: '考卷问题（依据错/标错文档）', cls: 'badge-amber', vs: ['bad_evidence', 'wrong_doc'] },
@@ -1055,7 +1153,15 @@ function EvBatchModal({ task, onClose }) {
       let res;
       try { res = await checkEvidence(task.datasetId, r, categoryDatasets); }
       catch (e) { res = { verdict: 'none', note: `体检出错：${e.message}` }; }
-      results.push({ id: r.id, question: r.question, targetDoc: r.targetDoc || '', ...res });
+      // pm 只留展示所需字段：完整指标对象含 missUnits/frag 等长文本，
+      // 45 题 × 每任务 5 次历史全量落盘会撑爆 localStorage 配额。
+      const slim = (m) => m && {
+        coverage: m.coverage, textEdit: m.textEdit, orderEdit: m.orderEdit,
+        orderFound: m.orderFound, orderPieces: m.orderPieces, orderReliable: m.orderReliable,
+        orderExcerpted: m.orderExcerpted, tableTeds: m.tableTeds,
+      };
+      const resOut = res.pm ? { ...res, pm: { src: slim(res.pm.src), lib: slim(res.pm.lib) } } : res;
+      results.push({ id: r.id, question: r.question, targetDoc: r.targetDoc || '', ...resOut });
       setSt({ phase: 'running', done: i + 1, results: [...results] });
     }
     const checked = results.filter((x) => x.verdict !== 'none');
@@ -1156,12 +1262,13 @@ function EvBatchModal({ task, onClose }) {
                   <span className="ev-q-id">{x.id}</span>
                   <span className={`badge ${v.cls}`}>{v.txt}</span>
                   <span style={{ flex: 1, minWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={x.question}>{x.question}</span>
-                  {x.verdict === 'parse_loss' && x.docName && (
+                  {['parse_loss', 'order_broken', 'table_broken'].includes(x.verdict) && x.docName && (
                     <button className="btn btn-sm" onClick={() => setReparseFor({ docName: x.docName })}>
                       <Icon name="refresh" size={12} />重入库
                     </button>
                   )}
                 </div>
+                <ParseMetricsBar pm={x.pm} />
                 {x.note && <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>{x.note}</div>}
               </div>
             );
