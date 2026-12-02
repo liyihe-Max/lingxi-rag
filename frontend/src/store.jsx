@@ -529,13 +529,14 @@ export function StoreProvider({ children }) {
   }, [patchTask, toast]);
 
   // 入队（支持一次多个库；同库允许重复跑，历史结果各自保留）
-  // specs: [{ cat, datasetId, testsetId?, testsetItems?, testsetName?, useRerank? }]
+  // specs: [{ cat, datasetId, testsetId?, testsetItems?, testsetName?, useRerank?, rerunOf? }]
   // 兼容旧调用：直接传库名字符串或字符串数组时，按内置 20 题封存卷处理。
+  // 返回新建任务 id 数组（调用方可据此自动选中新任务）。
   const enqueueEval = useCallback((specs) => {
-    if (connRef.current !== 'ok') { toast('后端未连接，无法跑分', 'error'); return; }
+    if (connRef.current !== 'ok') { toast('后端未连接，无法跑分', 'error'); return []; }
     const raw = (Array.isArray(specs) ? specs : [specs]).filter(Boolean);
     const arr = raw.map((s) => (typeof s === 'string' ? { cat: s } : s)).filter((s) => s.cat);
-    if (!arr.length) return;
+    if (!arr.length) return [];
     const now = Date.now();
     const news = arr.map((s, i) => ({
       id: `ev_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`,
@@ -550,6 +551,8 @@ export function StoreProvider({ children }) {
       // 检索参数（任务卡片「设置」可调）：不传则沿用 CHAT_DEFAULTS，与历史成绩同口径
       topN: s.topN != null ? Number(s.topN) : null,
       threshold: s.threshold != null ? Number(s.threshold) : null,
+      // 重测溯源：记录「重跑自哪个任务」，便于把两次成绩当同卷 A/B 看
+      rerunOf: s.rerunOf || null,
       status: 'queued', rows: [], summary: null, error: null,
       createdAt: now + i, startedAt: null, finishedAt: null,
       total: s.testsetItems?.length || s.total || 20,
@@ -558,7 +561,35 @@ export function StoreProvider({ children }) {
     toast(arr.length > 1 ? `已加入 ${arr.length} 个跑分任务，将按顺序执行` : `跑分任务已加入队列：${displayName(arr[0].cat)}`);
     // 等 state 落地后再启动执行器
     setTimeout(() => { pumpEval(); }, 50);
+    return news.map((t) => t.id);
   }, [toast, persistTasks, pumpEval]);
+
+  // 重新测试（2026-12-02 用户要求：改完逻辑要能立刻一键重跑同卷同参数）。
+  // 与「继续跑分」的区别：续跑只补剩余题、沿用旧结果；重测是**新建一条任务整卷重跑**，
+  // 旧记录保留，两次成绩天然构成同卷 A/B（改解析器/改检索逻辑前后的对比）。
+  // 考卷取快照：原任务若用自定义卷，先把当时题目固化进新任务，避免考卷被删/被改后重测题目不一致。
+  const rerunEvalTask = useCallback(async (id) => {
+    if (connRef.current !== 'ok') { toast('后端未连接，无法重新测试', 'error'); return null; }
+    const t = evalTasksRef.current.find((x) => x.id === id);
+    if (!t) return null;
+    if (t.status === 'running' || t.status === 'queued') { toast('该任务正在跑或排队中，跑完再重测', 'error'); return null; }
+    let items = t.testsetItems || null;
+    if (!items) {
+      try { items = await resolveTestset(t); }
+      catch (e) { toast(`考卷读不到，无法重测：${e.message}`, 'error'); return null; }
+    }
+    const ids = enqueueEval([{
+      cat: t.cat, datasetId: t.datasetId,
+      // 自定义卷固化快照（同时保留原名与来源 id 便于溯源）；内置卷仍走封存卷
+      testsetId: t.testsetId || null, testsetItems: t.testsetId ? items : null,
+      testsetName: t.testsetName || null, total: items.length,
+      useRerank: t.useRerank !== false,
+      enhRewrite: !!t.enhRewrite, enhWindow: Number(t.enhWindow) || 0,
+      topN: t.topN ?? null, threshold: t.threshold ?? null,
+      rerunOf: t.id,
+    }]);
+    return ids?.[0] || null;
+  }, [toast, enqueueEval]);
 
   const stopEvalTask = useCallback((id) => {
     const t = evalTasksRef.current.find((x) => x.id === id);
@@ -1039,7 +1070,7 @@ export function StoreProvider({ children }) {
     createSession, deleteSession, updateSession,
     sendMessage, stopGeneration, regenerate, retryMessage, generating,
     chatEnh, setSessionEnh,
-    evalJob, evalTasks, enqueueEval, stopEvalTask, resumeEvalTask, deleteEvalTask, llmGradeTask,
+    evalJob, evalTasks, enqueueEval, stopEvalTask, resumeEvalTask, rerunEvalTask, deleteEvalTask, llmGradeTask,
     labBatches, labBatch, labBatchId, labRunningBatch,
     startLabBatch, runLabBatch, stopLabBatch, abortLabBatch, resumeLabPause,
     openLabBatch, closeLabBatch, deleteLabBatch,

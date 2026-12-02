@@ -1307,8 +1307,8 @@ function QuestionCard({ row, defaultOpen = false, datasetId, selectable, selecte
 }
 
 // ---------- 任务详情：完成 → 卡片式汇总；进行中 → 测试中提示（完成自动切换） ----------
-function TaskReport({ task }) {
-  const { stopEvalTask, resumeEvalTask, generating, llmGradeTask, navigate, toast, startLabBatch } = useStore();
+function TaskReport({ task, onRerun }) {
+  const { stopEvalTask, resumeEvalTask, rerunEvalTask, generating, llmGradeTask, navigate, toast, startLabBatch } = useStore();
   const info = catInfo(task.cat);
   const rows = task.rows || [];
   const total = task.total || task.testsetItems?.length || 20;
@@ -1335,6 +1335,8 @@ function TaskReport({ task }) {
   const [tab, setTab] = React.useState('wrong'); // wrong | all
   const [typeFilter, setTypeFilter] = React.useState(null); // null | fact | paraphrase | reasoning
   const [showEvBatch, setShowEvBatch] = React.useState(false); // P1-6 库级批量解析体检
+  const [rerunning, setRerunning] = React.useState(false); // 重新测试：读考卷快照期间
+  const [confirmRerun, setConfirmRerun] = React.useState(false);
   const [selectedIds, setSelectedIds] = React.useState(() => new Set()); // 勾选送调试台的题
   const toggleSelect = (id) => setSelectedIds((prev) => {
     const next = new Set(prev);
@@ -1407,6 +1409,28 @@ function TaskReport({ task }) {
     } finally { setExportingPaper(false); }
   };
 
+  // 重新测试：同卷同参数新建一条任务整卷重跑，旧成绩保留做前后对比。
+  // 用户场景（2026-12-02）：改完解析器/检索逻辑，想立刻验证效果，不该再手动去新建弹窗选一遍库和卷。
+  // 注意：必须定义在下面所有 early return（进行中/失败态）之前——否则失败态分支引用会踩
+  // TDZ（Cannot access 'rerunBtn' before initialization）导致整页白屏，实测已踩到。
+  const doRerun = async () => {
+    setConfirmRerun(false);
+    setRerunning(true);
+    try {
+      const nid = await rerunEvalTask(task.id);
+      if (nid) onRerun?.(nid); // 交父组件自动选中新任务，直接看进度
+    } finally { setRerunning(false); }
+  };
+  // 失败任务可能一题未跑（如「库不存在」），此时更要能重测，故不按 rows 是否为空禁用
+  const rerunBtn = (
+    <button className="btn btn-sm btn-primary" disabled={rerunning}
+      onClick={() => setConfirmRerun(true)}
+      title="用同一份考卷、同一套参数新建任务整卷重跑（旧成绩保留）。改完解析器或检索逻辑后点它，立刻对比前后效果">
+      <Icon name={rerunning ? 'refresh' : 'play'} size={13} className={rerunning ? 'spin' : ''} />
+      {rerunning ? '准备考卷…' : '重新测试'}
+    </button>
+  );
+
   // 进行中 / 排队中：不展示汇总，只给"正在测试"提示 + 实时逐题流水
   if (task.status === 'running' || task.status === 'queued') {
     const isQueued = task.status === 'queued';
@@ -1454,13 +1478,26 @@ function TaskReport({ task }) {
     return (
       <div className="card card-pad ev-report">
         <Banner type="amber" icon="warn"
-          action={rows.length > 0 && (
-            <button className="btn btn-sm btn-primary" onClick={() => resumeEvalTask(task.id)}>
-              <Icon name="play" size={13} />继续跑分（已完成 {rows.length} 题）
-            </button>
-          )}>
-          <b>任务失败：</b>{task.error || '未知错误'}。{rows.length > 0 ? '已完成的结果保留，可继续跑剩余题；' : ''}也可删除本记录后重新发起。
+          action={
+            <span style={{ display: 'inline-flex', gap: 8 }}>
+              {rows.length > 0 && (
+                <button className="btn btn-sm" onClick={() => resumeEvalTask(task.id)}>
+                  <Icon name="play" size={13} />继续跑分（已完成 {rows.length} 题）
+                </button>
+              )}
+              {rerunBtn}
+            </span>
+          }>
+          <b>任务失败：</b>{task.error || '未知错误'}。{rows.length > 0 ? '已完成的结果保留，可继续跑剩余题；' : ''}修好问题后点「重新测试」整卷重跑。
         </Banner>
+        {confirmRerun && (
+          <Confirm
+            title="重新测试这份考卷？"
+            message={`将用同一份考卷（${total} 题）、同一套参数新建一条任务整卷重跑。本次记录会保留。`}
+            confirmText="开始重测" danger={false}
+            onConfirm={doRerun} onClose={() => setConfirmRerun(false)}
+          />
+        )}
       </div>
     );
   }
@@ -1516,15 +1553,21 @@ function TaskReport({ task }) {
             {enhLabel(task)
               ? <span className="badge badge-blue" style={{ marginTop: 4 }} title="本次跑分走了代理增强问答链路（检索增强后由大模型生成），与基线任务同卷对比即为 A/B">{enhLabel(task)}</span>
               : <span className="badge badge-gray" style={{ marginTop: 4 }}>基线模式</span>}
+            {task.rerunOf && (
+              <span className="badge badge-blue" style={{ marginTop: 4, marginLeft: 6 }}
+                title="本次是同卷同参数重测，可与上一条任务的成绩直接对比（改解析器/检索逻辑前后的效果）">重测</span>
+            )}
             <span className="ev-verdict" style={{ background: verdict.bg, color: verdict.fg }}>{verdict.txt}</span>
-            {task.status === 'stopped' && rows.length < total && (
-              <div style={{ marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" onClick={() => resumeEvalTask(task.id)}
+            {/* 重新测试：改完逻辑一键同卷重跑（旧记录保留做 A/B）；未跑完的另给「继续跑分」补剩余题 */}
+            <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {rerunBtn}
+              {task.status === 'stopped' && rows.length < total && (
+                <button className="btn btn-sm" onClick={() => resumeEvalTask(task.id)}
                   title={`保留已完成的 ${rows.length} 题结果，只跑剩余 ${total - rows.length} 题`}>
                   <Icon name="play" size={13} />继续跑分（剩 {total - rows.length} 题）
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
           <div className="ev-hstat">
             <div className="k">答对 / 半对 / 答错</div>
@@ -1678,6 +1721,16 @@ function TaskReport({ task }) {
         </div>
       </div>
       {showEvBatch && <EvBatchModal task={task} onClose={() => setShowEvBatch(false)} />}
+      {confirmRerun && (
+        <Confirm
+          title="重新测试这份考卷？"
+          message={`将用同一份考卷（${total} 题）、同一套参数新建一条任务整卷重跑。本次成绩会保留，两次结果可直接对比——适合改完解析器或检索逻辑后验证效果。整卷重跑会重新消耗模型调用。`}
+          confirmText="开始重测"
+          danger={false}
+          onConfirm={doRerun}
+          onClose={() => setConfirmRerun(false)}
+        />
+      )}
 
       {shown.length === 0 ? (
         <div className="card card-pad" style={{ textAlign: 'center', padding: 36 }}>
@@ -1756,6 +1809,7 @@ function TaskCard({ task, active, onSelect, onDelete }) {
           <div className="ev-task-name">{displayName(task.cat)}</div>
           <div className="ev-task-sub">{fmtTs(task.createdAt)} · {total} 题{task.testsetName ? ` · ${paperName(task)}` : ''}</div>
           {enhLabel(task) && <span className="badge badge-blue" style={{ marginTop: 3 }} title="本次跑分启用了检索增强，与基线任务同卷对比即为 A/B">{enhLabel(task)}</span>}
+          {task.rerunOf && <span className="badge badge-gray" style={{ marginTop: 3, marginLeft: enhLabel(task) ? 6 : 0 }} title="同卷同参数重测，可与上一条成绩直接对比">重测</span>}
         </div>
         <span style={{ marginLeft: 'auto' }}>{statusBadge}</span>
       </div>
@@ -1864,7 +1918,7 @@ export default function EvalPage() {
               />
             ))}
           </div>
-          {selected && <TaskReport key={selected.id + selected.status} task={selected} />}
+          {selected && <TaskReport key={selected.id + selected.status} task={selected} onRerun={(nid) => setSelectedId(nid)} />}
         </>
       )}
 
