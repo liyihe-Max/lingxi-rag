@@ -26,79 +26,6 @@ const paperName = (t) => {
   return lab ? `${base}（${lab}）` : base;
 };
 
-// ---------- 任务设置弹窗：top_n / 相似度阈值 / 查询改写 / 上下文扩窗 ----------
-function TaskSettingsModal({ task, onClose }) {
-  const { updateEvalSettings } = useStore();
-  const [topN, setTopN] = React.useState(task.topN ?? '');
-  const [threshold, setThreshold] = React.useState(task.threshold ?? 0);
-  const [rewrite, setRewrite] = React.useState(!!task.enhRewrite);
-  const [win, setWin] = React.useState(task.enhWindow || 0);
-  const hasResult = (task.rows || []).length > 0;
-  const save = () => {
-    updateEvalSettings(task.id, {
-      topN: topN === '' ? null : Math.max(1, Math.min(60, Number(topN) || 12)),
-      threshold: Number(threshold) || 0,
-      enhRewrite: rewrite, enhWindow: win,
-    });
-    onClose();
-  };
-  return (
-    <Modal
-      title={`任务设置 · ${displayName(task.cat)}`}
-      onClose={onClose}
-      footer={
-        <>
-          <button className="btn" onClick={onClose}>取消</button>
-          <button className="btn btn-primary" onClick={save}><Icon name="check" size={13} />保存设置</button>
-        </>
-      }
-    >
-      <div className="rl-params" style={{ marginBottom: 10 }}>
-        <label className="rl-param">
-          <span>top_n（送入生成的切片数）</span>
-          <input
-            className="input" type="number" min={1} max={60} style={{ width: 100 }}
-            placeholder="默认" value={topN} aria-label="top_n 送入生成的切片数"
-            onChange={(e) => setTopN(e.target.value)}
-          />
-        </label>
-        <label className="rl-param">
-          <span>相似度阈值 {Number(threshold).toFixed(2)}</span>
-          <input type="range" min="0" max="0.9" step="0.05" value={threshold} aria-label="跑分相似度阈值"
-            onChange={(e) => setThreshold(Number(e.target.value))} />
-        </label>
-      </div>
-      <div className="rl-enh">
-        <span className="rl-label">检索增强</span>
-        <label className="rl-param rl-param-toggle" title="每题先让大模型改写成 3 个检索版本，分别检索后 RRF 融合再统一重排。主攻同义改写类">
-          <span>查询改写 <span className="muted" style={{ fontSize: 11 }}>多查询融合 · 主攻改写类</span></span>
-          <Toggle on={rewrite} onChange={setRewrite} label="任务启用查询改写" />
-        </label>
-        <label className="rl-param" title="命中小切片后自动带出同文档相邻切片，凑成更大上下文。主攻单文档推理类">
-          <span>上下文扩窗 <span className="muted" style={{ fontSize: 11 }}>前后各带 N 个相邻切片</span></span>
-          <select className="input" style={{ width: 120 }} value={win} aria-label="任务上下文扩窗档位" onChange={(e) => setWin(Number(e.target.value))}>
-            <option value={0}>关闭</option>
-            <option value={1}>前后各 1（共3）</option>
-            <option value={2}>前后各 2（共5）</option>
-            <option value={3}>前后各 3（共7）</option>
-          </select>
-        </label>
-        {(rewrite || win > 0)
-          ? <span className="badge badge-blue" style={{ alignSelf: 'center' }}>增强模式（走代理增强问答，每题略慢）</span>
-          : <span className="badge badge-gray" style={{ alignSelf: 'center' }}>基线模式（与历史成绩同口径）</span>}
-      </div>
-      <p className="muted" style={{ fontSize: 12, marginTop: 10, lineHeight: 1.7 }}>
-        {task.status === 'queued'
-          ? '任务还在排队：保存后开跑即按新设置执行。'
-          : hasResult
-            ? '已有结果不会重算。新设置对「继续跑分」的剩余题生效；想整卷按新设置重跑，请新建任务（同卷 A/B 对比）。'
-            : '保存后，下次执行（继续跑分）按新设置进行。'}
-        {' '}top_n 留空＝默认（基线 20 / 增强 12）。
-      </p>
-    </Modal>
-  );
-}
-
 // ---------- 考卷预览弹窗：逐题查看 + 分题型构成 + 导出 JSON + 删除 ----------
 function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
   const { toast } = useStore();
@@ -696,7 +623,14 @@ async function checkEvidence(dsId, row, allDatasets) {
       ? { ...base, verdict: 'full' }
       : { ...base, verdict: 'split', note: '原文完整在库，但被切片边界切断（没有一个切片独立装下整段）——检索可能只召回一半，开上下文扩窗可缓解' };
   }
-  if (ratio >= 0.6) return { ...base, verdict: 'partial', frag, note: `原文约 ${Math.round(ratio * 100)}% 在库，但有缺字/改写——疑似解析丢内容` };
+  // 60%~99%：差一点点。这一步只比了「库 vs 考卷」，对不上的字有三种可能——
+  // ①解析真丢了 ②考卷 evidence 抄写/改写误差 ③表格双栏阅读顺序被打乱（字都在但连不成串）。
+  // 分不清就不能定罪，故先给「疑似」；随后同样走源文件裁判把它定性（2026-12-02 补齐，
+  // 用户反馈 45 题里一堆 99%/94% 全停在「疑似」等于没结论）。
+  const partial = ratio >= 0.6;
+  if (partial && !lib.docId) {
+    return { ...base, verdict: 'partial', frag, note: `原文约 ${Math.round(ratio * 100)}% 在库，但有缺字/改写——疑似解析丢内容` };
+  }
   // 目标文档切片里没有/只剩零碎 → 两级追查：
   // ①源文件裁判（决定性证据）：下载源 PDF 提取解析前原文比对——
   //   原话在源文件里 → 铁证「解析丢内容」；源文件里也没有 → 「考卷依据抄错」
@@ -724,6 +658,32 @@ async function checkEvidence(dsId, row, allDatasets) {
     }
     const sHit = longestHit(evN, srcN);
     const sRatio = evN.length ? sHit.len / evN.length : 0;
+    // 「差一点点」档的定性（2026-12-02）：源文件也读不全这段 → 考卷抄写误差，解析无罪；
+    // 源文件读得更全 → 解析确实少读了字，按缺口大小给结论（不再是含糊的「疑似」）。
+    if (partial) {
+      const miss = Math.max(0, evN.length - len);
+      // 源文件读到的不比库多（±2% 容差）→ 缺的字在「解析前的提取」这一步就没有，
+      // 不是解析器的锅：要么考卷 evidence 抄写/改写有误，要么这段是图表/公式，
+      // 本地提取器（pdfplumber）本身就读不出来。两种都不该判解析丢内容。
+      // 实测 R-003：库 68% / 源 68% 完全相等，若按「源更全」判就冤枉了解析器。
+      if (sRatio <= ratio + 0.02) {
+        return { ...base, verdict: 'bad_evidence', srcRatio: sRatio, frag,
+          note: `库里对上 ${Math.round(ratio * 100)}%，源文件解析前也只对上 ${Math.round(sRatio * 100)}%——缺的字在提取阶段就没有，不是解析丢的：考卷 evidence 抄写/改写有误，或这段是图表/公式（本地提取器读不出）`,
+          next: '解析器无罪。核对这道题的 evidence 是否逐字照抄原文；若原文是图表/公式，需带 OCR/版面识别的解析器才能读进来' };
+      }
+      // 源文件比库读得更全：解析确有缺口。缺口 <5% 属零碎（空格/连字符/公式符号），
+      // 不影响答题；≥5% 才值得重入库。阈值为工程判断。
+      const gapRatio = miss / evN.length;
+      if (gapRatio < 0.05) {
+        return { ...base, verdict: 'partial_minor', srcRatio: sRatio, frag,
+          note: `源文件对上 ${Math.round(sRatio * 100)}%，库里 ${Math.round(ratio * 100)}%——只差 ${miss} 字（${Math.round(gapRatio * 100)}%），多为公式符号/连字符/空格类零碎差异，一般不影响答题`,
+          next: '解析基本完好，不必重入库。这道题若答错，去调试台查召回或看生成层' };
+      }
+      return { ...base, verdict: 'parse_loss', srcRatio: sRatio, locate: src.locate, frag,
+        srcContext: srcN.slice(Math.max(0, srcN.indexOf(sHit.frag) - 15), srcN.indexOf(sHit.frag) + sHit.frag.length + 15),
+        note: `源文件对上 ${Math.round(sRatio * 100)}%，库里只有 ${Math.round(ratio * 100)}%——解析少读了 ${miss} 字（${Math.round(gapRatio * 100)}%）${src.locate ? `，见第 ${src.locate.page} 页` : ''}`,
+        next: '换解析器重新入库（图表/公式密集可试 paper），再重跑这道题' };
+    }
     if (sRatio >= 0.6) {
       const at = srcN.indexOf(sHit.frag);
       const loc = src.locate;
@@ -764,7 +724,8 @@ async function checkEvidence(dsId, row, allDatasets) {
 const EV_VERDICT = {
   full: { cls: 'badge-green', icon: 'check', txt: '证据完整在库', next: '解析无罪 → 点右边「去调试台查召回」，问题在检索或生成层' },
   split: { cls: 'badge-amber', icon: 'warn', txt: '在库但被切断', next: '切片边界切断了依据 → 跑分任务设置里开「上下文扩窗」，或换按标题分块（P1-5b）' },
-  partial: { cls: 'badge-amber', icon: 'warn', txt: '证据部分缺失', next: '解析可能丢了内容 → 去知识库详情页核对该文档切片，必要时重新解析' },
+  partial: { cls: 'badge-amber', icon: 'warn', txt: '证据部分缺失（疑似）', next: '源文件读不到，无法定性 → 去知识库详情页人工核对该文档切片' },
+  partial_minor: { cls: 'badge-blue', icon: 'info', txt: '零碎差异（解析基本完好）', next: '缺口极小，不影响答题 → 这道题若答错，查召回或生成层' },
   mostly_missing: { cls: 'badge-red', icon: 'warn', txt: '证据大段缺失', next: '解析层的锅 → 去知识库详情页看该文档切片，换解析器或重入库' },
   missing: { cls: 'badge-red', icon: 'warn', txt: '证据完全不在库', next: '去知识库详情页看该文档切片，换解析器或重入库' },
   wrong_doc: { cls: 'badge-amber', icon: 'warn', txt: '原文在别的文档', next: '下载目标文档源文件搜原话做最终确认：有 → 解析丢内容；没有 → 考卷标错文档' },
@@ -1065,6 +1026,7 @@ const EV_BATCH_GROUPS = [
   { k: 'ok', txt: '完整在库', cls: 'badge-green', vs: ['full'] },
   { k: 'split', txt: '在库但被切断', cls: 'badge-amber', vs: ['split'] },
   { k: 'loss', txt: '解析丢内容（铁证）', cls: 'badge-red', vs: ['parse_loss'] },
+  { k: 'minor', txt: '零碎差异（解析基本完好）', cls: 'badge-blue', vs: ['partial_minor'] },
   { k: 'partial', txt: '部分/大段缺失（疑似）', cls: 'badge-red', vs: ['partial', 'mostly_missing', 'missing'] },
   { k: 'paper', txt: '考卷问题（依据错/标错文档）', cls: 'badge-amber', vs: ['bad_evidence', 'wrong_doc'] },
   { k: 'nodoc', txt: '文档不在库', cls: 'badge-red', vs: ['nodoc'] },
@@ -1126,7 +1088,8 @@ function EvBatchModal({ task, onClose }) {
   const viewed = viewAt != null ? hist.find((h) => h.at === viewAt) : null;
   const entry = viewed || (st.phase === 'done' ? st.entry : null);
   const shownResults = viewed ? (viewed.results || []) : st.results;
-  const problems = shownResults.filter((x) => !['full', 'split', 'none'].includes(x.verdict));
+  // 零碎差异（partial_minor）已定性为解析基本完好，不算问题题，避免报告里堆一片无行动项的黄条
+  const problems = shownResults.filter((x) => !['full', 'split', 'none', 'partial_minor'].includes(x.verdict));
   return (
     <>
     <Modal title={`解析体检 · ${displayName(task.cat)}（${totalN} 题）`} onClose={onClose}
@@ -1746,7 +1709,7 @@ function TaskReport({ task }) {
 }
 
 // ---------- 任务卡片 ----------
-function TaskCard({ task, active, onSelect, onDelete, onSettings }) {
+function TaskCard({ task, active, onSelect, onDelete }) {
   const info = catInfo(task.cat);
   const [bg, fg] = info?.tint || ['#f8fafc', '#64748b'];
   const rows = task.rows || [];
@@ -1775,14 +1738,8 @@ function TaskCard({ task, active, onSelect, onDelete, onSettings }) {
     >
       {task.status !== 'running' && (
         <span className="ev-task-actions">
-          <button
-            className="btn btn-ghost btn-icon btn-sm"
-            aria-label="任务设置"
-            title="调整 top_n / 相似度阈值 / 查询改写 / 上下文扩窗"
-            onClick={(e) => { e.stopPropagation(); onSettings(); }}
-          >
-            <Icon name="settings" size={14} />
-          </button>
+          {/* 齿轮「任务设置」已移除（2026-12-02 用户拍板）：改完设置已有结果不重算、
+              也无法整卷重跑，实际用不上。要换参数就新建任务做同卷 A/B（新建弹窗里已有这些开关）。 */}
           <button
             className="btn btn-ghost btn-icon btn-sm"
             aria-label="删除该跑分记录"
@@ -1827,7 +1784,6 @@ export default function EvalPage() {
   const [selectedId, setSelectedId] = React.useState(null);
   const [confirmDel, setConfirmDel] = React.useState(null);
   const [genPreview, setGenPreview] = React.useState(null);
-  const [settingsTask, setSettingsTask] = React.useState(null);
 
   // 出题完成（genJob 消失）→ 找到刚保存的新卷，弹预览。
   // 初值 null：完成发生在切页间隙时，挂载后也能补弹（60s 窗口内）。
@@ -1905,7 +1861,6 @@ export default function EvalPage() {
                 active={selected?.id === t.id}
                 onSelect={() => setSelectedId(t.id)}
                 onDelete={() => setConfirmDel(t)}
-                onSettings={() => setSettingsTask(t)}
               />
             ))}
           </div>
@@ -1952,13 +1907,6 @@ export default function EvalPage() {
       </div>
 
       {newOpen && <NewTaskModal onClose={() => setNewOpen(false)} />}
-      {settingsTask && (
-        <TaskSettingsModal
-          key={settingsTask.id}
-          task={evalTasks.find((t) => t.id === settingsTask.id) || settingsTask}
-          onClose={() => setSettingsTask(null)}
-        />
-      )}
       {genPreview && (
         <TestsetPreviewModal name={genPreview.name} items={genPreview.items} testsetId={genPreview.id} onClose={() => setGenPreview(null)} />
       )}

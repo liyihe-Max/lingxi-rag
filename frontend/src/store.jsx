@@ -578,21 +578,6 @@ export function StoreProvider({ children }) {
     setTimeout(() => { pumpEval(); }, 50);
   }, [patchTask, toast, pumpEval]);
 
-  // 任务设置（top_n / 阈值 / 改写 / 扩窗）：排队中改了立即生效；
-  // 已完成/已停止的改后需「继续跑分」或新建任务才按新参数执行（历史结果不重算）
-  const updateEvalSettings = useCallback((id, patch) => {
-    const t = evalTasksRef.current.find((x) => x.id === id);
-    if (!t) return;
-    if (t.status === 'running') { toast('任务正在跑，先停止再改设置', 'error'); return; }
-    patchTask(id, (x) => ({
-      ...x,
-      topN: patch.topN != null ? Number(patch.topN) : null,
-      threshold: patch.threshold != null ? Number(patch.threshold) : null,
-      enhRewrite: !!patch.enhRewrite,
-      enhWindow: Number(patch.enhWindow) || 0,
-    }));
-    toast('任务设置已保存');
-  }, [patchTask, toast]);
 
   const deleteEvalTask = useCallback((id) => {
     const t = evalTasksRef.current.find((x) => x.id === id);
@@ -1054,7 +1039,7 @@ export function StoreProvider({ children }) {
     createSession, deleteSession, updateSession,
     sendMessage, stopGeneration, regenerate, retryMessage, generating,
     chatEnh, setSessionEnh,
-    evalJob, evalTasks, enqueueEval, stopEvalTask, resumeEvalTask, deleteEvalTask, llmGradeTask, updateEvalSettings,
+    evalJob, evalTasks, enqueueEval, stopEvalTask, resumeEvalTask, deleteEvalTask, llmGradeTask,
     labBatches, labBatch, labBatchId, labRunningBatch,
     startLabBatch, runLabBatch, stopLabBatch, abortLabBatch, resumeLabPause,
     openLabBatch, closeLabBatch, deleteLabBatch,
