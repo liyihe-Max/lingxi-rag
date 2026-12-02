@@ -1360,11 +1360,7 @@ function TaskReport({ task }) {
         <button className={`btn btn-sm ${tab === 'all' ? 'btn-primary' : ''}`} onClick={() => setTab('all')}>
           全部题目（{rows.length}）
         </button>
-        {typeFilter && (
-          <button className="btn btn-sm" onClick={() => setTypeFilter(null)}>
-            <Icon name="close" size={12} />取消「{QTYPES[typeFilter].short}」筛选
-          </button>
-        )}
+        {/* 取消筛选按钮已移除（2026-12-02 用户拍板）：再点一次选中的题型卡片即取消，无需重复入口 */}
         <button
           className="btn btn-sm"
           disabled={!!task.llmGrading || !rows.length}
