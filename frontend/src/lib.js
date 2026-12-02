@@ -190,7 +190,12 @@ const QUESTION_PATTERN = [
   /^QUESTION ([0-9]+)/,
 ];
 // RAGFlow qa.py rmPrefix 的前缀词表：问答前缀行（"问：/答：/Q:/A:"）
-const QA_PREFIX = /^(问题|答案|回答|user|assistant|Q|A|Question|Answer|问|答)[\t:： ]+/i;
+// 收紧（2026-12-02，实测依据）：RAGFlow 原版允许「前缀 + 空格」分隔，英文论文正文里
+// `A "whatpu" is a small…`、`A Details of Common Crawl Filtering` 这类行会被当成答案行。
+// 这里一律只认「前缀 + 冒号」（前缀与冒号之间允许 tab/空格），中英文同口径。
+// 代价：无冒号的「问 xxx / 答 xxx」写法不再识别，但这类文档通常走两列表或编号问句路，实测无漏判。
+const QA_Q_PREFIX = /^(问题|Question|Q|问)[\t ]*[:：]/i;
+const QA_A_PREFIX = /^(答案|回答|Answer|A|答)[\t ]*[:：]/i;
 // langchain MarkdownHeaderTextSplitter 的标题行判定（# 后必须跟空格；代码块内不算）
 const mdHeadingLevel = (line) => {
   const m = /^(#{1,6})\s+\S/.exec(line);
@@ -205,11 +210,17 @@ export function contentParserSignal(text) {
   const lines = t.split('\n').map((s) => s.trim()).filter(Boolean);
   if (lines.length < 3) return null;
 
-  // 1) 问答对信号（qa.py 两条路）：a. "问：/答："前缀行成对；b. txt/csv 两列行过半
-  const qPrefix = lines.filter((l) => /^(问|问题|Q|Question)[\t:： ]/i.test(l)).length;
-  const aPrefix = lines.filter((l) => /^(答|答案|回答|A|Answer)[\t:： ]/i.test(l)).length;
-  if (qPrefix >= 3 && aPrefix >= 3 && Math.min(qPrefix, aPrefix) >= 0.5 * Math.max(qPrefix, aPrefix)) {
-    return { id: 'qa', reason: `内容为问答格式（问 ${qPrefix} 行 / 答 ${aPrefix} 行成对），按问答对切` };
+  // 1) 问答对信号（qa.py 两条路）：a. "问：/答："前缀行成对且占全文主体；b. txt/csv 两列行过半
+  const qPrefix = lines.filter((l) => QA_Q_PREFIX.test(l)).length;
+  const aPrefix = lines.filter((l) => QA_A_PREFIX.test(l)).length;
+  // 占比阈值（自定，工程判断 + 实测依据 2026-12-02）：问答前缀行合计需占全文 ≥30% 才算「这篇就是问答稿」。
+  // 只看绝对行数会出事：GPT-3 论文 2895 行里附录 few-shot 示例有问 24/答 36 行（占 2.1%），
+  // 被误判 qa 后按问答对切碎成 553 片、中位数仅 28 字（作者名都被切成「问题：Tom B. Brown∗」），
+  // 同卷跑分远低于 general；InstructGPT 同理（1.3%）。真问答稿这个比例通常 >80%。
+  const qaRatio = (qPrefix + aPrefix) / lines.length;
+  if (qPrefix >= 3 && aPrefix >= 3 && Math.min(qPrefix, aPrefix) >= 0.5 * Math.max(qPrefix, aPrefix)
+    && qaRatio >= 0.3) {
+    return { id: 'qa', reason: `内容为问答格式（问 ${qPrefix} 行 / 答 ${aPrefix} 行成对，占 ${(qaRatio * 100).toFixed(0)}%），按问答对切` };
   }
   const tab2 = lines.filter((l) => l.split('\t').length === 2).length;
   const comma2 = lines.filter((l) => l.split(',').length === 2).length;
@@ -219,7 +230,8 @@ export function contentParserSignal(text) {
   }
   // 问题编号行（QUESTION_PATTERN）+ 问号密度：编号问句成体系才认 qa
   const qBull = lines.filter((l) => !notBullet(l) && QUESTION_PATTERN.some((p) => p.test(l)) && /[？?]\s*$/.test(l)).length;
-  if (qBull >= 5) {
+  // 同样加占比（工程判断）：长文里零星几个编号问句（练习题、附录示例）不该压过正文的编号层级
+  if (qBull >= 5 && qBull / lines.length >= 0.1) {
     return { id: 'qa', reason: `内容含 ${qBull} 个编号问句（第X问/QUESTION N），按问答对切` };
   }
 

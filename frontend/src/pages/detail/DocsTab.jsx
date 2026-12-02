@@ -124,6 +124,31 @@ export default function DocsTab({ ds }) {
   };
   const toggleOne = (id) => setSelected((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
+  // 全库未解析盘点（2026-12-02 报障根因一的防线）：
+  // 实测有 11 篇文档 chunk_count=0 / run=null 从未提交解析，静默混在列表里，
+  // 直到跑分才发现这些文档的题全错。原 Banner 只统计「本页」且无补救入口，故改为全库统计 + 一键补解析。
+  const [unparsed, setUnparsed] = useState(null); // {total, ids, names}
+  const scanUnparsed = useCallback(async () => {
+    try {
+      const ids = [], names = [];
+      let tot = 0;
+      for (let p = 1; p <= 20; p++) {
+        const data = await api.listDocuments(ds.id, p, 100, '');
+        const list = Array.isArray(data?.docs) ? data.docs : [];
+        tot = Number(data?.total) || list.length;
+        for (const d of list) {
+          if (docStatus(d) === 'pending' || (docStatus(d) === 'done' && !d.chunk_count)) {
+            ids.push(d.id); names.push(d.name);
+          }
+        }
+        if (ids.length + 1 > 2000 || list.length < 100 || p * 100 >= tot) break;
+      }
+      setUnparsed({ total: tot, ids, names });
+    } catch { setUnparsed(null); }
+  }, [ds.id]);
+
+  useEffect(() => { scanUnparsed(); }, [scanUnparsed, total, activeCount]);
+
   return (
     <div>
       <div
@@ -144,16 +169,28 @@ export default function DocsTab({ ds }) {
           onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
       </div>
 
-      {(activeCount > 0 || doneCount < total) && (
-        <Banner type={activeCount ? 'blue' : 'amber'} icon={activeCount ? 'refresh' : 'info'}>
-          {activeCount
-            ? <>解析进行中：本页已完成 <b>{doneCount}</b> / <b>{docs.length}</b> 份（共 {total} 份），每 5 秒自动刷新状态</>
-            : <>本页已完成 <b>{doneCount}</b> / <b>{docs.length}</b> 份，仍有文档未解析，解析后才能参与检索</>}
+      {activeCount > 0 && (
+        <Banner type="blue" icon="refresh">
+          解析进行中：本页已完成 <b>{doneCount}</b> / <b>{docs.length}</b> 份（共 {total} 份），每 5 秒自动刷新状态
           {failedIds.length > 0 && (
             <button className="btn btn-sm" onClick={() => parse(failedIds)}>
               <Icon name="refresh" size={13} />重试 {failedIds.length} 份失败文档
             </button>
           )}
+        </Banner>
+      )}
+      {/* 全库未解析警示：跑分前必须清零，否则这些文档的考题必然零召回全错 */}
+      {unparsed?.ids?.length > 0 && (
+        <Banner type="amber" icon="warn" action={
+          <button className="btn btn-sm btn-primary" onClick={async () => { await parse(unparsed.ids); await scanUnparsed(); }}>
+            <Icon name="play" size={13} />一键解析这 {unparsed.ids.length} 份
+          </button>
+        }>
+          <b>全库有 {unparsed.ids.length} 份文档尚未解析</b>（共 {unparsed.total} 份），这些文档的内容<b>不在检索范围内</b>，
+          相关考题会全部答错。跑分或问答前请先解析。
+          <div className="hint" style={{ marginTop: 4 }}>
+            {unparsed.names.slice(0, 5).join('、')}{unparsed.names.length > 5 ? ` 等 ${unparsed.names.length} 份` : ''}
+          </div>
         </Banner>
       )}
 

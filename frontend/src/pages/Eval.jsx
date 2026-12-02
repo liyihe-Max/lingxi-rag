@@ -1,7 +1,7 @@
 import React from 'react';
 import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
-import { BENCHMARK_RUNS, displayName, catInfo, fmtTs, suggestParser, parserLabel, PARSERS, buildParserConfig, chunkerConfig } from '../lib.js';
+import { BENCHMARK_RUNS, displayName, catInfo, fmtTs, suggestParser, parserLabel, PARSERS, buildParserConfig, chunkerConfig, docStatus } from '../lib.js';
 import { Modal, Banner, Confirm, Loading, Toggle, useClickOutside } from '../ui.jsx';
 import * as api from '../api.js';
 import {
@@ -205,6 +205,32 @@ function NewTaskModal({ onClose }) {
   const [enhWindow, setEnhWindow] = React.useState(0);       // P1-5 上下文扩窗（0=关）
   const fileRef = React.useRef(null);
   const uploadTarget = React.useRef(null);
+  // 跑分前防线（2026-12-02 报障根因一）：选中的库若有未解析文档，考题必然零召回全错。
+  // 实测曾有 11 篇 0 切片文档静默混在库里，跑完才发现分数被拖垮——这里在入队前先拦一道。
+  const [unparsed, setUnparsed] = React.useState({}); // { [dsId]: {n, names} }
+
+  React.useEffect(() => {
+    let alive = true;
+    (async () => {
+      for (const id of picked) {
+        if (unparsed[id]) continue;
+        try {
+          const names = [];
+          for (let p = 1; p <= 10; p++) {
+            const data = await api.listDocuments(id, p, 100, '');
+            const docs = Array.isArray(data?.docs) ? data.docs : [];
+            for (const d of docs) {
+              const st = docStatus(d);
+              if (st === 'pending' || (st === 'done' && !d.chunk_count)) names.push(d.name);
+            }
+            if (docs.length < 100 || p * 100 >= (Number(data?.total) || 0)) break;
+          }
+          if (alive) setUnparsed((prev) => ({ ...prev, [id]: { n: names.length, names } }));
+        } catch { if (alive) setUnparsed((prev) => ({ ...prev, [id]: { n: 0, names: [] } })); }
+      }
+    })();
+    return () => { alive = false; };
+  }, [picked]); // eslint-disable-line
 
   const toggleType = (k) => setGenTypes((p) => (p.includes(k) ? p.filter((x) => x !== k) : [...p, k]));
 
@@ -348,6 +374,25 @@ function NewTaskModal({ onClose }) {
       <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={onFile} />
 
       {err && <div style={{ marginBottom: 10 }}><Banner type="amber" icon="warn">{err}</Banner></div>}
+
+      {/* 跑分前拦一道：选中库有未解析文档时明示，避免拿「库里根本没有内容」的库跑分 */}
+      {picked.some((id) => unparsed[id]?.n > 0) && (
+        <div style={{ marginBottom: 10 }}>
+          <Banner type="amber" icon="warn">
+            <b>选中的库有文档尚未解析，跑分会失真</b>
+            {picked.filter((id) => unparsed[id]?.n > 0).map((id) => {
+              const ds = list.find((d) => d.id === id);
+              const u = unparsed[id];
+              return (
+                <div key={id} style={{ fontSize: 12.5, marginTop: 4 }}>
+                  「{ds?.name}」有 <b>{u.n}</b> 份未解析：{u.names.slice(0, 3).join('、')}{u.names.length > 3 ? ` 等 ${u.names.length} 份` : ''}
+                  ——这些文档的内容不在检索范围内，相关考题会全部答错。请先到知识库页解析后再跑分。
+                </div>
+              );
+            })}
+          </Banner>
+        </div>
+      )}
 
       <div className="field">
         <label>选择知识库（来自后端实时列表，可多选）</label>
