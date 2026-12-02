@@ -2,7 +2,7 @@ import React, { createContext, useContext, useEffect, useRef, useState, useCallb
 import * as api from './api.js';
 import {
   CHAT_DEFAULTS, EMBEDDING_MODEL, LLM_ID, RERANK_ID, ZH_PROMPT_CONFIG,
-  buildParserConfig, displayName, uid,
+  buildParserConfig, displayName, uid, suggestParser, parserLabel, chunkerConfig,
 } from './lib.js';
 import { runEval } from './evalRunner.js';
 import { resolveTestset, saveCustomTestset, normalizeTestset, QTYPES, qtypeStats, qtypeOf } from './testsets.js';
@@ -59,6 +59,89 @@ export function StoreProvider({ children }) {
     setToasts((p) => [...p, { id, text, type }]);
     setTimeout(() => setToasts((p) => p.filter((t) => t.id !== id)), 3600);
   }, []);
+
+  // ---------- 上传解析方案（全局后台任务，2026-12-02 修 bug：切页弹窗丢失） ----------
+  // 之前放在 DocsTab 组件里，切页组件卸载 → 弹窗和探测流程全丢。移到 store 后切页照常。
+  // parsePlan = { dsId, dsName, dsParserId, cfg, items: [{doc, name, sug, chosen}], probing, applying }
+  const [parsePlan, setParsePlan] = useState(null);
+  const parsePlanRef = useRef(null);
+  parsePlanRef.current = parsePlan;
+
+  // 上传成功后调用：建方案 → 逐份探测源文本（内容信号选切法）→ 更新推荐
+  const startParsePlan = useCallback(async (ds, uploaded) => {
+    const items = (uploaded || []).filter((d) => d.id).map((d) => {
+      const sug = suggestParser(d.name, ds.name);
+      return { doc: d, name: d.name || '', sug, chosen: sug.id };
+    });
+    if (!items.length) return;
+    // 方案唯一标识：探测循环用它判断"还是同一方案"（不能用 items 引用——首轮更新后引用就变了）
+    const key = uid('plan');
+    setParsePlan({
+      key, dsId: ds.id, dsName: ds.name, dsParserId: ds.parser_id || 'general',
+      cfg: chunkerConfig(ds), items, probing: true, applying: false,
+    });
+    for (let i = 0; i < items.length; i++) {
+      const p = items[i];
+      if (!/\.(pdf|txt|md|markdown|docx|doc|html|htm|xlsx|xls|csv)$/i.test(p.name)) continue;
+      let sug;
+      try {
+        const t = await api.docText(ds.id, p.doc.id, p.name);
+        sug = suggestParser(p.name, ds.name, { scanned: !!t?.scanned, image: !!t?.image, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' });
+      } catch {
+        sug = { ...p.sug, reason: p.sug.reason + '（源文本探测失败，按库名推荐）' };
+      }
+      // 不可变更新：方案已被关闭/替换则丢弃；用户在探测期间手动改选过的文档不覆盖其选择
+      setParsePlan((prev) => {
+        if (!prev || prev.key !== key) return prev;
+        return {
+          ...prev,
+          items: prev.items.map((x, j) => (j === i
+            ? { ...x, sug, chosen: x.chosen === x.sug.id ? sug.id : x.chosen }
+            : x)),
+        };
+      });
+    }
+    setParsePlan((prev) => (prev && prev.key === key ? { ...prev, probing: false } : prev));
+  }, []);
+
+  const choosePlanParser = useCallback((idx, parserId) => {
+    setParsePlan((prev) => (prev ? { ...prev, items: prev.items.map((x, j) => (j === idx ? { ...x, chosen: parserId } : x)) } : prev));
+  }, []);
+
+  const dismissParsePlan = useCallback(() => setParsePlan(null), []);
+
+  // 按方案（或用户改选）逐文档写解析模板并提交解析；返回 {ok, failed}
+  const applyParsePlan = useCallback(async () => {
+    const plan = parsePlanRef.current;
+    if (!plan?.items?.length) return { ok: 0, failed: [] };
+    setParsePlan((prev) => (prev ? { ...prev, applying: true } : prev));
+    const okIds = [];
+    const failed = [];
+    for (const p of plan.items) {
+      try {
+        if (p.chosen !== plan.dsParserId) {
+          await api.updateDocument(plan.dsId, p.doc.id, {
+            parser_id: p.chosen,
+            parser_config: buildParserConfig(plan.cfg.chunk_token_size ?? 128, plan.cfg.overlapped_percent ?? 0, p.chosen),
+          });
+        }
+        okIds.push(p.doc.id);
+      } catch (e) {
+        failed.push(`${p.name}：${e.message}`);
+      }
+    }
+    if (failed.length) toast(`部分文档解析器设置失败（${failed.length} 份），其余继续：${failed[0]}`, 'error');
+    if (okIds.length) {
+      try {
+        await api.parseDocuments(plan.dsId, okIds);
+        toast(`已提交 ${okIds.length} 份文档解析任务`);
+      } catch (e) {
+        toast(`提交解析失败：${e.message}`, 'error');
+      }
+    }
+    setParsePlan(null);
+    return { ok: okIds.length, failed };
+  }, [toast]);
 
   const navigate = useCallback((page, extra = {}) => {
     setRoute({
@@ -976,6 +1059,7 @@ export function StoreProvider({ children }) {
     startLabBatch, runLabBatch, stopLabBatch, abortLabBatch, resumeLabPause,
     openLabBatch, closeLabBatch, deleteLabBatch,
     genJob, startGenTestset, dismissGenJob, cancelGenJob,
+    parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan,
     models, loadModels, saveConfig, loadConfig, testConnection,
     toasts, toast, displayName,
   };

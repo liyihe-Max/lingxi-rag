@@ -2,14 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Icon from '../../icons.jsx';
 import { useStore } from '../../store.jsx';
 import * as api from '../../api.js';
-import { docStatus, isActiveDoc, fmtSize, fmtDateStr, suggestParser, parserLabel, PARSERS, buildParserConfig, chunkerConfig } from '../../lib.js';
+import { docStatus, isActiveDoc, fmtSize, fmtDateStr, parserLabel, PARSERS } from '../../lib.js';
 import { Confirm, Pagination, StatusBadge, FileIcon, SearchBox, Banner, Modal, Loading } from '../../ui.jsx';
 
 const ACCEPT = '.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.txt,.png,.jpg,.jpeg';
 const PAGE_SIZE = 30;
 
 export default function DocsTab({ ds }) {
-  const { toast } = useStore();
+  const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
   const [docs, setDocs] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -22,9 +22,8 @@ export default function DocsTab({ ds }) {
   const [uploading, setUploading] = useState(false);
   const [confirmDel, setConfirmDel] = useState(null);
   const [parsePrompt, setParsePrompt] = useState(null); // 上传返回的 doc ids
-  const [autoPlan, setAutoPlan] = useState(null); // P1-5b 1b：逐文档解析器推荐 [{doc,name,ext,sug,chosen}]
-  const [probing, setProbing] = useState(false);
-  const [applying, setApplying] = useState(false);
+  // P1-5b 1b 解析方案已移到全局 store（切页不丢，2026-12-02 bug 修复）；这里只取本库的方案
+  const plan = parsePlan?.dsId === ds.id ? parsePlan : null;
   const fileRef = useRef(null);
   const pollRef = useRef(null);
 
@@ -80,30 +79,8 @@ export default function DocsTab({ ds }) {
       await load(1, q);
       setPage(1);
       if (ids.length) setParsePrompt(ids); // 不自动触发解析，弹「立即解析 / 稍后」
-      // P1-5b 1b：自动选解析器——先按 后缀+库类别 出推荐，PDF 再探测文字层（扫描版识别）
-      const uploaded = (Array.isArray(data) ? data : []).filter((d) => d.id);
-      if (uploaded.length) {
-        const plan = uploaded.map((d) => ({
-          doc: d, name: d.name || '', sug: suggestParser(d.name, ds.name), chosen: null,
-        }));
-        plan.forEach((p) => { p.chosen = p.sug.id; });
-        setAutoPlan(plan);
-        setProbing(true);
-        // 逐份探测源文本（/rag/doc-text）：PDF 判扫描版 + 全部内容信号判定（看正文结构选切法）
-        // 探测失败不阻塞（退回 后缀+库名 推荐并注明）
-        for (const p of plan) {
-          if (!/\.(pdf|txt|md|markdown|docx|doc|html|htm|xlsx|xls|csv)$/i.test(p.name)) continue;
-          try {
-            const t = await api.docText(ds.id, p.doc.id, p.name);
-            p.sug = suggestParser(p.name, ds.name, { scanned: !!t?.scanned, image: !!t?.image, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' });
-          } catch {
-            p.sug = { ...p.sug, reason: p.sug.reason + '（源文本探测失败，按库名推荐）' };
-          }
-          p.chosen = p.sug.id;
-          setAutoPlan([...plan]);
-        }
-        setProbing(false);
-      }
+      // P1-5b 1b：解析方案交全局 store 跑（探测+推荐），切页/切标签不丢
+      startParsePlan(ds, Array.isArray(data) ? data : []);
     } catch (e) {
       toast(`上传失败：${e.message}`, 'error');
     } finally {
@@ -111,31 +88,13 @@ export default function DocsTab({ ds }) {
     }
   };
 
-  // 按推荐（或用户改选）逐文档写入解析模板，然后提交解析
+  // 按方案解析：store 全局执行（写模板+提交解析），完成后刷新本页列表
   const applyPlanAndParse = async () => {
-    if (!autoPlan?.length) return;
-    setApplying(true);
-    const cfg = chunkerConfig(ds);
-    const okIds = [];
-    const failed = [];
-    for (const p of autoPlan) {
-      try {
-        // 与库模板相同的文档不必单独写配置，直接沿用库级 parser_id
-        if (p.chosen !== (ds.parser_id || 'general')) {
-          await api.updateDocument(ds.id, p.doc.id, {
-            parser_id: p.chosen,
-            parser_config: buildParserConfig(cfg.chunk_token_size ?? 128, cfg.overlapped_percent ?? 0, p.chosen),
-          });
-        }
-        okIds.push(p.doc.id);
-      } catch (e) {
-        failed.push(`${p.name}：${e.message}`);
-      }
+    const r = await applyParsePlan();
+    if (r?.ok) {
+      setSelected((p) => p.filter((id) => !plan?.items.some((x) => x.doc.id === id)));
+      await load(page, q, true);
     }
-    setApplying(false);
-    setAutoPlan(null);
-    if (failed.length) toast(`部分文档解析器设置失败（${failed.length} 份），其余继续：${failed[0]}`, 'error');
-    if (okIds.length) await parse(okIds);
   };
 
   const parse = async (ids) => {
@@ -297,7 +256,7 @@ export default function DocsTab({ ds }) {
           onClose={() => setConfirmDel(null)}
         />
       )}
-      {parsePrompt && !autoPlan && (
+      {parsePrompt && !plan && (
         <Modal
           title="上传成功"
           onClose={() => setParsePrompt(null)}
@@ -315,16 +274,16 @@ export default function DocsTab({ ds }) {
           </p>
         </Modal>
       )}
-      {autoPlan && (
+      {plan && (
         <Modal
           title="解析方案（已自动选择，可改）"
-          onClose={() => { setAutoPlan(null); setParsePrompt(null); }}
+          onClose={() => { dismissParsePlan(); setParsePrompt(null); }}
           footer={
             <>
-              <button className="btn" onClick={() => { setAutoPlan(null); setParsePrompt(null); }}>稍后解析</button>
-              <button className="btn btn-primary" disabled={probing || applying} onClick={async () => { setParsePrompt(null); await applyPlanAndParse(); }}>
-                {(probing || applying) ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="play" size={14} />}
-                {probing ? '正在检测文件…' : applying ? '正在应用…' : '按此方案解析'}
+              <button className="btn" onClick={() => { dismissParsePlan(); setParsePrompt(null); }}>稍后解析</button>
+              <button className="btn btn-primary" disabled={plan.probing || plan.applying} onClick={async () => { setParsePrompt(null); await applyPlanAndParse(); }}>
+                {(plan.probing || plan.applying) ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="play" size={14} />}
+                {plan.probing ? '正在检测文件…' : plan.applying ? '正在应用…' : '按此方案解析'}
               </button>
             </>
           }
@@ -336,12 +295,12 @@ export default function DocsTab({ ds }) {
             <table className="data" style={{ minWidth: 0 }}>
               <thead><tr><th>文件</th><th>推荐解析模板</th><th>依据</th></tr></thead>
               <tbody>
-                {autoPlan.map((p, i) => (
+                {plan.items.map((p, i) => (
                   <tr key={p.doc.id}>
                     <td><div className="file-cell"><FileIcon name={p.name} /><span className="file-name">{p.name}</span></div></td>
                     <td>
                       <select className="select" style={{ width: 190 }} value={p.chosen} aria-label={`为 ${p.name} 选择解析模板`}
-                        onChange={(e) => setAutoPlan((prev) => prev.map((x, j) => (j === i ? { ...x, chosen: e.target.value } : x)))}>
+                        onChange={(e) => choosePlanParser(i, e.target.value)}>
                         {PARSERS.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                       </select>
                     </td>
@@ -354,8 +313,8 @@ export default function DocsTab({ ds }) {
               </tbody>
             </table>
           </div>
-          {autoPlan.some((p) => p.chosen !== p.sug.id) && (
-            <div className="hint" style={{ marginTop: 6 }}>已手动调整 {autoPlan.filter((p) => p.chosen !== p.sug.id).length} 份，将按你改选的模板解析（推荐值：{autoPlan.filter((p) => p.chosen !== p.sug.id).map((p) => parserLabel(p.sug.id)).join('、')}）</div>
+          {plan.items.some((p) => p.chosen !== p.sug.id) && (
+            <div className="hint" style={{ marginTop: 6 }}>已手动调整 {plan.items.filter((p) => p.chosen !== p.sug.id).length} 份，将按你改选的模板解析（推荐值：{plan.items.filter((p) => p.chosen !== p.sug.id).map((p) => parserLabel(p.sug.id)).join('、')}）</div>
           )}
         </Modal>
       )}
