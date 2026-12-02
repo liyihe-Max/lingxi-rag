@@ -995,6 +995,163 @@ function EvidenceCheck({ row, datasetId }) {
   );
 }
 
+// ---------- 库级批量解析体检（P1-6 收尾，2026-12-02） ----------
+// 对任务全部带 evidence 的题逐题跑单题体检逻辑（checkEvidence，文档切片带缓存），
+// 出「证据完整率」报告；结果按任务落盘 localStorage，重入库前后各跑一次即可对比完整率升降。
+const EV_BATCH_KEY = 'lingxi_ev_batch_v1';
+const loadEvBatchHist = () => { try { return JSON.parse(localStorage.getItem(EV_BATCH_KEY) || '{}'); } catch { return {}; } };
+const saveEvBatchHist = (taskId, entry) => {
+  try {
+    const all = loadEvBatchHist();
+    all[taskId] = [entry, ...(all[taskId] || [])].slice(0, 5); // 每任务留最近 5 次
+    localStorage.setItem(EV_BATCH_KEY, JSON.stringify(all));
+  } catch { /* 存储满静默降级 */ }
+};
+// 汇总结论口径：full=完整在库；split=在库但被切断（算"在库"，扩窗可救）；其余为问题档
+const EV_BATCH_GROUPS = [
+  { k: 'ok', txt: '完整在库', cls: 'badge-green', vs: ['full'] },
+  { k: 'split', txt: '在库但被切断', cls: 'badge-amber', vs: ['split'] },
+  { k: 'loss', txt: '解析丢内容（铁证）', cls: 'badge-red', vs: ['parse_loss'] },
+  { k: 'partial', txt: '部分/大段缺失（疑似）', cls: 'badge-red', vs: ['partial', 'mostly_missing', 'missing'] },
+  { k: 'paper', txt: '考卷问题（依据错/标错文档）', cls: 'badge-amber', vs: ['bad_evidence', 'wrong_doc'] },
+  { k: 'nodoc', txt: '文档不在库', cls: 'badge-red', vs: ['nodoc'] },
+  { k: 'skip', txt: '无法体检（无依据）', cls: 'badge-gray', vs: ['none'] },
+];
+function EvBatchModal({ task, onClose }) {
+  const { categoryDatasets, toast } = useStore();
+  const rows = task.rows || [];
+  const [st, setSt] = React.useState({ phase: 'idle', done: 0, results: [] }); // idle | running | done
+  const [reparseFor, setReparseFor] = React.useState(null); // {docName}
+  const abortRef = React.useRef(false);
+  const hist = loadEvBatchHist()[task.id] || [];
+  const checkable = rows.filter((r) => r.evidence && r.targetDoc);
+  const totalN = rows.length;
+
+  const run = async () => {
+    abortRef.current = false;
+    setSt({ phase: 'running', done: 0, results: [] });
+    const results = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (abortRef.current) break;
+      const r = rows[i];
+      let res;
+      try { res = await checkEvidence(task.datasetId, r, categoryDatasets); }
+      catch (e) { res = { verdict: 'none', note: `体检出错：${e.message}` }; }
+      results.push({ id: r.id, question: r.question, targetDoc: r.targetDoc || '', ...res });
+      setSt({ phase: 'running', done: i + 1, results: [...results] });
+    }
+    const checked = results.filter((x) => x.verdict !== 'none');
+    const fullN = results.filter((x) => x.verdict === 'full').length;
+    const inLibN = results.filter((x) => x.verdict === 'full' || x.verdict === 'split').length;
+    const entry = {
+      at: Date.now(), total: rows.length, checked: checked.length,
+      fullN, inLibN,
+      fullRate: checked.length ? fullN / checked.length : null,
+      inLibRate: checked.length ? inLibN / checked.length : null,
+      groups: EV_BATCH_GROUPS.map((g) => ({ k: g.k, n: results.filter((x) => g.vs.includes(x.verdict)).length })),
+      results,
+    };
+    saveEvBatchHist(task.id, entry);
+    setSt({ phase: 'done', done: results.length, results, entry });
+    if (!abortRef.current) toast(`解析体检完成：证据完整率 ${entry.fullRate == null ? '—' : Math.round(entry.fullRate * 100) + '%'}（${fullN}/${checked.length}）`);
+  };
+
+  const entry = st.phase === 'done' ? st.entry : null;
+  const problems = st.results.filter((x) => !['full', 'split', 'none'].includes(x.verdict));
+  return (
+    <Modal title={`解析体检 · ${displayName(task.cat)}（${totalN} 题）`} onClose={onClose}
+      footer={
+        <>
+          {st.phase === 'running'
+            ? <button className="btn btn-danger-solid" onClick={() => { abortRef.current = true; }}>停止</button>
+            : <button className="btn btn-primary" disabled={!checkable.length || !task.datasetId} onClick={run}>
+                <Icon name="doc" size={14} />{st.phase === 'done' ? '重新体检' : `开始体检（${checkable.length} 题有依据）`}
+              </button>}
+          <button className="btn" onClick={onClose}>关闭</button>
+        </>
+      }>
+      <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-2)' }}>
+        拿每道题的<b>原文依据（evidence）</b>与库切片纯文本比对，量化解析层有没有把原文读丢——重入库前后各跑一次，对比完整率即知换解析器是否有效。
+        {!checkable.length && <b style={{ color: 'var(--error)' }}> 本任务没有带依据的题，无法体检（出题/上传考卷时带 evidence 字段）。</b>}
+      </p>
+      {st.phase === 'running' && (
+        <div style={{ margin: '10px 0' }}>
+          <div className="ev-progress"><div style={{ width: `${(st.done / totalN) * 100}%` }} /></div>
+          <span className="muted" style={{ fontSize: 12 }}>逐题比对中 {st.done}/{totalN}（同文档切片只拉一次，已有缓存会很快）</span>
+        </div>
+      )}
+      {entry && (
+        <>
+          <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap', margin: '8px 0' }}>
+            <div>
+              <div className="muted" style={{ fontSize: 11.5 }}>证据完整率（单切片独立装下）</div>
+              <div style={{ fontSize: 24, fontWeight: 800, color: (entry.fullRate ?? 0) >= 0.9 ? 'var(--success)' : '#b45309' }}>
+                {entry.fullRate == null ? '—' : `${Math.round(entry.fullRate * 100)}%`}
+              </div>
+            </div>
+            <div>
+              <div className="muted" style={{ fontSize: 11.5 }}>在库率（含被切断，扩窗可救）</div>
+              <div style={{ fontSize: 24, fontWeight: 800, color: (entry.inLibRate ?? 0) >= 0.9 ? 'var(--success)' : '#b45309' }}>
+                {entry.inLibRate == null ? '—' : `${Math.round(entry.inLibRate * 100)}%`}
+              </div>
+            </div>
+            <div className="muted" style={{ fontSize: 12 }}>可体检 {entry.checked}/{entry.total} 题 · {fmtTs(entry.at)}</div>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+            {EV_BATCH_GROUPS.map((g) => {
+              const n = entry.groups.find((x) => x.k === g.k)?.n || 0;
+              return n ? <span key={g.k} className={`badge ${g.cls}`}>{g.txt} {n}</span> : null;
+            })}
+          </div>
+          {hist.length > 1 && (
+            <div className="hint" style={{ marginBottom: 8 }}>
+              历史对比：{hist.slice(0, 5).map((h, i) => (
+                <span key={h.at} style={{ marginRight: 10 }}>
+                  {i === 0 ? '本次' : fmtTs(h.at)} 完整率 <b>{h.fullRate == null ? '—' : Math.round(h.fullRate * 100) + '%'}</b>
+                  {i > 0 && hist[i - 1] && h.fullRate != null && hist[i - 1].fullRate != null && (
+                    <span style={{ color: hist[i - 1].fullRate >= h.fullRate ? 'var(--success)' : 'var(--error)' }}>
+                      （{hist[i - 1].fullRate >= h.fullRate ? '↑' : '↓'}{Math.abs(Math.round((hist[i - 1].fullRate - h.fullRate) * 100))}pt）
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {st.results.length > 0 && (
+        <div style={{ maxHeight: '42vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {(problems.length ? problems : st.results).map((x) => {
+            const v = EV_VERDICT[x.verdict] || EV_VERDICT.none;
+            return (
+              <div key={x.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px', fontSize: 12.5 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className="ev-q-id">{x.id}</span>
+                  <span className={`badge ${v.cls}`}>{v.txt}</span>
+                  <span style={{ flex: 1, minWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={x.question}>{x.question}</span>
+                  {x.verdict === 'parse_loss' && x.docName && (
+                    <button className="btn btn-sm" onClick={() => setReparseFor({ docName: x.docName })}>
+                      <Icon name="refresh" size={12} />重入库
+                    </button>
+                  )}
+                </div>
+                {x.note && <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>{x.note}</div>}
+              </div>
+            );
+          })}
+          {problems.length > 0 && <div className="muted" style={{ fontSize: 11.5 }}>只列出 {problems.length} 道有问题的题；完整在库/被切断的题不逐条展开。</div>}
+        </div>
+      )}
+      {st.phase === 'idle' && hist.length > 0 && (
+        <Banner type="blue" icon="info">
+          本任务已有 {hist.length} 次体检记录，最近一次（{fmtTs(hist[0].at)}）完整率 <b>{hist[0].fullRate == null ? '—' : Math.round(hist[0].fullRate * 100) + '%'}</b>。重新体检会自动对比升降。
+        </Banner>
+      )}
+      {reparseFor && <ReparseModal datasetId={task.datasetId} docName={reparseFor.docName} onClose={() => setReparseFor(null)} />}
+    </Modal>
+  );
+}
+
 // ---------- 单题卡片（点开看期望/回答/判错依据） ----------
 function QuestionCard({ row, defaultOpen = false, datasetId, selectable, selected, onToggleSelect }) {
   const [open, setOpen] = React.useState(defaultOpen);
@@ -1105,6 +1262,7 @@ function TaskReport({ task }) {
   const acc = rows.length ? aiScore / rows.length : 0;
   const [tab, setTab] = React.useState('wrong'); // wrong | all
   const [typeFilter, setTypeFilter] = React.useState(null); // null | fact | paraphrase | reasoning
+  const [showEvBatch, setShowEvBatch] = React.useState(false); // P1-6 库级批量解析体检
   const [selectedIds, setSelectedIds] = React.useState(() => new Set()); // 勾选送调试台的题
   const toggleSelect = (id) => setSelectedIds((prev) => {
     const next = new Set(prev);
@@ -1414,6 +1572,10 @@ function TaskReport({ task }) {
             重新复核
           </button>
         )}
+        <button className="btn btn-sm" disabled={!rows.length || !task.datasetId} onClick={() => setShowEvBatch(true)}
+          title="库级解析体检：逐题核对原文依据是否完整在库，出证据完整率报告——重入库前后各跑一次对比升降（P1-6）">
+          <Icon name="doc" size={13} />解析体检
+        </button>
         {shown.length > 0 && (
           <>
             <span style={{ width: 1, height: 18, background: 'var(--border)', margin: '0 2px' }} />
@@ -1443,6 +1605,7 @@ function TaskReport({ task }) {
           )}
         </div>
       </div>
+      {showEvBatch && <EvBatchModal task={task} onClose={() => setShowEvBatch(false)} />}
 
       {shown.length === 0 ? (
         <div className="card card-pad" style={{ textAlign: 'center', padding: 36 }}>
