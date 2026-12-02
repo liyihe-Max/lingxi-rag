@@ -175,7 +175,7 @@ export default function SettingsPage() {
               models.map((m) => {
                 const type = Array.isArray(m.model_type) ? m.model_type[0] : m.model_type;
                 const [label, cls] = TYPE_LABEL[type] || [type || '模型', 'badge-gray'];
-                const local = isLocalModel(m.name);
+                const local = isLocalModel(m);
                 return (
                   <div key={m.name} className="model-row">
                     <span className={`m-type badge ${cls}`}>{label}</span>
@@ -183,7 +183,7 @@ export default function SettingsPage() {
                       <div className="mono" style={{ fontWeight: 600, wordBreak: 'break-all' }}>{shortModel(m.name)}</div>
                       <div className="muted" style={{ fontSize: 11.5 }}>实例 {m.instance_name || '—'} · 状态 {m.instance_status || '—'}</div>
                     </div>
-                    <span className={`badge ${local ? 'badge-green' : 'badge-gray'}`}>{local ? '本地' : '云端'}</span>
+                    <span className={`badge ${local ? 'badge-green' : 'badge-gray'}`}>{local ? '内网' : '云端'}</span>
                   </div>
                 );
               })

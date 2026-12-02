@@ -1,23 +1,336 @@
 import React from 'react';
 import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
-import { BENCHMARK_RUNS, displayName, catInfo, fmtTs } from '../lib.js';
-import { Modal, Banner, Confirm } from '../ui.jsx';
+import { BENCHMARK_RUNS, displayName, catInfo, fmtTs, suggestParser, parserLabel, PARSERS, buildParserConfig, chunkerConfig } from '../lib.js';
+import { Modal, Banner, Confirm, Loading, Toggle } from '../ui.jsx';
+import * as api from '../api.js';
+import {
+  BUILTIN_CATS, loadCustomTestsets, saveCustomTestset,
+  deleteCustomTestset, normalizeTestset, QTYPES, qtypeOf, qtypeStats,
+} from '../testsets.js';
 
 const pct = (v) => (v == null ? '—' : `${Math.round(v * 100)}%`);
 
-// ---------- 新建任务弹窗：多选库批量入队，跨库串行执行 ----------
-// 有封存测试集的库（与 public/testsets/*.json 同名）
-const TESTSET_CATS = ['产品技术', '企业规章制度', '客服FAQ问答库', '法律法规', '经营分析数据库'];
+// 跑分任务的检索增强模式标注（P1-4 查询改写 / P1-5 上下文扩窗），用于同卷 A/B 对比
+const enhLabel = (t) => {
+  const parts = [];
+  if (t.enhRewrite) parts.push('查询改写');
+  if (t.enhWindow > 0) parts.push(`扩窗±${t.enhWindow}`);
+  return parts.length ? `增强：${parts.join(' + ')}` : '';
+};
 
+// 考卷显示名：开了增强就在卷名后带标注（下拉/历史/详情统一用这个）
+const paperName = (t) => {
+  const base = t.testsetName || '内置封存卷';
+  const lab = enhLabel(t);
+  return lab ? `${base}（${lab}）` : base;
+};
+
+// ---------- 任务设置弹窗：top_n / 相似度阈值 / 查询改写 / 上下文扩窗 ----------
+function TaskSettingsModal({ task, onClose }) {
+  const { updateEvalSettings } = useStore();
+  const [topN, setTopN] = React.useState(task.topN ?? '');
+  const [threshold, setThreshold] = React.useState(task.threshold ?? 0);
+  const [rewrite, setRewrite] = React.useState(!!task.enhRewrite);
+  const [win, setWin] = React.useState(task.enhWindow || 0);
+  const hasResult = (task.rows || []).length > 0;
+  const save = () => {
+    updateEvalSettings(task.id, {
+      topN: topN === '' ? null : Math.max(1, Math.min(60, Number(topN) || 12)),
+      threshold: Number(threshold) || 0,
+      enhRewrite: rewrite, enhWindow: win,
+    });
+    onClose();
+  };
+  return (
+    <Modal
+      title={`任务设置 · ${displayName(task.cat)}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn btn-primary" onClick={save}><Icon name="check" size={13} />保存设置</button>
+        </>
+      }
+    >
+      <div className="rl-params" style={{ marginBottom: 10 }}>
+        <label className="rl-param">
+          <span>top_n（送入生成的切片数）</span>
+          <input
+            className="input" type="number" min={1} max={60} style={{ width: 100 }}
+            placeholder="默认" value={topN} aria-label="top_n 送入生成的切片数"
+            onChange={(e) => setTopN(e.target.value)}
+          />
+        </label>
+        <label className="rl-param">
+          <span>相似度阈值 {Number(threshold).toFixed(2)}</span>
+          <input type="range" min="0" max="0.9" step="0.05" value={threshold} aria-label="跑分相似度阈值"
+            onChange={(e) => setThreshold(Number(e.target.value))} />
+        </label>
+      </div>
+      <div className="rl-enh">
+        <span className="rl-label">检索增强</span>
+        <label className="rl-param rl-param-toggle" title="每题先让大模型改写成 3 个检索版本，分别检索后 RRF 融合再统一重排。主攻同义改写类">
+          <span>查询改写 <span className="muted" style={{ fontSize: 11 }}>多查询融合 · 主攻改写类</span></span>
+          <Toggle on={rewrite} onChange={setRewrite} label="任务启用查询改写" />
+        </label>
+        <label className="rl-param" title="命中小切片后自动带出同文档相邻切片，凑成更大上下文。主攻单文档推理类">
+          <span>上下文扩窗 <span className="muted" style={{ fontSize: 11 }}>前后各带 N 个相邻切片</span></span>
+          <select className="input" style={{ width: 120 }} value={win} aria-label="任务上下文扩窗档位" onChange={(e) => setWin(Number(e.target.value))}>
+            <option value={0}>关闭</option>
+            <option value={1}>前后各 1（共3）</option>
+            <option value={2}>前后各 2（共5）</option>
+            <option value={3}>前后各 3（共7）</option>
+          </select>
+        </label>
+        {(rewrite || win > 0)
+          ? <span className="badge badge-blue" style={{ alignSelf: 'center' }}>增强模式（走代理增强问答，每题略慢）</span>
+          : <span className="badge badge-gray" style={{ alignSelf: 'center' }}>基线模式（与历史成绩同口径）</span>}
+      </div>
+      <p className="muted" style={{ fontSize: 12, marginTop: 10, lineHeight: 1.7 }}>
+        {task.status === 'queued'
+          ? '任务还在排队：保存后开跑即按新设置执行。'
+          : hasResult
+            ? '已有结果不会重算。新设置对「继续跑分」的剩余题生效；想整卷按新设置重跑，请新建任务（同卷 A/B 对比）。'
+            : '保存后，下次执行（继续跑分）按新设置进行。'}
+        {' '}top_n 留空＝默认（基线 20 / 增强 12）。
+      </p>
+    </Modal>
+  );
+}
+
+// ---------- 考卷预览弹窗：逐题查看 + 分题型构成 + 导出 JSON + 删除 ----------
+function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
+  const { toast } = useStore();
+  const [filter, setFilter] = React.useState('all'); // all | fact | paraphrase | reasoning
+  const [confirmDel, setConfirmDel] = React.useState(false);
+  const stats = qtypeStats(items);
+  const shown = filter === 'all' ? items : items.filter((it) => qtypeOf(it) === filter);
+
+  const download = () => {
+    const blob = new Blob([JSON.stringify(items, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `考卷_${name}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const doDelete = () => {
+    deleteCustomTestset(testsetId);
+    toast('考卷已删除');
+    onDeleted?.(testsetId);
+    onClose();
+  };
+
+  return (
+    <Modal
+      title={`考卷预览 · ${name}`}
+      onClose={onClose}
+      footer={
+        <>
+          {testsetId && (
+            <button className="btn btn-danger-solid" onClick={() => setConfirmDel(true)} title="永久删除这份考卷">
+              <Icon name="trash" size={13} />删除考卷
+            </button>
+          )}
+          <button className="btn" onClick={download}><Icon name="download" size={13} />导出考卷 JSON</button>
+          <button className="btn btn-primary" onClick={onClose}>关闭</button>
+        </>
+      }
+    >
+      {confirmDel && (
+        <Confirm
+          title="删除考卷"
+          message={`确定删除「${name}」吗？${items.length} 道题将被永久移除，此操作不可恢复。已跑过的成绩记录不受影响。`}
+          onConfirm={doDelete}
+          onClose={() => setConfirmDel(false)}
+        />
+      )}
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+        <button className={`btn btn-sm ${filter === 'all' ? 'btn-primary' : ''}`} onClick={() => setFilter('all')}>
+          全部（{items.length}）
+        </button>
+        {Object.entries(QTYPES).map(([k, m]) => stats[k] > 0 && (
+          <button key={k} className={`btn btn-sm ${filter === k ? 'btn-primary' : ''}`} onClick={() => setFilter(k)} title={m.desc}>
+            {m.label}（{stats[k]}）
+          </button>
+        ))}
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '55vh', overflowY: 'auto', paddingRight: 4 }}>
+        {shown.map((it, i) => {
+          const qt = qtypeOf(it);
+          const m = QTYPES[qt];
+          return (
+            <div key={it.id || i} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: '10px 14px', background: 'var(--bg)' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                <span className="ev-q-id">{it.id || `Q-${i + 1}`}</span>
+                <span className={`badge ${m.badge}`} title={m.desc}>{m.label}</span>
+                {it.target_doc && <span className="muted" style={{ fontSize: 11.5, marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '50%' }}>{it.target_doc}</span>}
+              </div>
+              <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.6 }}>{it.question}</div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.7, marginTop: 4 }}>
+                <b>标准答案：</b>{it.expected_answer}
+              </div>
+              {it.evidence && (
+                <div style={{ fontSize: 12, color: 'var(--text-3)', lineHeight: 1.7, marginTop: 4, borderLeft: '3px solid var(--border)', paddingLeft: 8 }}>
+                  原文依据：{it.evidence}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {!shown.length && <p className="muted" style={{ fontSize: 13 }}>该题型下没有题目。</p>}
+      </div>
+    </Modal>
+  );
+}
+
+// ---------- 新建任务弹窗 ----------
+// 知识库列表来自后端真实数据（与知识库页同源），不再硬编码库名。
+// 考卷三种来源：内置封存卷 / 上传 JSON / 由测试文档自动出题。
 function NewTaskModal({ onClose }) {
-  const { conn, enqueueEval, evalTasks } = useStore();
-  const cats = TESTSET_CATS;
-  const [picked, setPicked] = React.useState([cats[0]]);
-  const queuedCount = evalTasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
+  const { conn, enqueueEval, evalTasks, categoryDatasets, datasetsLoading, loadDatasets, toast, genJob, startGenTestset } = useStore();
+  const [picked, setPicked] = React.useState([]);      // 选中的库 id
+  const [customs, setCustoms] = React.useState(() => loadCustomTestsets());
+  const [choice, setChoice] = React.useState({});      // { [dsId]: 'builtin' | testsetId }
+  const [busy, setBusy] = React.useState('');          // 出题/上传中的库 id
+  const [err, setErr] = React.useState('');
+  const [genFor, setGenFor] = React.useState(null);    // 正在为哪个库出题（展开面板）
+  const [genText, setGenText] = React.useState('');
+  const [genCount, setGenCount] = React.useState(20);
+  const [genTypes, setGenTypes] = React.useState(['fact', 'paraphrase', 'reasoning']); // 勾选的题型
+  const [preview, setPreview] = React.useState(null);  // { name, items } 考卷预览
+  const [enhRewrite, setEnhRewrite] = React.useState(false); // P1-4 查询改写（默认关＝基线）
+  const [enhWindow, setEnhWindow] = React.useState(0);       // P1-5 上下文扩窗（0=关）
+  const fileRef = React.useRef(null);
+  const uploadTarget = React.useRef(null);
 
-  const toggle = (c) => setPicked((p) => (p.includes(c) ? p.filter((x) => x !== c) : [...p, c]));
-  const start = () => { enqueueEval(picked); onClose(); };
+  const toggleType = (k) => setGenTypes((p) => (p.includes(k) ? p.filter((x) => x !== k) : [...p, k]));
+
+  React.useEffect(() => { if (conn.status === 'ok') loadDatasets(); }, [conn.status]); // eslint-disable-line
+
+  const queuedCount = evalTasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
+  // 与知识库页同一口径（隐藏 test-*/bank-* 历史实验库），保证所有选库处同步
+  const list = Array.isArray(categoryDatasets) ? categoryDatasets : [];
+
+  // 某库可用的考卷：内置卷（同名）+ 绑定该库的自定义卷
+  const optionsFor = (ds) => {
+    const opts = [];
+    if (BUILTIN_CATS.includes(ds.name)) opts.push({ key: 'builtin', label: '内置封存卷', n: 20 });
+    customs.filter((c) => c.cat === ds.name).forEach((c) => {
+      opts.push({ key: c.id, label: c.name, n: c.items.length, source: c.source });
+    });
+    return opts;
+  };
+
+  const toggle = (ds) => {
+    const opts = optionsFor(ds);
+    setPicked((p) => {
+      if (p.includes(ds.id)) return p.filter((x) => x !== ds.id);
+      if (!opts.length) { toast(`「${ds.name}」还没有考卷，请先上传或自动出题`, 'error'); return p; }
+      setChoice((c) => ({ ...c, [ds.id]: c[ds.id] || opts[0].key }));
+      return [...p, ds.id];
+    });
+  };
+
+  const totalQ = picked.reduce((sum, id) => {
+    const ds = list.find((d) => d.id === id);
+    if (!ds) return sum;
+    const key = choice[id] || 'builtin';
+    if (key === 'builtin') return sum + 20;
+    return sum + (customs.find((c) => c.id === key)?.items.length || 0);
+  }, 0);
+
+  // ---- 上传 JSON 考卷 ----
+  const onPickFile = (ds) => { uploadTarget.current = ds; fileRef.current?.click(); };
+  const onFile = async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    const ds = uploadTarget.current;
+    if (!f || !ds) return;
+    setErr(''); setBusy(ds.id);
+    try {
+      const text = await f.text();
+      const parsed = JSON.parse(text);
+      const r = normalizeTestset(Array.isArray(parsed) ? parsed : parsed.items, ds.name);
+      if (!r.ok) throw new Error(r.error);
+      const saved = saveCustomTestset({
+        name: f.name.replace(/\.json$/i, ''), cat: ds.name, source: 'upload', items: r.items,
+      });
+      setCustoms(loadCustomTestsets());
+      setChoice((c) => ({ ...c, [ds.id]: saved.id }));
+      setPicked((p) => (p.includes(ds.id) ? p : [...p, ds.id]));
+      toast(`考卷已导入：${r.items.length} 题${r.skipped?.length ? `（跳过 ${r.skipped.length} 条不合格）` : ''}`);
+    } catch (ex) {
+      setErr(`导入失败：${ex.message}`);
+    } finally { setBusy(''); }
+  };
+
+  // ---- 自动出题：后台任务模式（服务端生成+落盘，刷新/切页不丢） ----
+  const doGenerate = async (ds, useSeed) => {
+    if (!genTypes.length) { setErr('请至少勾选一种题型'); return; }
+    setErr(''); setBusy(ds.id);
+    try {
+      const qtypes = ['fact', 'paraphrase', 'reasoning'].filter((k) => genTypes.includes(k));
+      await startGenTestset({
+        dsId: ds.id, dsName: ds.name,
+        count: Number(genCount) || 20, qtypes,
+        seedText: useSeed ? genText.trim() : '',
+      });
+      setGenFor(null); setGenText('');
+      toast('出题任务已在后台启动，可关闭本窗口或切换页面，完成后自动保存考卷');
+    } catch (ex) {
+      setErr(`出题失败：${ex.message}`);
+    } finally { setBusy(''); }
+  };
+
+  // 出题完成后：刷新考卷列表并自动选中新卷（弹窗还开着时）
+  const prevGenRef = React.useRef(genJob);
+  React.useEffect(() => {
+    const prev = prevGenRef.current;
+    prevGenRef.current = genJob;
+    if (!(prev?.status === 'running' && !genJob)) return; // 只处理 running → 完成
+    const fresh = loadCustomTestsets();
+    setCustoms(fresh);
+    const newest = fresh.find((c) => c.source === 'generated' && Date.now() - c.createdAt < 60000);
+    if (newest) {
+      const ds = list.find((d) => d.name === newest.cat);
+      if (ds) {
+        setChoice((c) => ({ ...c, [ds.id]: newest.id }));
+        setPicked((p) => (p.includes(ds.id) ? p : [...p, ds.id]));
+      }
+      setPreview({ id: newest.id, name: newest.name, items: newest.items });
+    }
+  }, [genJob]); // eslint-disable-line
+
+  const removeCustom = (id) => {
+    deleteCustomTestset(id);
+    setCustoms(loadCustomTestsets());
+    setChoice((c) => {
+      const n = { ...c };
+      Object.keys(n).forEach((k) => { if (n[k] === id) delete n[k]; });
+      return n;
+    });
+    toast('考卷已删除');
+  };
+
+  const start = () => {
+    const specs = picked.map((id) => {
+      const ds = list.find((d) => d.id === id);
+      const key = choice[id] || 'builtin';
+      const spec = { cat: ds.name, datasetId: ds.id, enhRewrite, enhWindow };
+      if (key !== 'builtin') {
+        const c = customs.find((x) => x.id === key);
+        spec.testsetId = key;
+        spec.testsetItems = c?.items;
+        spec.testsetName = c?.name;
+        spec.total = c?.items.length;
+      }
+      return spec;
+    });
+    enqueueEval(specs); onClose();
+  };
 
   return (
     <Modal
@@ -26,42 +339,154 @@ function NewTaskModal({ onClose }) {
       footer={
         <>
           <button className="btn" onClick={onClose}>取消</button>
-          <button className="btn btn-primary" onClick={start} disabled={!picked.length || conn.status !== 'ok'}>
-            <Icon name="play" size={14} />加入队列（{picked.length} 个库 · {picked.length * 20} 题）
+          <button className="btn btn-primary" onClick={start} disabled={!picked.length || conn.status !== 'ok' || !!busy}>
+            <Icon name="play" size={14} />加入队列（{picked.length} 个库 · {totalQ} 题）
           </button>
         </>
       }
     >
+      <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={onFile} />
+
+      {err && <div style={{ marginBottom: 10 }}><Banner type="amber" icon="warn">{err}</Banner></div>}
+
       <div className="field">
-        <label>选择知识库（可多选，每库 20 题封存测试集）</label>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {cats.map((c) => {
-            const info = catInfo(c);
-            const on = picked.includes(c);
-            return (
-              <label
-                key={c}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px',
+        <label>选择知识库（来自后端实时列表，可多选）</label>
+        {conn.status !== 'ok' ? (
+          <p className="muted" style={{ fontSize: 13 }}>后端未连接，无法加载知识库。</p>
+        ) : datasetsLoading && !list.length ? (
+          <Loading text="正在加载知识库…" />
+        ) : !list.length ? (
+          <p className="muted" style={{ fontSize: 13 }}>还没有知识库，请先在知识库页建库。</p>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {list.map((ds) => {
+              const info = catInfo(ds.name);
+              const opts = optionsFor(ds);
+              const on = picked.includes(ds.id);
+              const sel = choice[ds.id] || opts[0]?.key;
+              const working = busy === ds.id;
+              return (
+                <div key={ds.id} style={{
                   border: `1px solid ${on ? 'var(--primary)' : 'var(--border)'}`,
                   background: on ? 'var(--primary-soft)' : 'var(--bg)',
-                  borderRadius: 10, cursor: 'pointer', transition: 'all .15s',
-                }}
-              >
-                <input type="checkbox" checked={on} onChange={() => toggle(c)} style={{ accentColor: 'var(--primary)' }} />
-                <span style={{ fontSize: 17 }}>{info.icon}</span>
-                <span style={{ fontWeight: 600, fontSize: 13.5 }}>{c}</span>
-                <span className="badge badge-gray" style={{ marginLeft: 'auto' }}>20 题</span>
-              </label>
-            );
-          })}
-        </div>
+                  borderRadius: 10, transition: 'all .15s',
+                }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', cursor: 'pointer' }}>
+                    <input type="checkbox" checked={on} onChange={() => toggle(ds)} style={{ accentColor: 'var(--primary)' }} />
+                    <span style={{ fontSize: 17 }}>{info.icon}</span>
+                    <span style={{ fontWeight: 600, fontSize: 13.5 }}>{ds.name}</span>
+                    <span className={`badge ${opts.length ? 'badge-gray' : 'badge-amber'}`} style={{ marginLeft: 'auto' }}>
+                      {opts.length ? `${opts.find((o) => o.key === sel)?.n ?? 0} 题` : '无考卷'}
+                    </span>
+                  </label>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 14px 10px', flexWrap: 'wrap' }}>
+                    {opts.length > 0 && (
+                      <select
+                        value={sel}
+                        onChange={(e) => setChoice((c) => ({ ...c, [ds.id]: e.target.value }))}
+                        style={{ fontSize: 12.5, padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)', maxWidth: 240 }}
+                      >
+                        {opts.map((o) => (
+                          <option key={o.key} value={o.key}>{o.label}（{o.n} 题）</option>
+                        ))}
+                      </select>
+                    )}
+                    <button className="btn btn-sm btn-ghost" onClick={() => onPickFile(ds)} disabled={working}>
+                      <Icon name="upload" size={12} />上传考卷
+                    </button>
+                    <button className="btn btn-sm btn-ghost" onClick={() => { setGenFor(genFor === ds.id ? null : ds.id); setErr(''); }} disabled={working}>
+                      <Icon name="bolt" size={12} />自动出题
+                    </button>
+                    {sel && sel !== 'builtin' && (
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => { const c = customs.find((x) => x.id === sel); if (c) setPreview({ id: c.id, name: c.name, items: c.items }); }}
+                        disabled={working}
+                        title="打开考卷逐题查看"
+                      >
+                        <Icon name="eye" size={12} />查看考卷
+                      </button>
+                    )}
+                    {sel && sel !== 'builtin' && (
+                      <button className="btn btn-sm btn-ghost" onClick={() => removeCustom(sel)} disabled={working}>
+                        <Icon name="trash" size={12} />删除该卷
+                      </button>
+                    )}
+                    {working && <span className="muted" style={{ fontSize: 12 }}><Icon name="refresh" size={12} className="spin" />处理中…</span>}
+                  </div>
+
+                  {genFor === ds.id && (
+                    <div style={{ padding: '0 14px 12px', borderTop: '1px dashed var(--border)', marginTop: 2, paddingTop: 10 }}>
+                      <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
+                        粘贴测试文档原文由回答模型出题；留空则直接用<b>该库已解析的文档</b>出题。
+                        题目答案均取自原文，生成后建议先抽查几道再跑分。
+                      </p>
+                      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+                        <span style={{ fontSize: 12.5 }}>题型</span>
+                        {Object.entries(QTYPES).map(([k, m]) => (
+                          <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12.5, cursor: 'pointer' }} title={m.desc}>
+                            <input type="checkbox" checked={genTypes.includes(k)} onChange={() => toggleType(k)} style={{ accentColor: 'var(--primary)' }} />
+                            {m.label}
+                          </label>
+                        ))}
+                        <span className="muted" style={{ fontSize: 11.5 }}>题数按勾选均分</span>
+                      </div>
+                      <textarea
+                        value={genText}
+                        onChange={(e) => setGenText(e.target.value)}
+                        placeholder="可选：粘贴测试文档内容（留空＝用库内文档）"
+                        rows={4}
+                        style={{ width: '100%', fontSize: 12.5, padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)', resize: 'vertical', fontFamily: 'inherit' }}
+                      />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+                        <span style={{ fontSize: 12.5 }}>出题总数</span>
+                        <input type="number" min={1} max={60} value={genCount} onChange={(e) => setGenCount(e.target.value)}
+                          style={{ width: 64, fontSize: 12.5, padding: '3px 6px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)' }} />
+                        <button className="btn btn-sm btn-primary" onClick={() => doGenerate(ds, !!genText.trim())} disabled={working || !genTypes.length || genJob?.status === 'running'}>
+                          {working ? '启动中…' : genJob?.status === 'running' ? '后台出题中…' : genText.trim() ? '用粘贴内容出题' : '用库内文档出题'}
+                        </button>
+                        <span className="muted" style={{ fontSize: 11.5 }}>后台生成，可关窗/切页/刷新，完成自动保存</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
-      <p style={{ margin: '10px 0 0', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
+      <div className="rl-enh" style={{ marginTop: 12 }}>
+        <span className="rl-label">检索增强（A/B 对比用）</span>
+        <label className="rl-param rl-param-toggle" title="每题先让大模型改写成 3 个检索版本，分别检索后 RRF 融合再统一重排。主攻同义改写类">
+          <span>查询改写 <span className="muted" style={{ fontSize: 11 }}>多查询融合 · 主攻改写类</span></span>
+          <Toggle on={enhRewrite} onChange={setEnhRewrite} label="跑分启用查询改写" />
+        </label>
+        <label className="rl-param" title="命中小切片后自动带出同文档相邻切片，凑成更大上下文。主攻单文档推理类">
+          <span>上下文扩窗 <span className="muted" style={{ fontSize: 11 }}>前后各带 N 个相邻切片</span></span>
+          <select className="input" style={{ width: 120 }} value={enhWindow} onChange={(e) => setEnhWindow(Number(e.target.value))}>
+            <option value={0}>关闭</option>
+            <option value={1}>前后各 1（共3）</option>
+            <option value={2}>前后各 2（共5）</option>
+            <option value={3}>前后各 3（共7）</option>
+          </select>
+        </label>
+        {(enhRewrite || enhWindow > 0)
+          ? <span className="badge badge-blue" style={{ alignSelf: 'center' }}>增强模式（走代理增强问答，每题略慢）</span>
+          : <span className="badge badge-gray" style={{ alignSelf: 'center' }}>基线模式（与历史成绩同口径）</span>}
+      </div>
+      <p style={{ margin: '8px 0 0', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
         多个任务<b>按加入顺序串行执行</b>（一个跑完自动跑下一个），全程后台运行，结果永久保存在本机浏览器，可随时删除。
         {queuedCount > 0 && <> 当前队列中还有 <b>{queuedCount}</b> 个任务。</>}
         跑分使用独立临时会话，智能问答提问时自动让路。
       </p>
+      {preview && (
+        <TestsetPreviewModal
+          name={preview.name} items={preview.items} testsetId={preview.id}
+          onClose={() => setPreview(null)}
+          onDeleted={(id) => { setCustoms(loadCustomTestsets()); setChoice((c) => { const n = { ...c }; Object.keys(n).forEach((k) => { if (n[k] === id) delete n[k]; }); return n; }); }}
+        />
+      )}
     </Modal>
   );
 }
@@ -85,27 +510,528 @@ function AccRing({ value, size = 132 }) {
       <div className="ev-ring-txt">
         <div>
           <div className="ev-ring-num" style={{ color }}>{pct(v)}</div>
-          <div className="ev-ring-cap">答案正确率</div>
+          <div className="ev-ring-cap">综合得分率</div>
         </div>
       </div>
     </div>
   );
 }
 
+// ---------- 证据在库体检（P1-6：解析层归因，纯文本比对不走大模型） ----------
+// 思路来自 HiChunk/HiCBench 的 Evidence Recall：拿考卷 evidence（原文依据）当标准答案，
+// 检查它是否完整落在该文档的切片里 → 分清「解析丢内容」还是「检索没召回」。
+const evNorm = (s) => String(s || '')
+  // 先去 HTML 标签：laws/manual 等结构模板把表格存成 <table><tr><td> HTML，
+  // 标签字母不是标点，不去掉会"内容明明在库却判缺失"（艾艾精工持股表实测踩到）
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/[，。？！；：、（）()\[\]【】《》〈〉「」『』"'""''·…—\-\s]/g, '')
+  .replace(/,/g, '')
+  .toLowerCase();
+const stripExt = (s) => String(s || '').replace(/\.[a-z0-9]+$/i, '');
+// 最长连续命中片段：evidence 里能在库文本中找到的最长连续子串（采样步长4，二分长度）
+function longestHit(evN, libN) {
+  if (!evN || !libN) return { len: 0, frag: '' };
+  let lo = 0, hi = Math.min(evN.length, 200), best = 0, bestAt = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (mid === 0) { lo = 1; continue; }
+    let found = -1;
+    for (let i = 0; i + mid <= evN.length; i += 4) {
+      if (libN.includes(evN.slice(i, i + mid))) { found = i; break; }
+    }
+    if (found >= 0) { best = mid; bestAt = found; lo = mid + 1; } else hi = mid - 1;
+  }
+  // 精修起点（步长4可能错过最优起点）
+  for (let i = Math.max(0, bestAt - 4); i < Math.min(bestAt + 4, evN.length - best + 1); i++) {
+    if (libN.includes(evN.slice(i, i + best + 1))) { best += 1; bestAt = i; }
+  }
+  // 完整命中时直接取全长（二分上界200会截断长证据的显示值）
+  if (libN.includes(evN)) return { len: evN.length, frag: evN };
+  return { len: best, frag: evN.slice(bestAt, bestAt + best) };
+}
+
+// 文档切片缓存：同一文档多题体检只拉一次（page_size 上限 100，实测 200 报错）
+const evDocCache = new Map();
+async function fetchDocChunks(dsId, doc) {
+  const chunks = [];
+  for (let p = 1; p <= 20; p++) {
+    const cd = await api.listChunks(dsId, doc.id, p, 100);
+    const arr = Array.isArray(cd?.chunks) ? cd.chunks : [];
+    chunks.push(...arr);
+    if (chunks.length >= (Number(cd?.total) || 0) || !arr.length) break;
+  }
+  // 按页码+坐标排序还原阅读顺序（positions: [页,x1,x2,y1,y2]）
+  const posOf = (c) => { const p = c.positions?.[0]; return p ? [p[0], p[3], p[1]] : [9999, 0, 0]; };
+  chunks.sort((a, b) => { const pa = posOf(a), pb = posOf(b); return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2]; });
+  return { docName: doc.name, chunkN: chunks.length, libN: chunks.map((c) => evNorm(c.content)).join(''), singleN: chunks.map((c) => evNorm(c.content)) };
+}
+async function loadDocChunks(dsId, targetDoc) {
+  const key = `${dsId}:${targetDoc}`;
+  if (evDocCache.has(key)) return evDocCache.get(key);
+  const promise = (async () => {
+    const t = stripExt(targetDoc);
+    // 按文件名关键词搜文档（宽松包含匹配，与跑分引用判定同口径）
+    const dd = await api.listDocuments(dsId, 1, 30, t.slice(0, 12));
+    const docs = Array.isArray(dd?.docs) ? dd.docs : [];
+    const doc = docs.find((d) => stripExt(d.name) === t)
+      || docs.find((d) => stripExt(d.name).includes(t) || t.includes(stripExt(d.name)));
+    if (!doc) return { error: `库里没找到文档「${targetDoc}」——可能没上传或已删除` };
+    const lib = await fetchDocChunks(dsId, doc);
+    if (!lib.chunkN) return { error: `文档「${doc.name}」在库但没有任何切片——解析可能失败` };
+    return { ...lib, docId: doc.id };
+  })();
+  evDocCache.set(key, promise);
+  promise.catch(() => evDocCache.delete(key));
+  return promise;
+}
+
+// 全库追查（missing/mostly_missing 时自动触发）：一步分清「解析丢内容」还是「考卷标错文档」。
+// 两阶段：①拿依据原文当查询，对全部库做一次检索（引擎索引秒级定位候选文档）
+//        ②只对候选文档（排除已查过的目标文档，最多3篇）拉切片做纯文本精确比对确认。
+// 比逐篇全扫快几个量级：34000 切片的库群逐篇扫要几十分钟，检索定位只要几秒。
+const evAllCache = new Map();
+async function scanAllDocs(evN, evidence, datasets, excludeDsId, excludeDocName) {
+  const key = `${evN}|${datasets.map((d) => d.id).join(',')}|${excludeDsId}:${excludeDocName}`;
+  if (evAllCache.has(key)) return evAllCache.get(key);
+  const promise = (async () => {
+    // 1. 用原文依据检索全部库，收集候选文档（chunk 自带 dataset_id/document_id，精确归属）
+    const cand = new Map(); // `${dsId}|${docId}` -> {ds, doc, hits}
+    try {
+      const r = await api.retrieval({
+        question: String(evidence).slice(0, 500),
+        dataset_ids: datasets.map((d) => d.id),
+        page: 1, page_size: 20, similarity_threshold: 0, vector_similarity_weight: 0.3,
+      });
+      for (const c of (Array.isArray(r?.chunks) ? r.chunks : [])) {
+        const ds = datasets.find((d) => d.id === c.dataset_id);
+        const name = c.document_keyword || c.docnm_kwd || '';
+        if (!ds || !c.document_id) continue;
+        if (ds.id === excludeDsId && name === excludeDocName) continue; // 目标文档已精确查过
+        const k = `${ds.id}|${c.document_id}`;
+        const e = cand.get(k) || { ds, doc: { id: c.document_id, name }, hits: 0 };
+        e.hits += 1; cand.set(k, e);
+      }
+    } catch { return { found: null, searched: false, verified: 0 }; }
+    const list = [...cand.values()].sort((a, b) => b.hits - a.hits).slice(0, 3);
+    // 2. 候选文档逐篇拉切片精确比对（带上下文片段方便肉眼确认）
+    for (let i = 0; i < list.length; i++) {
+      const { ds, doc } = list[i];
+      try {
+        const lib = await fetchDocChunks(ds.id, doc);
+        if (!lib.chunkN) continue;
+        const hit = longestHit(evN, lib.libN);
+        const ratio = evN.length ? hit.len / evN.length : 0;
+        if (ratio >= 0.6) {
+          const at = lib.libN.indexOf(hit.frag);
+          return { found: { dsName: ds.name, docName: lib.docName, ratio, frag: hit.frag,
+            context: lib.libN.slice(Math.max(0, at - 15), at + hit.frag.length + 15) }, searched: true, verified: i + 1 };
+        }
+      } catch { /* 单篇失败跳过 */ }
+    }
+    return { found: null, searched: true, verified: list.length };
+  })();
+  evAllCache.set(key, promise);
+  promise.catch(() => evAllCache.delete(key));
+  return promise;
+}
+
+async function checkEvidence(dsId, row, allDatasets) {
+  if (!row.evidence) return { verdict: 'none', note: '这道题没有存原文依据（evidence），无法体检。上传考卷时带上 evidence 字段即可支持。' };
+  if (!dsId) return { verdict: 'none', note: '任务未绑定知识库 id，无法定位文档' };
+  const lib = await loadDocChunks(dsId, row.targetDoc || '');
+  if (lib.error) return { verdict: 'nodoc', note: lib.error };
+  const evN = evNorm(row.evidence);
+  const { len, frag } = longestHit(evN, lib.libN);
+  const ratio = evN.length ? len / evN.length : 0;
+  const base = { docName: lib.docName, chunkN: lib.chunkN, evLen: evN.length, hitLen: len, ratio };
+  if (lib.libN.includes(evN)) {
+    // 完整在库。再看单切片是否装得下：装不下=被切片边界切断，检索可能只召回一半
+    const inOne = lib.singleN.some((s) => s.includes(evN));
+    return inOne
+      ? { ...base, verdict: 'full' }
+      : { ...base, verdict: 'split', note: '原文完整在库，但被切片边界切断（没有一个切片独立装下整段）——检索可能只召回一半，开上下文扩窗可缓解' };
+  }
+  if (ratio >= 0.6) return { ...base, verdict: 'partial', frag, note: `原文约 ${Math.round(ratio * 100)}% 在库，但有缺字/改写——疑似解析丢内容` };
+  // 目标文档切片里没有/只剩零碎 → 两级追查：
+  // ①源文件裁判（决定性证据）：下载源 PDF 提取解析前原文比对——
+  //   原话在源文件里 → 铁证「解析丢内容」；源文件里也没有 → 「考卷依据抄错」
+  // ②源文件拿不到时降级：全库检索定位 + 精确核对（大概率归因，非铁证）
+  const mostly = len >= 6;
+  const baseVerdict = mostly ? 'mostly_missing' : 'missing';
+  let src = null;
+  if (lib.docId) {
+    try {
+      const t = await api.docText(dsId, lib.docId, lib.docName, row.evidence || '');
+      if (t?.ok) src = { text: t.text || '', scanned: !!t.scanned, image: !!t.image, locate: t.locate || null };
+    } catch { /* 接口不可用（旧代理/不支持的格式）→ 走降级追查 */ }
+  }
+  if (src) {
+    const srcN = evNorm(src.text);
+    if (src.image) {
+      return { ...base, verdict: 'parse_loss',
+        note: '源文件是图片——内容全靠 OCR（看图识字）读出，解析器不带 OCR 或识别不准都会丢内容。本地无法直接核对图片文字',
+        next: '给该文档换带 OCR 的解析器重新入库；或人工打开图片核对原话是否存在' };
+    }
+    if (!srcN && src.scanned) {
+      return { ...base, verdict: 'parse_loss',
+        note: '源文件是扫描版 PDF（没有文字层）——解析器不带 OCR 时整页内容都会丢，这就是缺证据的原因',
+        next: '给该文档换带 OCR 的解析器重新入库' };
+    }
+    const sHit = longestHit(evN, srcN);
+    const sRatio = evN.length ? sHit.len / evN.length : 0;
+    if (sRatio >= 0.6) {
+      const at = srcN.indexOf(sHit.frag);
+      const loc = src.locate;
+      return { ...base, verdict: 'parse_loss', srcRatio: sRatio, locate: loc,
+        srcContext: srcN.slice(Math.max(0, at - 15), at + sHit.frag.length + 15),
+        note: `原话在源文件里（匹配 ${Math.round(sRatio * 100)}%${loc ? `，第 ${loc.page} 页` : ''}），但切片里没有——铁证：解析把这段丢了（如 PDF 图表/公式/扫描页没读进来）`,
+        next: `去知识库详情页给该文档换解析器（如 PDF 改 paper/ocr）重新入库${loc ? `，重点核对第 ${loc.page} 页是否读全` : ''}，再重跑这道题` };
+    }
+    return { ...base, verdict: 'bad_evidence', srcRatio: sRatio,
+      note: `源文件里也没有这段原话（最长仅匹配 ${sHit.len} 字）——考卷的 evidence 抄错/改写了，或 target_doc 挂错文档。不是解析的问题`,
+      next: '核对出卷来源，修正这道题的 evidence（逐字照抄原文）或 target_doc 后重跑；新版出题已带逐字质检，可重新生成考卷' };
+  }
+  // 降级：源文件文本拿不到 → 全库检索追查
+  const scan = allDatasets?.length
+    ? await scanAllDocs(evN, row.evidence, allDatasets, dsId, lib.docName)
+    : null;
+  if (scan?.found) {
+    const f = scan.found;
+    return { ...base, verdict: 'wrong_doc', scan,
+      note: `在「${f.dsName} / ${f.docName}」里找到了这段原文（匹配 ${Math.round(f.ratio * 100)}%）——大概率是考卷标错目标文档。例外：若两篇文档本来就含同一条款（如都抄自同一法规），也可能是目标文档解析丢了这段`,
+      next: `最终确认：去知识库页下载目标文档源文件，搜这句话——源文件里有 → 解析丢内容，重入库；源文件里没有 → 考卷标错，把 target_doc 改成「${f.docName}」后重跑` };
+  }
+  if (scan?.searched) {
+    return { ...base, verdict: baseVerdict, scan,
+      note: mostly
+        ? `目标文档只有零碎片段（最长 ${len} 字），全库检索定位也没在别的文档找到——大概率解析丢内容（源文件裁判不可用，未能铁证）`
+        : '已用全库检索追查，别的文档里也没有这段原文——大概率解析丢内容（源文件裁判不可用，未能铁证）',
+      next: '去知识库详情页看该文档切片，换解析器（如 PDF 改 paper/ocr）重新入库',
+      frag: mostly ? frag : undefined };
+  }
+  return { ...base, verdict: baseVerdict,
+    note: mostly
+      ? `只有零碎片段在库（最长连续 ${len} 字）——大概率解析丢内容（源文件与全库追查均不可用）`
+      : '依据原文完全不在该文档的切片里——两种可能：①解析没把这段读进来 ②考卷标错文档（自动追查不可用，请手动核对源文件）',
+    frag: mostly ? frag : undefined };
+}
+
+const EV_VERDICT = {
+  full: { cls: 'badge-green', icon: 'check', txt: '证据完整在库', next: '解析无罪 → 点右边「去调试台查召回」，问题在检索或生成层' },
+  split: { cls: 'badge-amber', icon: 'warn', txt: '在库但被切断', next: '切片边界切断了依据 → 跑分任务设置里开「上下文扩窗」，或换按标题分块（P1-5b）' },
+  partial: { cls: 'badge-amber', icon: 'warn', txt: '证据部分缺失', next: '解析可能丢了内容 → 去知识库详情页核对该文档切片，必要时重新解析' },
+  mostly_missing: { cls: 'badge-red', icon: 'warn', txt: '证据大段缺失', next: '解析层的锅 → 去知识库详情页看该文档切片，换解析器或重入库' },
+  missing: { cls: 'badge-red', icon: 'warn', txt: '证据完全不在库', next: '去知识库详情页看该文档切片，换解析器或重入库' },
+  wrong_doc: { cls: 'badge-amber', icon: 'warn', txt: '原文在别的文档', next: '下载目标文档源文件搜原话做最终确认：有 → 解析丢内容；没有 → 考卷标错文档' },
+  parse_loss: { cls: 'badge-red', icon: 'warn', txt: '解析丢内容（铁证）', next: '换解析器重新入库' },
+  bad_evidence: { cls: 'badge-amber', icon: 'warn', txt: '考卷依据有误', next: '修正考卷 evidence/target_doc 后重跑' },
+  nodoc: { cls: 'badge-red', icon: 'warn', txt: '文档不在库', next: '先去知识库页上传/确认目标文档' },
+  none: { cls: 'badge-gray', icon: 'warn', txt: '无法体检', next: '' },
+};
+
+// ---------- 出错位置弹窗：小窗口显示出丢的那一块 + 溯源路径（P1-6） ----------
+// 高亮命中：把窗口文本归一化后找 evidence 前缀位置，命中行/段/行号整块标黄。
+function LocateModal({ datasetId, row, docName, onClose }) {
+  const [st, setSt] = React.useState({ loading: true });
+  React.useEffect(() => {
+    let dead = false;
+    (async () => {
+      try {
+        const dd = await api.listDocuments(datasetId, 1, 30, stripExt(docName).slice(0, 12));
+        const docs = Array.isArray(dd?.docs) ? dd.docs : [];
+        const t = stripExt(docName);
+        const doc = docs.find((d) => stripExt(d.name) === t)
+          || docs.find((d) => stripExt(d.name).includes(t) || t.includes(stripExt(d.name)));
+        if (!doc) throw new Error(`库里没找到文档「${docName}」`);
+        const r = await api.docLocate(datasetId, doc.id, doc.name, row.evidence);
+        if (!dead) setSt(r?.ok ? { data: r } : { error: r?.error || '定位失败' });
+      } catch (err) { if (!dead) setSt({ error: err.message }); }
+    })();
+    return () => { dead = true; };
+  }, [datasetId, docName, row.evidence]);
+
+  const d = st.data;
+  const w = d?.window || {};
+  const hitMark = { background: '#fef3c7', borderLeft: '3px solid #f59e0b', paddingLeft: 8 };
+  const normHit = (txt) => {
+    const n = evNorm(txt), e = evNorm(row.evidence);
+    return n && e && (n.includes(e) || (e.length > 20 && n.includes(e.slice(0, 20))));
+  };
+  return (
+    <Modal title={`出错位置 · ${docName}`} onClose={onClose}
+      footer={<button className="btn" onClick={onClose}>关闭</button>}>
+      {st.loading && <Loading text="正在源文件里定位丢失内容…" />}
+      {st.error && <Banner type="red" icon="warn">定位失败：{st.error}</Banner>}
+      {d && (
+        <>
+          {/* 溯源路径面包屑 */}
+          <div className="ev-loc-path" style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center', marginBottom: 10 }}>
+            <Icon name="doc" size={13} />
+            <span className="muted" style={{ fontSize: 12 }}>{d.filename}</span>
+            {(d.path || []).map((p, i) => (
+              <React.Fragment key={i}>
+                <span className="muted">›</span>
+                <span className="badge badge-blue" style={{ fontSize: 11.5 }}>{p}</span>
+              </React.Fragment>
+            ))}
+          </div>
+          {/* 小窗口内容：按格式渲染 */}
+          <div className="ev-loc-window" style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, maxHeight: 380, overflow: 'auto', fontSize: 12.5, lineHeight: 1.8 }}>
+            {d.kind === 'pdf' && (w.lines || []).map((ln, i) => (
+              <div key={i} style={i === w.hitLine ? hitMark : null}>{ln || '\u00a0'}</div>
+            ))}
+            {d.kind === 'xlsx' && (
+              <table style={{ borderCollapse: 'collapse', width: '100%' }}>
+                {w.header && (
+                  <thead><tr>{w.header.map((c, i) => (
+                    <th key={i} style={{ border: '1px solid var(--border)', padding: '3px 8px', background: 'var(--bg-soft, #f6f7f9)', fontSize: 11.5 }}>{c}</th>
+                  ))}</tr></thead>
+                )}
+                <tbody>
+                  {(w.rows || []).map((r, i) => (
+                    <tr key={i} style={i === w.hitRow ? { background: '#fef3c7' } : null}>
+                      <td style={{ border: '1px solid var(--border)', padding: '3px 6px', color: '#94a3b8', fontSize: 11 }}>{r.rowNum}</td>
+                      {r.cells.map((c, j) => (
+                        <td key={j} style={{ border: '1px solid var(--border)', padding: '3px 8px' }}>{c}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {d.kind === 'pptx' && (w.lines || []).map((ln, i) => (
+              <div key={i} style={i === w.hitLine ? hitMark : null}>{ln}</div>
+            ))}
+            {(d.kind === 'docx' || d.kind === 'md') && (w.paras || []).map((p, i) => (
+              <div key={i} style={{
+                ...(i === w.hitPara ? hitMark : null),
+                fontWeight: p.heading ? 500 : 400, whiteSpace: 'pre-wrap', marginBottom: 4,
+              }}>
+                <span className="muted" style={{ fontSize: 10.5, marginRight: 6 }}>¶{p.paraNum}</span>{p.text}
+              </div>
+            ))}
+            {d.kind === 'html' && (w.blocks || []).map((b, i) => (
+              <div key={i} style={{
+                ...(i === w.hitBlock ? hitMark : null),
+                fontWeight: /^h[1-4]$/.test(b.tag) ? 500 : 400, marginBottom: 4,
+              }}>
+                <span className="muted" style={{ fontSize: 10.5, marginRight: 6 }}>&lt;{b.tag}&gt;</span>{b.text}
+              </div>
+            ))}
+            {d.kind === 'txt' && (w.lines || []).map((l, i) => (
+              <div key={i} style={i === w.hitLine ? hitMark : null}>
+                <span className="muted" style={{ fontSize: 10.5, marginRight: 6 }}>{l.lineNum}</span>{l.text || '\u00a0'}
+              </div>
+            ))}
+          </div>
+          {/* PDF 附整页截图（人工比对版面/表格最直观） */}
+          {d.kind === 'pdf' && w.image && (
+            <details style={{ marginTop: 10 }}>
+              <summary className="muted" style={{ fontSize: 12, cursor: 'pointer' }}>展开该页原版面截图（核对表格/图是否被解析丢）</summary>
+              <img src={`data:image/png;base64,${w.image}`} alt={`第 ${d.anchor?.page} 页截图`}
+                style={{ maxWidth: '100%', border: '1px solid var(--border)', borderRadius: 6, marginTop: 6 }} />
+            </details>
+          )}
+          {d.hint && <p className="muted" style={{ fontSize: 12, marginTop: 10 }}><b>人工溯源：</b>{d.hint}</p>}
+        </>
+      )}
+    </Modal>
+  );
+}
+
+// P1-5b 1b：体检报「解析丢内容」→ 一键按建议解析器重入库（替代人工指引）
+function ReparseModal({ datasetId, docName, onClose }) {
+  const { datasets, toast } = useStore();
+  const ds = datasets.find((d) => d.id === datasetId);
+  const [doc, setDoc] = React.useState(null);
+  const [sug, setSug] = React.useState(null);
+  const [chosen, setChosen] = React.useState('');
+  const [phase, setPhase] = React.useState('loading'); // loading | ready | applying | done | error
+  const [err, setErr] = React.useState('');
+  React.useEffect(() => {
+    (async () => {
+      try {
+        const data = await api.listDocuments(datasetId, 1, 100, docName);
+        const list = Array.isArray(data?.docs) ? data.docs : [];
+        const d = list.find((x) => x.name === docName) || list[0];
+        if (!d) throw new Error(`库里找不到文档「${docName}」`);
+        setDoc(d);
+        let probe = null;
+        if (/\.(pdf|txt|md|markdown|docx|doc|html|htm|xlsx|xls|csv)$/i.test(d.name)) {
+          try {
+            const t = await api.docText(datasetId, d.id, d.name);
+            probe = { scanned: !!t?.scanned, image: !!t?.image, chars: t?.chars ?? (t?.text || '').length, text: t?.text || '' };
+          } catch { /* 探测失败退回库名推荐 */ }
+        }
+        const s = suggestParser(d.name, ds?.name || '', probe);
+        // 建议与当前解析器相同时，换一个真能改变切法的候选（laws 优先，其次 manual）
+        const cur = d.parser_id || ds?.parser_id || 'general';
+        if (s.id === cur && !s.warn) {
+          s.id = cur === 'laws' ? 'manual' : 'laws';
+          s.reason += `；与当前解析器相同，改推「${parserLabel(s.id)}」换一种切法`;
+        }
+        setSug(s); setChosen(s.id); setPhase('ready');
+      } catch (e) { setErr(e.message); setPhase('error'); }
+    })();
+  }, [datasetId, docName]); // eslint-disable-line
+  const apply = async () => {
+    setPhase('applying');
+    try {
+      const cfg = chunkerConfig(ds);
+      await api.updateDocument(datasetId, doc.id, {
+        parser_id: chosen,
+        parser_config: buildParserConfig(cfg.chunk_token_size ?? 128, cfg.overlapped_percent ?? 0, chosen),
+      });
+      await api.parseDocuments(datasetId, [doc.id]);
+      setPhase('done');
+      toast(`已按「${parserLabel(chosen)}」重新入库，解析完成后重跑这道题`, 'success');
+    } catch (e) { setErr(e.message); setPhase('error'); }
+  };
+  return (
+    <Modal title="按建议解析器重入库" onClose={onClose}
+      footer={phase === 'done'
+        ? <button className="btn btn-primary" onClick={onClose}>知道了</button>
+        : (
+          <>
+            <button className="btn" onClick={onClose}>取消</button>
+            <button className="btn btn-primary" disabled={phase !== 'ready'} onClick={apply}>
+              {phase === 'applying' ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="refresh" size={14} />}换解析器并重新入库
+            </button>
+          </>
+        )}>
+      {phase === 'loading' && <Loading text="正在读取文档与推荐解析器…" />}
+      {phase === 'error' && <Banner type="red" icon="warn">操作失败：{err}</Banner>}
+      {phase === 'done' && (
+        <Banner type="green" icon="check">
+          已提交重新解析（{doc?.name} → {parserLabel(chosen)}）。解析完成后重跑这道题 + 再点「查证据在库」，对比证据完整率是否恢复。
+        </Banner>
+      )}
+      {(phase === 'ready' || phase === 'applying') && sug && (
+        <>
+          <p style={{ margin: '0 0 8px', fontSize: 13.5, color: 'var(--text-2)' }}>
+            文档：<b>{doc?.name}</b> · 当前解析器：<span className="mono">{doc?.parser_id || ds?.parser_id || 'general'}</span>
+          </p>
+          <div className="field">
+            <select className="select" value={chosen} aria-label="重入库解析器" onChange={(e) => setChosen(e.target.value)}>
+              {PARSERS.map((p) => <option key={p.id} value={p.id}>{p.label}{p.id === sug.id ? '（推荐）' : ''}</option>)}
+            </select>
+            <div className="hint" style={{ marginTop: 4 }}>{sug.reason}</div>
+            {sug.warn && <div className="hint" style={{ marginTop: 4, color: 'var(--warning, #d97706)' }}>⚠ {sug.warn}</div>}
+          </div>
+          <Banner type="amber" icon="warn">重新入库会<b>删除旧切片并按新模板重建</b>；建议重入库后重跑「查证据在库」对比完整率。</Banner>
+        </>
+      )}
+    </Modal>
+  );
+}
+
+function EvidenceCheck({ row, datasetId }) {
+  const { categoryDatasets } = useStore();
+  const [state, setState] = React.useState(null); // null | {loading} | result | {error}
+  const [showLoc, setShowLoc] = React.useState(false);
+  const [showReparse, setShowReparse] = React.useState(false);
+  const run = async (e) => {
+    e.stopPropagation();
+    setState({ loading: true });
+    try { setState(await checkEvidence(datasetId, row, categoryDatasets)); }
+    catch (err) { setState({ error: err.message }); }
+  };
+  const v = state && !state.loading && !state.error ? EV_VERDICT[state.verdict] : null;
+  return (
+    <>
+      <button className="btn btn-sm" onClick={run} disabled={state?.loading}
+        title="解析层体检：核对该题的原文依据（evidence）是否完整落在知识库切片里——分清「解析丢内容」还是「检索没召回」">
+        {state?.loading
+          ? <><Icon name="refresh" size={13} className="spin" />体检中…</>
+          : <><Icon name="doc" size={13} />查证据在库</>}
+      </button>
+      {state && !state.loading && (
+        <div className="ev-evidence-result" onClick={(e) => e.stopPropagation()}>
+          {state.error
+            ? <span className="badge badge-red">体检失败：{state.error}</span>
+            : (
+              <>
+                <span className={`badge ${v.cls}`}><Icon name={v.icon} size={12} style={{ verticalAlign: -2 }} /> {v.txt}</span>
+                {state.docName && (
+                  <span className="muted" style={{ fontSize: 11.5 }}>
+                    {state.docName} · {state.chunkN} 切片 · 依据 {state.evLen} 字，最长连续在库 {state.hitLen} 字（{Math.round((state.ratio || 0) * 100)}%）
+                  </span>
+                )}
+                {state.note && <div style={{ fontSize: 12, color: '#b45309' }}>{state.note}</div>}
+                {state.frag && state.verdict !== 'full' && state.verdict !== 'wrong_doc' && (
+                  <div className="muted" style={{ fontSize: 11.5 }}>在库最长片段：「{state.frag.slice(0, 60)}{state.frag.length > 60 ? '…' : ''}」</div>
+                )}
+                {state.scan?.found && (
+                  <div className="muted" style={{ fontSize: 11.5 }}>那边文档里的原文：「…{state.scan.found.context.slice(0, 90)}{state.scan.found.context.length > 90 ? '…' : ''}」</div>
+                )}
+                {state.srcContext && (
+                  <div className="muted" style={{ fontSize: 11.5 }}>源文件里的原文：「…{state.srcContext.slice(0, 90)}{state.srcContext.length > 90 ? '…' : ''}」</div>
+                )}
+                {state.scan && !state.scan.found && state.scan.searched && (
+                  <div className="muted" style={{ fontSize: 11 }}>已自动全库追查：检索定位 {state.scan.verified} 篇候选文档并逐篇核对，均未找到</div>
+                )}
+                {(state.next || v.next) && <div style={{ fontSize: 12 }}><b>下一步：</b>{state.next || v.next}</div>}
+                {state.verdict === 'parse_loss' && state.docName && (
+                  <span style={{ display: 'inline-flex', gap: 8, marginTop: 4 }}>
+                    <button className="btn btn-sm btn-primary"
+                      aria-label="查看出错位置"
+                      onClick={(e) => { e.stopPropagation(); setShowLoc(true); }}>
+                      <Icon name="search" size={13} />查看出错位置
+                    </button>
+                    <button className="btn btn-sm"
+                      aria-label="按建议解析器重入库"
+                      onClick={(e) => { e.stopPropagation(); setShowReparse(true); }}>
+                      <Icon name="refresh" size={13} />按建议解析器重入库
+                    </button>
+                  </span>
+                )}
+              </>
+            )}
+        </div>
+      )}
+      {showLoc && <LocateModal datasetId={datasetId} row={row} docName={state.docName} onClose={() => setShowLoc(false)} />}
+      {showReparse && <ReparseModal datasetId={datasetId} docName={state.docName} onClose={() => setShowReparse(false)} />}
+    </>
+  );
+}
+
 // ---------- 单题卡片（点开看期望/回答/判错依据） ----------
-function QuestionCard({ row, defaultOpen = false }) {
+function QuestionCard({ row, defaultOpen = false, datasetId, selectable, selected, onToggleSelect }) {
   const [open, setOpen] = React.useState(defaultOpen);
+  const { navigate } = useStore();
   const g = row.grade || {};
+  // 最终结论：AI 终判优先（correct/partial/wrong），未复核的题用规则初判
+  const v = row.llmGrade?.verdict;
+  const state = v === 'correct' ? 'right' : v === 'partial' ? 'half' : v === 'wrong' ? 'wrong' : (g.correct ? 'right' : 'wrong');
+  const stateBadge = {
+    right: { cls: 'badge-green', txt: '✓ 答对', title: row.llmGrade ? (row.llmGrade.reason || 'AI 终判：语义一致') : '规则初判通过（关键数字与关键词齐全）' },
+    half: { cls: 'badge-amber', txt: '½ 半对', title: row.llmGrade?.reason || 'AI 终判：部分一致，答对一部分但有缺漏，计 0.5 分' },
+    wrong: { cls: 'badge-red', txt: '✗ 答错', title: row.llmGrade ? (row.llmGrade.reason || 'AI 终判：不一致') : '规则初判未通过，可点「AI 复核」确认是否误判' },
+  }[state];
   return (
     <div
-      className={`ev-q-card ${g.correct ? 'right' : 'wrong'}`}
-      onClick={() => setOpen((v) => !v)}
+      className={`ev-q-card ${state}`}
+      onClick={() => setOpen((v2) => !v2)}
       role="button" tabIndex={0}
-      onKeyDown={(e) => { if (e.key === 'Enter') setOpen((v) => !v); }}
+      onKeyDown={(e) => { if (e.key === 'Enter') setOpen((v2) => !v2); }}
     >
       <div className="ev-q-top">
+        {selectable && (
+          <input
+            type="checkbox" className="checkbox" checked={!!selected}
+            aria-label={`选中 ${row.id} 送调试台`}
+            onClick={(e) => e.stopPropagation()}
+            onChange={() => onToggleSelect?.(row.id)}
+          />
+        )}
         <span className="ev-q-id">{row.id}</span>
-        <span className={`badge ${g.correct ? 'badge-green' : 'badge-red'}`}>{g.correct ? '✓ 答对' : '✗ 答错'}</span>
+        {(() => { const qt = qtypeOf({ type: row.qtype }); const m = QTYPES[qt]; return (
+          <span className={`badge ${m.badge}`} title={m.desc}>{m.short}</span>
+        ); })()}
+        <span className={`badge ${stateBadge.cls}`} title={stateBadge.title}>{stateBadge.txt}</span>
+        {row.llmGrade
+          ? <span className="badge badge-gray" title="已由 AI 语义终判">AI已判</span>
+          : <span className="badge badge-gray" title="仅规则初判，尚未 AI 复核">规则判</span>}
         <span className={`badge ${g.citeHit ? 'badge-blue' : 'badge-gray'}`}>{g.citeHit ? '引用命中' : '引用未中'}</span>
         <span className="muted" style={{ marginLeft: 'auto', fontSize: 11.5 }}>{Math.round((row.ms || 0) / 1000)}s</span>
       </div>
@@ -114,9 +1040,15 @@ function QuestionCard({ row, defaultOpen = false }) {
         <div className="ev-q-body">
           <div><b>期望：</b>{row.expected}</div>
           <div><b>回答：</b>{row.error ? `（出错：${row.error}）` : row.answer || '（空）'}</div>
+          {row.llmGrade && (
+            <div style={{ color: row.llmGrade.verdict === 'correct' ? 'var(--success)' : row.llmGrade.verdict === 'partial' ? '#b45309' : 'var(--error)' }}>
+              <b>AI 终判：</b>{row.llmGrade.verdict === 'correct' ? '语义一致 ✓' : row.llmGrade.verdict === 'partial' ? '部分一致 ½' : '不一致 ✗'}
+              {row.llmGrade.reason ? ` —— ${row.llmGrade.reason}` : ''}
+            </div>
+          )}
           {!g.correct && !row.error && (
             <div className="ev-q-why">
-              <b>判错依据：</b>
+              <b>规则判错依据：</b>
               {g.notFound ? '库中未找到答案' : ''}
               {g.numMissed?.length ? ` 缺数字 ${g.numMissed.join('、')}` : ''}
               {g.kwMissed?.length ? ` 缺关键词 ${g.kwMissed.join('、')}` : ''}
@@ -125,6 +1057,20 @@ function QuestionCard({ row, defaultOpen = false }) {
             </div>
           )}
           {row.targetDoc && <div className="muted" style={{ fontSize: 11.5 }}>目标文档：{row.targetDoc}</div>}
+          {/* 按钮顺序 = 归因顺序：先查解析层（证据在库吗），再查检索层（召回了吗） */}
+          <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <EvidenceCheck row={row} datasetId={datasetId} />
+            <button
+              className="btn btn-sm"
+              title="带这道题去检索调试台，看检索层召回了什么——分清「没召回」还是「召回了没答好」"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigate('retrieval', { query: row.question, dsIds: datasetId ? [datasetId] : [] });
+              }}
+            >
+              <Icon name="search" size={13} />去调试台查召回
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -133,24 +1079,71 @@ function QuestionCard({ row, defaultOpen = false }) {
 
 // ---------- 任务详情：完成 → 卡片式汇总；进行中 → 测试中提示（完成自动切换） ----------
 function TaskReport({ task }) {
-  const { stopEvalTask, generating } = useStore();
+  const { stopEvalTask, resumeEvalTask, generating, llmGradeTask, navigate, toast, startLabBatch } = useStore();
   const info = catInfo(task.cat);
   const rows = task.rows || [];
+  const total = task.total || task.testsetItems?.length || 20;
   const correct = rows.filter((r) => r.grade?.correct).length;
   const cited = rows.filter((r) => r.grade?.citeHit).length;
-  const wrong = rows.filter((r) => !r.grade?.correct);
+  // AI 复核统计：已终判的题按 LLM 结论算（partial 记 0.5），未判的题沿用规则分
+  const gradedRows = rows.filter((r) => r.llmGrade);
+  const aiScore = rows.reduce((s, r) => {
+    if (r.llmGrade) return s + (r.llmGrade.verdict === 'correct' ? 1 : r.llmGrade.verdict === 'partial' ? 0.5 : 0);
+    return s + (r.grade?.correct ? 1 : 0);
+  }, 0);
+  const aiAcc = rows.length ? aiScore / rows.length : 0;
+  const rescued = rows.filter((r) => !r.grade?.correct && r.llmGrade?.verdict === 'correct').length;
+  // 复核清单：最终结论非「答对」的题（含半对——半对也有缺漏值得看），AI 终判优先
+  const wrong = rows.filter((r) => (r.llmGrade ? r.llmGrade.verdict !== 'correct' : !r.grade?.correct));
+  // 三桶互斥计数：答对 + 半对 + 答错 = 总数（半对 = AI 终判「部分一致」，此前被漏计导致对不上总数）
+  const aiCorrectN = rows.filter((r) => r.llmGrade?.verdict === 'correct').length;
+  const aiPartialN = rows.filter((r) => r.llmGrade?.verdict === 'partial').length;
+  const finalCorrectN = aiCorrectN + rows.filter((r) => !r.llmGrade && r.grade?.correct).length;
+  const finalWrongN = rows.length - finalCorrectN - aiPartialN;
   const avgMs = rows.length ? rows.reduce((s, r) => s + (r.ms || 0), 0) / rows.length : 0;
-  const acc = rows.length ? correct / rows.length : 0;
+  // 大圆环与总评：AI 复核过的题以终判为准，避免「卡片 AI判✓ 但圆环还算错」的矛盾
+  const acc = rows.length ? aiScore / rows.length : 0;
   const [tab, setTab] = React.useState('wrong'); // wrong | all
+  const [typeFilter, setTypeFilter] = React.useState(null); // null | fact | paraphrase | reasoning
+  const [selectedIds, setSelectedIds] = React.useState(() => new Set()); // 勾选送调试台的题
+  const toggleSelect = (id) => setSelectedIds((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+
+  // 分题型统计（P0-2）：规则分与 AI 复核分并排；合格线参考——事实90% / 改写85% / 推理80%
+  const TYPE_PASS = { fact: 0.9, paraphrase: 0.85, reasoning: 0.8 };
+  const typeGroups = Object.keys(QTYPES).map((k) => {
+    const rs = rows.filter((r) => qtypeOf({ type: r.qtype }) === k);
+    if (!rs.length) return null;
+    const ruleAcc = rs.filter((r) => r.grade?.correct).length / rs.length;
+    const graded = rs.filter((r) => r.llmGrade);
+    const aiS = rs.reduce((s, r) => {
+      if (r.llmGrade) return s + (r.llmGrade.verdict === 'correct' ? 1 : r.llmGrade.verdict === 'partial' ? 0.5 : 0);
+      return s + (r.grade?.correct ? 1 : 0);
+    }, 0);
+    return { k, n: rs.length, ruleAcc, aiAcc: aiS / rs.length, gradedN: graded.length };
+  }).filter(Boolean);
+  const multiType = typeGroups.length > 1;
 
   const download = () => {
     const payload = {
       category: task.cat, taskId: task.id, finishedAt: task.finishedAt ? new Date(task.finishedAt).toISOString() : null,
-      total: rows.length, acc, cite: rows.length ? cited / rows.length : 0,
+      enh: { rewrite: !!task.enhRewrite, window: task.enhWindow || 0 },
+      total: rows.length, acc, ruleAcc: rows.length ? correct / rows.length : 0,
+      counts: { correct: finalCorrectN, partial: aiPartialN, wrong: finalWrongN },
+      cite: rows.length ? cited / rows.length : 0,
+      aiAcc: gradedRows.length ? aiAcc : null, aiGraded: gradedRows.length,
+      byType: typeGroups.map((g) => ({
+        type: g.k, n: g.n, ruleAcc: g.ruleAcc, aiAcc: g.gradedN ? g.aiAcc : null, aiGraded: g.gradedN,
+      })),
       results: rows.map((r) => ({
-        id: r.id, question: r.question, expected: r.expected, answer: r.answer,
+        id: r.id, type: qtypeOf({ type: r.qtype }), question: r.question, expected: r.expected, answer: r.answer,
         correct: r.grade?.correct, citeHit: r.grade?.citeHit, coverage: r.grade?.coverage,
         evCoverage: r.grade?.evCoverage, numMissed: r.grade?.numMissed, kwMissed: r.grade?.kwMissed,
+        llmVerdict: r.llmGrade?.verdict || null, llmReason: r.llmGrade?.reason || null,
+        finalVerdict: r.llmGrade ? r.llmGrade.verdict : (r.grade?.correct ? 'correct' : 'wrong'),
         refsCount: r.refsCount, ms: r.ms, error: r.error,
       })),
     };
@@ -173,13 +1166,13 @@ function TaskReport({ task }) {
           <p>
             {isQueued
               ? '前面还有任务在执行，轮到本任务后自动开跑。'
-              : <>「{displayName(task.cat)}」正在逐题测试（第 {Math.min(rows.length + 1, 20)} / 20 题）。测试完成后<b>本页会自动展示成绩汇总</b>，你可以先去使用其他功能。</>}
+              : <>「{displayName(task.cat)}」正在逐题测试（第 {Math.min(rows.length + 1, total)} / {total} 题）。测试完成后<b>本页会自动展示成绩汇总</b>，你可以先去使用其他功能。</>}
             {!isQueued && generating && <><br /><span className="badge badge-amber" style={{ marginTop: 6 }}>智能问答优先，跑分让路中…</span></>}
           </p>
           {!isQueued && (
             <div style={{ display: 'flex', gap: 12, alignItems: 'center', width: '100%', maxWidth: 420 }}>
-              <div className="ev-progress"><div style={{ width: `${(rows.length / 20) * 100}%` }} /></div>
-              <span style={{ fontSize: 12.5, color: 'var(--text-2)', whiteSpace: 'nowrap' }}>{rows.length} / 20</span>
+              <div className="ev-progress"><div style={{ width: `${(rows.length / total) * 100}%` }} /></div>
+              <span style={{ fontSize: 12.5, color: 'var(--text-2)', whiteSpace: 'nowrap' }}>{rows.length} / {total}</span>
             </div>
           )}
           {!isQueued && (
@@ -208,7 +1201,14 @@ function TaskReport({ task }) {
   if (task.status === 'error') {
     return (
       <div className="card card-pad ev-report">
-        <Banner type="amber" icon="warn"><b>任务失败：</b>{task.error || '未知错误'}。可删除本记录后重新发起。</Banner>
+        <Banner type="amber" icon="warn"
+          action={rows.length > 0 && (
+            <button className="btn btn-sm btn-primary" onClick={() => resumeEvalTask(task.id)}>
+              <Icon name="play" size={13} />继续跑分（已完成 {rows.length} 题）
+            </button>
+          )}>
+          <b>任务失败：</b>{task.error || '未知错误'}。{rows.length > 0 ? '已完成的结果保留，可继续跑剩余题；' : ''}也可删除本记录后重新发起。
+        </Banner>
       </div>
     );
   }
@@ -218,23 +1218,83 @@ function TaskReport({ task }) {
     : acc >= 0.7 ? { txt: '良好 · 少数错题值得复核', bg: 'var(--primary-soft)', fg: 'var(--primary)' }
       : acc >= 0.5 ? { txt: '及格 · 建议逐题复核错题', bg: 'var(--warning-soft)', fg: '#b45309' }
         : { txt: '待改进 · 错题较多', bg: 'var(--error-soft)', fg: 'var(--error)' };
-  const shown = tab === 'wrong' ? wrong : rows;
+  const base = tab === 'wrong' ? wrong : rows;
+  const shown = typeFilter ? base.filter((r) => qtypeOf({ type: r.qtype }) === typeFilter) : base;
+
+  // 批量送调试台：勾选题目 → 带题目+库跳转，调试台逐条自动测召回
+  const shownIds = shown.map((r) => r.id);
+  const selectedShown = shownIds.filter((id) => selectedIds.has(id));
+  const allShownSelected = shown.length > 0 && selectedShown.length === shown.length;
+  const toggleSelectAll = () => setSelectedIds((prev) => {
+    const next = new Set(prev);
+    if (allShownSelected) shownIds.forEach((id) => next.delete(id));
+    else shownIds.forEach((id) => next.add(id));
+    return next;
+  });
+  const sendToLab = () => {
+    const picked = rows.filter((r) => selectedIds.has(r.id));
+    if (!picked.length) { toast('先勾选要测召回的题目', 'error'); return; }
+    if (!task.datasetId) { toast('该任务未关联知识库，无法定位检索范围', 'error'); return; }
+    // 建全局后台批任务（执行器在 store，切页/关闭面板都不中断），再跳过去看进度
+    startLabBatch(
+      picked.map((r) => ({
+        id: r.id, question: r.question, expected: r.expected, targetDoc: r.targetDoc || '',
+        qtype: qtypeOf({ type: r.qtype }),
+      })),
+      {
+        fromTask: task.id, cat: task.cat, testsetName: task.testsetName || '', dsIds: [task.datasetId],
+        // 任务开了增强 → 批量测召回也走增强层，批名带标注
+        enh: (task.enhRewrite || task.enhWindow > 0) ? { rewrite: !!task.enhRewrite, window: task.enhWindow || 0 } : null,
+      },
+    );
+    navigate('retrieval', { dsIds: [task.datasetId] });
+  };
 
   return (
     <div className="ev-report">
       <div className="ev-hero">
-        <AccRing value={acc} />
+        <div title="每题得分：答对 1 分、半对 0.5 分、答错 0 分；已 AI 复核的题以终判为准，未复核的按规则初判计">
+          <AccRing value={acc} />
+        </div>
         <div className="ev-hero-stats">
           <div className="ev-hstat">
             <div className="k">{info?.icon} {displayName(task.cat)}</div>
             <div className="v" style={{ fontSize: 16 }}>{task.status === 'stopped' ? '已停止' : '测试完成'}</div>
-            <div className="s">{fmtTs(task.finishedAt || task.createdAt)}{task.status === 'stopped' ? ` · 完成 ${rows.length}/20 题` : ''}</div>
+            <div className="s">{fmtTs(task.finishedAt || task.createdAt)}{task.status === 'stopped' ? ` · 完成 ${rows.length}/${total} 题` : ''}{task.testsetName ? ` · ${paperName(task)}` : ''}</div>
+            {enhLabel(task)
+              ? <span className="badge badge-blue" style={{ marginTop: 4 }} title="本次跑分走了代理增强问答链路（检索增强后由大模型生成），与基线任务同卷对比即为 A/B">{enhLabel(task)}</span>
+              : <span className="badge badge-gray" style={{ marginTop: 4 }}>基线模式</span>}
             <span className="ev-verdict" style={{ background: verdict.bg, color: verdict.fg }}>{verdict.txt}</span>
+            {task.status === 'stopped' && rows.length < total && (
+              <div style={{ marginTop: 8 }}>
+                <button className="btn btn-primary btn-sm" onClick={() => resumeEvalTask(task.id)}
+                  title={`保留已完成的 ${rows.length} 题结果，只跑剩余 ${total - rows.length} 题`}>
+                  <Icon name="play" size={13} />继续跑分（剩 {total - rows.length} 题）
+                </button>
+              </div>
+            )}
           </div>
           <div className="ev-hstat">
-            <div className="k">答对 / 答错</div>
-            <div className="v"><span style={{ color: 'var(--success)' }}>{correct}</span><span className="muted" style={{ fontSize: 15 }}> / </span><span style={{ color: wrong.length ? 'var(--error)' : 'var(--text-3)' }}>{wrong.length}</span></div>
-            <div className="s">共 {rows.length} 题</div>
+            <div className="k">答对 / 半对 / 答错</div>
+            <div className="v">
+              <span style={{ color: 'var(--success)' }} title="完全答对">{finalCorrectN}</span>
+              <span className="muted" style={{ fontSize: 15 }}> / </span>
+              <span style={{ color: aiPartialN ? '#b45309' : 'var(--text-3)' }} title="AI 判部分一致，计 0.5 分">{aiPartialN}</span>
+              <span className="muted" style={{ fontSize: 15 }}> / </span>
+              <span style={{ color: finalWrongN ? 'var(--error)' : 'var(--text-3)' }} title="答错">{finalWrongN}</span>
+            </div>
+            <div className="s">{finalCorrectN} + {aiPartialN} + {finalWrongN} = 共 {rows.length} 题{gradedRows.length < rows.length ? ` · ${rows.length - gradedRows.length} 题未AI复核（按规则初判计）` : ' · 已全部AI终判'}</div>
+          </div>
+          <div className="ev-hstat">
+            <div className="k">AI 复核进度</div>
+            <div className="v" style={{ color: gradedRows.length ? 'var(--primary)' : 'var(--text-3)' }}>
+              {gradedRows.length ? `${gradedRows.length} / ${rows.length}` : '未复核'}
+            </div>
+            <div className="s">
+              {gradedRows.length
+                ? `已语义终判${rescued ? ` · 平反 ${rescued} 题规则误判` : ''}${gradedRows.length < rows.length ? ' · 可点「AI 复核（续判）」' : ' · 全部完成'}`
+                : '点下方「AI 复核」语义终判'}
+            </div>
           </div>
           <div className="ev-hstat">
             <div className="k">引用命中率</div>
@@ -249,13 +1309,105 @@ function TaskReport({ task }) {
         </div>
       </div>
 
+      {multiType && (
+        <div className="card card-pad" style={{ marginBottom: 10, padding: '12px 16px' }}>
+          <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 8 }}>分题型得分率（答对 1 分 / 半对 0.5 分；点卡片可只看该题型）</div>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            {typeGroups.map((g) => {
+              const m = QTYPES[g.k];
+              const shownAcc = g.gradedN ? g.aiAcc : g.ruleAcc;
+              const pass = shownAcc >= TYPE_PASS[g.k];
+              const on = typeFilter === g.k;
+              return (
+                <button
+                  key={g.k}
+                  onClick={() => setTypeFilter(on ? null : g.k)}
+                  title={`${m.desc} · 合格线 ${Math.round(TYPE_PASS[g.k] * 100)}%`}
+                  style={{
+                    flex: '1 1 150px', textAlign: 'left', cursor: 'pointer',
+                    border: `1px solid ${on ? 'var(--primary)' : 'var(--border)'}`,
+                    background: on ? 'var(--primary-soft)' : 'var(--bg)',
+                    borderRadius: 10, padding: '10px 12px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className={`badge ${m.badge}`}>{m.label}</span>
+                    <span className="muted" style={{ fontSize: 11.5 }}>{g.n} 题</span>
+                    <span className={`badge ${pass ? 'badge-green' : 'badge-red'}`} style={{ marginLeft: 'auto' }}>
+                      {pass ? '达标' : `线 ${Math.round(TYPE_PASS[g.k] * 100)}%`}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 20, fontWeight: 800, marginTop: 6, color: pass ? 'var(--success)' : 'var(--error)' }}>
+                    {pct(shownAcc)}
+                    <span className="muted" style={{ fontSize: 11.5, fontWeight: 400, marginLeft: 6 }}>
+                      {g.gradedN ? 'AI复核分' : '规则分'}
+                    </span>
+                  </div>
+                  <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                    规则 {pct(g.ruleAcc)}{g.gradedN ? ` · AI已判 ${g.gradedN}/${g.n}` : ' · 未AI复核'}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10, flexWrap: 'wrap' }}>
         <button className={`btn btn-sm ${tab === 'wrong' ? 'btn-primary' : ''}`} onClick={() => setTab('wrong')}>
-          错题复核（{wrong.length}）
+          待复核（{wrong.length}）
         </button>
         <button className={`btn btn-sm ${tab === 'all' ? 'btn-primary' : ''}`} onClick={() => setTab('all')}>
           全部题目（{rows.length}）
         </button>
+        {typeFilter && (
+          <button className="btn btn-sm" onClick={() => setTypeFilter(null)}>
+            <Icon name="close" size={12} />取消「{QTYPES[typeFilter].short}」筛选
+          </button>
+        )}
+        <button
+          className="btn btn-sm"
+          disabled={!!task.llmGrading || !rows.length}
+          onClick={() => llmGradeTask(task.id)}
+          title="把期望答案与实际回答交给 chat 模型逐题语义终判，平反措辞不同导致的误判"
+        >
+          {task.llmGrading
+            ? <><Icon name="refresh" size={13} className="spin" />AI 复核中 已判 {task.llmGrading.done}/{task.llmGrading.total - (task.llmGrading.skipped || 0)}</>
+            : <><Icon name="check" size={13} />AI 复核{gradedRows.length && gradedRows.length < rows.length ? '（续判）' : ''}</>}
+        </button>
+        {(() => {
+          // 口径说明：AI 复核是「全量语义终判」，但两类题判不了——请求失败没答案的、以及已判过的。
+          // 分母若只显示可判题数，会和「全部题目（50）」对不上，故这里把差额讲清楚。
+          const noAnswerN = rows.filter((r) => r.error || !r.answer).length;
+          const judgedN = gradedRows.length;
+          const pendingN = rows.length - judgedN - noAnswerN;
+          if (!rows.length) return null;
+          return (
+            <span className="muted" style={{ fontSize: 11.5 }}
+              title={`共 ${rows.length} 题 = 已终判 ${judgedN} + 待判 ${pendingN} + 无答案跳过 ${noAnswerN}`}>
+              全量 {rows.length} 题：已判 {judgedN}
+              {pendingN > 0 ? ` · 待判 ${pendingN}` : ''}
+              {noAnswerN > 0 ? ` · ${noAnswerN} 题请求失败无答案（判不了）` : ''}
+            </span>
+          );
+        })()}
+        {gradedRows.length > 0 && !task.llmGrading && (
+          <button className="btn btn-sm" onClick={() => llmGradeTask(task.id, { force: true })} title="忽略已有终判结果，全部重新复核">
+            重新复核
+          </button>
+        )}
+        {shown.length > 0 && (
+          <>
+            <span style={{ width: 1, height: 18, background: 'var(--border)', margin: '0 2px' }} />
+            <button className="btn btn-sm" onClick={toggleSelectAll} title="选中/取消当前列表全部题目">
+              {allShownSelected ? '取消全选' : `全选（${shown.length}）`}
+            </button>
+            <button className="btn btn-sm btn-primary" disabled={!selectedIds.size} onClick={sendToLab}
+              title="把勾选的题送到检索调试台，逐条自动测试召回——分清「没召回」还是「召回了没答好」">
+              <Icon name="search" size={13} />送调试台测召回{selectedIds.size ? `（${selectedIds.size}）` : ''}
+            </button>
+          </>
+        )}
         <button className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={download}>
           <Icon name="download" size={13} />导出 JSON
         </button>
@@ -264,32 +1416,49 @@ function TaskReport({ task }) {
       {shown.length === 0 ? (
         <div className="card card-pad" style={{ textAlign: 'center', padding: 36 }}>
           <div style={{ fontSize: 34, marginBottom: 8 }}>🎉</div>
-          <b>全部答对，没有错题</b>
+          <b>全部答对，没有需要复核的题</b>
           <p className="muted" style={{ fontSize: 12.5, margin: '6px 0 0' }}>切到「全部题目」可查看每题的问答详情</p>
         </div>
       ) : (
-        <div className="ev-q-grid">
-          {shown.map((r) => <QuestionCard key={r.id} row={r} />)}
+        <div className="ev-q-cols">
+          <div className="ev-q-col">
+            {shown.filter((_, i) => i % 2 === 0).map((r) => (
+              <QuestionCard key={r.id} row={r} datasetId={task.datasetId}
+                selectable selected={selectedIds.has(r.id)} onToggleSelect={toggleSelect} />
+            ))}
+          </div>
+          <div className="ev-q-col">
+            {shown.filter((_, i) => i % 2 === 1).map((r) => (
+              <QuestionCard key={r.id} row={r} datasetId={task.datasetId}
+                selectable selected={selectedIds.has(r.id)} onToggleSelect={toggleSelect} />
+            ))}
+          </div>
         </div>
       )}
       <p className="muted" style={{ fontSize: 12, marginTop: 12 }}>
-        判分为规则式粗筛（关键数字 + 关键词覆盖 + 原文对照），错题建议点开人工复核；点击卡片展开期望答案与实际回答。
+        判分两层：规则粗筛（关键数字 + 关键词覆盖）+「AI 复核」语义终判（同义改写、单位换算不扣分）。每题最终只有一个结论：答对 1 分 / 半对 0.5 分 / 答错 0 分，三者相加 = 总题数；已 AI 复核的题以终判为准，未复核的按规则初判计。「待复核」列出所有非满分题（含半对）。
       </p>
     </div>
   );
 }
 
 // ---------- 任务卡片 ----------
-function TaskCard({ task, active, onSelect, onDelete }) {
+function TaskCard({ task, active, onSelect, onDelete, onSettings }) {
   const info = catInfo(task.cat);
   const [bg, fg] = info?.tint || ['#f8fafc', '#64748b'];
   const rows = task.rows || [];
-  const acc = task.summary?.acc ?? (rows.length ? rows.filter((r) => r.grade?.correct).length / rows.length : null);
+  const total = task.total || task.testsetItems?.length || 20;
+  // 与详情页口径一致：AI 终判优先（partial 记 0.5），未复核题沿用规则分
+  const acc = rows.length
+    ? rows.reduce((s, r) => s + (r.llmGrade
+        ? (r.llmGrade.verdict === 'correct' ? 1 : r.llmGrade.verdict === 'partial' ? 0.5 : 0)
+        : (r.grade?.correct ? 1 : 0)), 0) / rows.length
+    : (task.summary?.acc ?? null);
   const statusBadge = {
     queued: <span className="badge badge-gray"><Icon name="clock" size={11} />排队中</span>,
-    running: <span className="badge badge-blue"><span className="dot" />测试中 {rows.length}/20</span>,
+    running: <span className="badge badge-blue"><span className="dot" />测试中 {rows.length}/{total}</span>,
     done: <span className="badge badge-green">✓ 已完成</span>,
-    stopped: <span className="badge badge-amber">已停止 {rows.length}/20</span>,
+    stopped: <span className="badge badge-amber">已停止 {rows.length}/{total}</span>,
     error: <span className="badge badge-red">失败</span>,
   }[task.status];
 
@@ -302,34 +1471,45 @@ function TaskCard({ task, active, onSelect, onDelete }) {
       aria-label={`查看跑分任务 ${displayName(task.cat)}`}
     >
       {task.status !== 'running' && (
-        <button
-          className="btn btn-ghost btn-icon btn-sm ev-task-del"
-          aria-label="删除该跑分记录"
-          title="删除该跑分记录"
-          onClick={(e) => { e.stopPropagation(); onDelete(); }}
-        >
-          <Icon name="trash" size={14} />
-        </button>
+        <span className="ev-task-actions">
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            aria-label="任务设置"
+            title="调整 top_n / 相似度阈值 / 查询改写 / 上下文扩窗"
+            onClick={(e) => { e.stopPropagation(); onSettings(); }}
+          >
+            <Icon name="settings" size={14} />
+          </button>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            aria-label="删除该跑分记录"
+            title="删除该跑分记录"
+            onClick={(e) => { e.stopPropagation(); onDelete(); }}
+          >
+            <Icon name="trash" size={14} />
+          </button>
+        </span>
       )}
       <div className="ev-task-head">
         <div className="ev-task-icon" style={{ background: bg, color: fg }}>{info?.icon || '📚'}</div>
         <div style={{ minWidth: 0 }}>
           <div className="ev-task-name">{displayName(task.cat)}</div>
-          <div className="ev-task-sub">{fmtTs(task.createdAt)} · 20 题</div>
+          <div className="ev-task-sub">{fmtTs(task.createdAt)} · {total} 题{task.testsetName ? ` · ${paperName(task)}` : ''}</div>
+          {enhLabel(task) && <span className="badge badge-blue" style={{ marginTop: 3 }} title="本次跑分启用了检索增强，与基线任务同卷对比即为 A/B">{enhLabel(task)}</span>}
         </div>
         <span style={{ marginLeft: 'auto' }}>{statusBadge}</span>
       </div>
       {task.status === 'running' || task.status === 'queued' ? (
         <div className="ev-task-foot">
-          <div className="ev-progress"><div style={{ width: `${(rows.length / 20) * 100}%` }} /></div>
-          <span>{task.status === 'queued' ? '等待执行' : `${rows.length}/20`}</span>
+          <div className="ev-progress"><div style={{ width: `${(rows.length / total) * 100}%` }} /></div>
+          <span>{task.status === 'queued' ? '等待执行' : `${rows.length}/${total}`}</span>
         </div>
       ) : task.status === 'error' ? (
         <div className="ev-task-foot"><span style={{ color: 'var(--error)', fontSize: 12 }}>{task.error || '执行失败'}</span></div>
       ) : (
         <div className="ev-task-foot">
           <span className="ev-task-acc">{pct(acc)}</span>
-          <span>正确率</span>
+          <span>得分率</span>
           <span style={{ marginLeft: 'auto' }} className="muted">引用 {pct(task.summary?.cite)}</span>
         </div>
       )}
@@ -339,10 +1519,24 @@ function TaskCard({ task, active, onSelect, onDelete }) {
 
 // ---------- 页面 ----------
 export default function EvalPage() {
-  const { categoryDatasets, evalTasks, deleteEvalTask } = useStore();
+  const { categoryDatasets, evalTasks, deleteEvalTask, genJob, dismissGenJob, cancelGenJob } = useStore();
   const [newOpen, setNewOpen] = React.useState(false);
   const [selectedId, setSelectedId] = React.useState(null);
   const [confirmDel, setConfirmDel] = React.useState(null);
+  const [genPreview, setGenPreview] = React.useState(null);
+  const [settingsTask, setSettingsTask] = React.useState(null);
+
+  // 出题完成（genJob 消失）→ 找到刚保存的新卷，弹预览。
+  // 初值 null：完成发生在切页间隙时，挂载后也能补弹（60s 窗口内）。
+  const prevGenRef = React.useRef(null);
+  React.useEffect(() => {
+    const prev = prevGenRef.current;
+    prevGenRef.current = genJob;
+    if (genJob) return;
+    if (prev && prev.status !== 'running') return; // 已知失败态被清除，不弹
+    const newest = loadCustomTestsets().find((c) => c.source === 'generated' && Date.now() - c.createdAt < 60000);
+    if (newest) setGenPreview({ id: newest.id, name: newest.name, items: newest.items });
+  }, [genJob]);
 
   // 默认选中：手动选择 > 运行中 > 最新一条
   const selected = evalTasks.find((t) => t.id === selectedId)
@@ -365,6 +1559,34 @@ export default function EvalPage() {
         </div>
       </div>
 
+      {genJob?.status === 'running' && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner
+            type="blue" icon="bolt"
+            action={
+              <button className="btn btn-sm btn-danger-solid" onClick={cancelGenJob} title="停止出题并清空本次记录（已生成的题目将被丢弃）">
+                <Icon name="close" size={13} />停止出题
+              </button>
+            }
+          >
+            <b>后台出题中</b>：「{genJob.dsName}」正在生成考卷
+            {genJob.qtypes?.length > 0 && <>（{genJob.qtypes.map((k) => QTYPES[k]?.short || k).join('+')}）</>}
+            ，已完成 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类、{genJob.count || 0} 题。
+            可随意切换页面或刷新，完成后自动保存考卷并弹出预览。
+          </Banner>
+        </div>
+      )}
+      {genJob?.status === 'error' && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner
+            type="amber" icon="warn"
+            action={<button className="btn btn-sm" onClick={dismissGenJob}>知道了</button>}
+          >
+            <b>出题失败</b>：{genJob.error || '未知错误'}。可重新发起自动出题。
+          </Banner>
+        </div>
+      )}
+
       {evalTasks.length === 0 ? (
         <Banner type="blue" icon="info">
           还没有跑分记录。点「新建跑分任务」选择知识库（可多选），任务将按顺序后台执行，结果永久保存在本机，随时点开查看卡片式成绩汇总。
@@ -380,6 +1602,7 @@ export default function EvalPage() {
                 active={selected?.id === t.id}
                 onSelect={() => setSelectedId(t.id)}
                 onDelete={() => setConfirmDel(t)}
+                onSettings={() => setSettingsTask(t)}
               />
             ))}
           </div>
@@ -426,6 +1649,16 @@ export default function EvalPage() {
       </div>
 
       {newOpen && <NewTaskModal onClose={() => setNewOpen(false)} />}
+      {settingsTask && (
+        <TaskSettingsModal
+          key={settingsTask.id}
+          task={evalTasks.find((t) => t.id === settingsTask.id) || settingsTask}
+          onClose={() => setSettingsTask(null)}
+        />
+      )}
+      {genPreview && (
+        <TestsetPreviewModal name={genPreview.name} items={genPreview.items} testsetId={genPreview.id} onClose={() => setGenPreview(null)} />
+      )}
       {confirmDel && (
         <Confirm
           title="删除跑分记录"

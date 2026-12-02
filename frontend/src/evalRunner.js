@@ -168,7 +168,9 @@ export function gradeOne(item, answer, refs) {
 // ---- 跑分 ----
 // onProgress({ index, total, item, answer, refs, grade, ms, error })
 // shouldYield(): 返回 true 表示用户正在智能问答等回答，跑分让路（题间等待，不打断已发出的题）
-export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, shouldYield }) {
+// enh: 开启增强问答时传 { datasetIds, rewrite, window, rerankId, topN }，
+//      走代理 /rag/answer（增强检索 → 生成），否则走原生会话 streamChat（基线）。
+export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, shouldYield, enh }) {
   const results = [];
   const yieldWait = async () => {
     // 每 2s 检查一次；用户问答结束立即继续；停止信号可随时中断
@@ -190,11 +192,23 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
       answer = ''; refs = []; error = null;
       const tA = Date.now();
       try {
-        await api.streamChat(chatId, item.question, (ev) => {
-          if (ev.delta) answer += ev.delta;
+        const onEv = (ev) => {
+          // 增强链路 delta 是累计全文（cumulative），原生链路是增量
+          if (ev.delta) answer = ev.cumulative ? ev.delta : answer + ev.delta;
           if (ev.finalContent != null) answer = ev.finalContent;
           if (ev.reference) refs = ev.reference;
-        }, signal);
+        };
+        if (enh?.datasetIds?.length) {
+          await api.streamAnswer({
+            question: item.question, dataset_ids: enh.datasetIds,
+            rewrite: !!enh.rewrite, window: enh.window || 0,
+            top_n: enh.topN || 12, similarity_threshold: enh.threshold ?? 0,
+            vector_similarity_weight: enh.vecWeight ?? 0.3,
+            ...(enh.rerankId ? { rerank_id: enh.rerankId } : {}),
+          }, onEv, signal);
+        } else {
+          await api.streamChat(chatId, item.question, onEv, signal);
+        }
       } catch (e) {
         if (signal?.aborted) break;
         error = e.message;

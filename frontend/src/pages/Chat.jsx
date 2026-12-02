@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
 import { catInfo, displayName, refPage, CHAT_DEFAULTS } from '../lib.js';
-import { Modal, Confirm, Field, Markdown, Loading } from '../ui.jsx';
+import { Modal, Confirm, Field, Markdown, Loading, Toggle } from '../ui.jsx';
 
 const SUGGESTIONS = [
   '劳动合同期限一年以上不满三年的，试用期最长多久？',
@@ -163,8 +163,32 @@ function AiMessage({ msg, onCite, onRetry }) {
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
               <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s</span>
+              {msg.enhUsed && (
+                <span className="badge badge-blue" title="本回答走了代理增强问答链路">
+                  增强：{[msg.enhUsed.rewrite ? '改写' : null, msg.enhUsed.window > 0 ? `扩窗±${msg.enhUsed.window}` : null].filter(Boolean).join('+')}
+                </span>
+              )}
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
+            </div>
+          )}
+          {!msg.streaming && !msg.error && msg.enhMeta && (
+            <div className="msg-enh-detail">
+              {msg.enhMeta.queries?.length > 1 && (
+                <div className="rl-enh-row">
+                  <span className="muted" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>改写版本：</span>
+                  <div className="rl-enh-queries">
+                    {msg.enhMeta.queries.map((q, i) => (
+                      <span key={i} className={`rl-qchip${i === 0 ? ' orig' : ''}`} title={q}>{i === 0 ? '原问' : `改写${i}`}：{q}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="rl-enh-row muted" style={{ fontSize: 11.5 }}>
+                {msg.enhMeta.fusion?.enabled && <span>{msg.enhMeta.fusion.paths} 路检索 → 融合 {msg.enhMeta.fusion.candidates} 个候选（RRF）</span>}
+                {msg.enhMeta.expand?.expanded > 0 && <span>扩窗 {msg.enhMeta.expand.expanded} 处 · 并入 {msg.enhMeta.expand.merged || 0} · 补 {msg.enhMeta.expand.chars_added || 0} 字</span>}
+                {msg.enhMeta.retrieve_ms != null && <span>检索 {Math.round(msg.enhMeta.retrieve_ms / 100) / 10}s</span>}
+              </div>
             </div>
           )}
         </div>
@@ -195,6 +219,7 @@ export default function ChatPage() {
   const {
     conn, sessions, activeSessionId, setActiveSessionId, messages, deleteSession,
     sendMessage, stopGeneration, regenerate, retryMessage, generating, navigate, loadChats,
+    chatEnh, setSessionEnh,
   } = useStore();
   const [input, setInput] = useState('');
   const [cite, setCite] = useState(null);
@@ -207,6 +232,10 @@ export default function ChatPage() {
 
   const session = sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
   const list = session ? messages[session.id] || [] : [];
+  // 会话级检索增强开关（P1-4 改写 / P1-5 扩窗）：两项全关＝原生会话链路
+  const enh = (session && chatEnh[session.id]) || {};
+  const enhOn = !!enh.rewrite || (enh.window > 0);
+  const enhLabel = [enh.rewrite ? '查询改写' : null, enh.window > 0 ? `扩窗±${enh.window}` : null].filter(Boolean).join(' + ');
   const sessionLabel = session ? displayName(String(session.name || '').replace(/-chat$/, '')) : '智能问答';
 
   useEffect(() => {
@@ -292,6 +321,9 @@ export default function ChatPage() {
               {(session.dataset_ids || []).length} 个知识库 · top_n {session.top_n ?? 20} · 阈值 {Number(session.similarity_threshold ?? 0).toFixed(2)}
             </span>
           )}
+          {session && enhOn && (
+            <span className="badge badge-blue" title="本会话已启用检索增强，走代理增强问答链路">增强：{enhLabel}</span>
+          )}
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
             {list.some((m) => m.role === 'user') && !generating && (
               <button className="btn btn-sm" onClick={() => regenerate(session.id)}><Icon name="refresh" size={13} />重新生成</button>
@@ -338,6 +370,32 @@ export default function ChatPage() {
         </div>
 
         <div className="chat-input-wrap">
+          {session && (
+            <div className="chat-enh-bar">
+              <span className="rl-label">检索增强</span>
+              <label className="chat-enh-item" title="让大模型把问题改写成 3 个检索版本（术语还原/换句式/关键词），分别检索后融合重排。主攻同义改写类，每题约多花 10-20 秒">
+                <Toggle on={!!enh.rewrite} onChange={(v) => setSessionEnh(session.id, { rewrite: v })} label="问答启用查询改写" disabled={generating} />
+                <span>查询改写</span>
+              </label>
+              <label className="chat-enh-item" title="命中小切片后自动带出同文档相邻切片，凑成更大上下文。主攻单文档推理类">
+                <span>上下文扩窗</span>
+                <select
+                  className="input" style={{ width: 110, padding: '3px 6px', fontSize: 12 }}
+                  value={enh.window || 0} disabled={generating}
+                  onChange={(e) => setSessionEnh(session.id, { window: Number(e.target.value) })}
+                  aria-label="上下文扩窗档位"
+                >
+                  <option value={0}>关闭</option>
+                  <option value={1}>前后各 1</option>
+                  <option value={2}>前后各 2</option>
+                  <option value={3}>前后各 3</option>
+                </select>
+              </label>
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                {enhOn ? '增强问答：检索更准但每题略慢' : '默认关闭＝与基线同链路'}
+              </span>
+            </div>
+          )}
           {list.length > 0 && !generating && (
             <div className="suggest-row">
               {SUGGESTIONS.slice(0, 2).map((s) => (

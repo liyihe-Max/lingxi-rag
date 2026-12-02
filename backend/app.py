@@ -21,6 +21,9 @@
 """
 import os
 import json
+import time
+import uuid
+import asyncio
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -232,6 +235,1386 @@ async def test_config(request: Request):
         return {"ok": False, "status": r.status_code, "error": f"上游返回 {r.status_code}"}
     except Exception as ex:
         return {"ok": False, "error": f"连接失败: {ex}"}
+
+
+# ---- 三类题型的出题 prompt（P0-2 考卷升级） ----
+# fact       事实类：答案能在原文一句话里直接找到（第一阶段已验收 >90%）
+# paraphrase 同义改写类：问题刻意换说法/口语化/间接问法，考"换个问法还能不能检索到"
+# reasoning  单文档推理类：答案要综合同一份文档的多处信息（汇总/对比/条件判断/计算）
+_QTYPE_PROMPTS = {
+    "fact": (
+        "请严格依据文档原文出 {n} 道中文【事实类】问答题。\n"
+        "要求：\n"
+        "1. 答案必须能在原文中直接找到，不得编造、不得推理延伸；\n"
+        "2. 优先出含具体数字、期限、金额、比例、条件的问题；\n"
+        "3. 问法直接明了，用文档中的规范术语提问；\n"
+    ),
+    "paraphrase": (
+        "请严格依据文档原文出 {n} 道中文【同义改写类】问答题。\n"
+        "这类题专门考察检索系统对'换个问法'的鲁棒性，要求：\n"
+        "1. 答案必须能在原文中直接找到（和事实题一样有标准答案），但【问题本身必须刻意换说法】：\n"
+        "   - 把文档术语换成口语/俗称（如'违约金'问成'毁约要赔多少钱'）；\n"
+        "   - 用场景化、间接的问法（如'试用期最长多久'问成'新员工最长能被考察几个月'）；\n"
+        "   - 调整语序、用同义词替换，让问题与原文措辞重合度尽量低；\n"
+        "2. 问题不得直接照抄原文句子，不得出现原文中的关键术语原词（答案里可以有）；\n"
+        "3. 换说法后语义必须仍唯一指向原文那个答案，不得产生歧义；\n"
+    ),
+    "reasoning": (
+        "请严格依据文档原文出 {n} 道中文【单文档推理类】问答题。\n"
+        "最重要的约束：每道题必须是【计算题、多条款汇总题或跨情形对比题】，"
+        "答案是一个需要推导才能得到的新结论（如合计数值、条件组合、差异对比），"
+        "绝不能是原文里现成写着的一句话。单纯问'某条规定是什么'一律不合格。\n"
+        "这类题考察'把同一份文档里多处信息综合起来'的能力，要求：\n"
+        "1. 每道题的答案必须综合【同一份文档】中至少两处不同位置的信息才能得出，"
+        "例如：汇总多个条款、对比两种情形、按条件判断适用规则、简单计算（求和/差额/期限推算）；\n"
+        "2. 【硬性检验】答案不得在原文任何单独一句话里完整出现——若一句话就能照抄出答案，"
+        "那是事实题不是推理题，必须换题。evidence 必须包含至少两句来自不同条款/位置的原文；\n"
+        "3. 答案必须能从给定原文严格推导出来，不得依赖原文之外的知识，不得编造；\n"
+        "4. 不得跨文档出题（一道题只涉及一份文档）；\n"
+        "5. evidence 字段把推导所依据的原文句子都摘出来（可多句，用'；'分隔，总长不超过200字）；\n"
+        "6. 优先出'满足什么条件才能…''A和B有什么区别''总共/合计是多少'这类需要综合的问题；\n"
+    ),
+}
+_QTYPE_COMMON = (
+    "通用要求：\n"
+    "a. 每题用 doc_index 字段标注答案出自哪份文档：填文档段落的编号数字（素材里【文档#N：文件名】的 N），"
+    "不要自己写文件名——文件名由程序按编号回填，杜绝标错；\n"
+    "b. evidence 字段【逐字照抄】原文中包含答案依据的句子（事实/改写类不超过80字）："
+    "不得改写、不得增删任何字（包括'累计''应当'这类修饰词）、不得省略号截断后用改写衔接；\n"
+    "c. expected_answer 写完整、自包含的标准答案（含数字与单位）；\n"
+    "d. 只输出 JSON 数组，不要任何解释文字、不要 markdown 代码块。\n"
+    "数组每项字段：id（如 Q-001）、question、expected_answer、doc_index、evidence。\n\n"
+)
+
+# evidence 归一化：去空白与常见标点（与前端体检 evNorm 同口径），只比文字本身
+import re as _re
+_EV_STRIP = _re.compile(r"[\s，。？！；：、（）()\[\]【】《》〈〉「」『』\"'“”‘’·…—\-,.?!;:]")
+_EV_HTML = _re.compile(r"<[^>]+>")
+def _ev_norm(s: str) -> str:
+    # 先去 HTML 标签（与前端 evNorm 同口径）：laws/manual 模板把表格存成 <table> HTML
+    s = _EV_HTML.sub(" ", str(s or ""))
+    return _EV_STRIP.sub("", s).lower()
+
+def _verify_item(it: dict, passages: list) -> dict:
+    """出卷质检（源头保证考卷可信）：
+    1. target_doc 由程序按 doc_index 回填，LLM 报的文件名仅作参考纠错；
+    2. evidence 与出题素材逐字（归一化后）比对：
+       - 完整命中 → evidence_verified=True
+       - 部分命中 → 标记 False + 命中率，前端提示人工复核
+       - 推理题 evidence 是多句拼接（'；'分隔），逐句校验，全部命中才算 True
+    """
+    idx = it.get("doc_index")
+    doc = None
+    if isinstance(idx, int) and 1 <= idx <= len(passages):
+        doc = passages[idx - 1]["doc"]
+    elif isinstance(idx, str) and idx.strip().isdigit():
+        i = int(idx.strip())
+        if 1 <= i <= len(passages):
+            doc = passages[i - 1]["doc"]
+    if not doc:
+        # 编号缺失/越界：退回 LLM 自报文件名的精确匹配；再不行按 evidence 命中素材反查
+        td = str(it.get("target_doc") or "").strip()
+        names = [p["doc"] for p in passages]
+        if td in names:
+            doc = td
+        else:
+            evn = _ev_norm(it.get("evidence"))
+            if evn:
+                for p in passages:
+                    if evn[:40] and evn[:40] in _ev_norm(p["text"]):
+                        doc = p["doc"]; break
+            if not doc:
+                doc = names[0] if names else ""
+    it["target_doc"] = doc
+    # evidence 逐字校验：在该题目标文档的素材里找（推理题按'；'拆句逐句验）
+    src = next((p["text"] for p in passages if p["doc"] == doc), "")
+    src_n = _ev_norm(src)
+    ev = str(it.get("evidence") or "")
+    parts = [x for x in _re.split(r"[;；]", ev) if _ev_norm(x)] if it.get("type") == "reasoning" else [ev]
+    hits = sum(1 for x in parts if _ev_norm(x) and _ev_norm(x) in src_n)
+    it["evidence_verified"] = bool(parts) and hits == len(parts)
+    it["evidence_hit_ratio"] = round(hits / len(parts), 2) if parts else 0
+    return it
+
+
+async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix: str):
+    """单题型出题：调 chat 模型 → 容错解析 JSON 数组。返回 (items, error)。"""
+    prompt = _QTYPE_PROMPTS[qtype].format(n=n) + _QTYPE_COMMON + f"文档原文：\n{material}"
+    try:
+        r = await c.post(
+            "/api/v1/chat/completions",
+            json={"model": "model", "messages": [{"role": "user", "content": prompt}],
+                  "stream": False, "temperature": 0.2},
+            headers=headers, timeout=280.0,
+        )
+        if r.status_code != 200:
+            return [], f"{qtype} 出题模型返回 {r.status_code}: {r.text[:200]}"
+        data = r.json()
+        content = (data.get("data") or {}).get("answer") or ""
+        if not content:
+            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    except Exception as ex:
+        return [], f"{qtype} 出题失败: {ex}"
+
+    raw = content.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1] if "```" in raw[3:] else raw[3:]
+        raw = raw.replace("json\n", "", 1).strip()
+    s, e = raw.find("["), raw.rfind("]")
+    if s < 0 or e <= s:
+        return [], f"{qtype} 模型未返回合法 JSON 数组"
+    try:
+        arr = json.loads(raw[s:e + 1])
+    except Exception as ex:
+        return [], f"{qtype} JSON 解析失败: {ex}"
+
+    items = []
+    for i, it in enumerate(arr[:n]):
+        if not isinstance(it, dict):
+            continue
+        q = str(it.get("question") or "").strip()
+        a = str(it.get("expected_answer") or "").strip()
+        if not q or not a:
+            continue
+        items.append({
+            "id": f"{id_prefix}-{i + 1:03d}",
+            "question": q,
+            "expected_answer": a,
+            "target_doc": str(it.get("target_doc") or "").strip(),
+            "doc_index": it.get("doc_index"),
+            "evidence": str(it.get("evidence") or "").strip(),
+            "type": qtype,
+        })
+    if not items:
+        return [], f"{qtype} 模型返回的题目均不合法"
+    return items, None
+
+
+# ---- 出题后台任务：进度落盘，刷新/切页不丢 ----
+# 任务状态存 proxy/gen_jobs/<job_id>.json，每完成一个题型就写盘。
+# 前端刷新后凭 localStorage 里的 job_id 轮询 /rag/gen-testset-status 恢复进度与结果。
+GEN_JOBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gen_jobs")
+os.makedirs(GEN_JOBS_DIR, exist_ok=True)
+_GEN_JOBS = {}  # job_id -> dict（内存态；落盘副本用于跨刷新恢复）
+
+
+def _job_path(job_id: str) -> str:
+    return os.path.join(GEN_JOBS_DIR, f"{job_id}.json")
+
+
+def _save_job(job: dict):
+    try:
+        with open(_job_path(job["id"]), "w", encoding="utf-8") as f:
+            json.dump(job, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _load_job(job_id: str):
+    if job_id in _GEN_JOBS:
+        return _GEN_JOBS[job_id]
+    p = _job_path(job_id)
+    if os.path.exists(p):
+        try:
+            return json.load(open(p, encoding="utf-8"))
+        except Exception:
+            pass
+    return None
+
+
+async def _run_gen_job(job_id: str, body: dict):
+    """后台执行出题：逐题型生成、逐题型落盘。异常也写盘，前端可查到失败原因。
+    用户取消（status=cancelled）时不再覆盖状态，已生成题目直接丢弃。"""
+    job = _GEN_JOBS[job_id]
+    try:
+        items, errors = await _gen_testset_core(body, job)
+        if job.get("status") == "cancelled":
+            return
+        job["items"] = items
+        job["errors"] = errors
+        job["status"] = "done" if items else "error"
+        if not items:
+            job["error"] = "；".join(errors) or "模型返回的题目均不合法"
+    except Exception as ex:
+        if job.get("status") == "cancelled":
+            return
+        job["status"] = "error"
+        job["error"] = str(ex)
+    job["finishedAt"] = time.time()
+    _save_job(job)
+
+
+@app.post("/rag/gen-testset")
+async def gen_testset(request: Request):
+    """把测试文档转成封存考卷（后台任务模式）：立即返回 job_id，进度可轮询。
+
+    body: {
+      "dataset_id": "...",        必填，出题所依据的知识库
+      "doc_names": ["a.pdf"],     可选，限定文档范围（不传则全库检索）
+      "count": 20,                出题总数，默认 20，上限 60
+      "qtypes": ["fact","paraphrase","reasoning"],  可选，题型及配额均分；
+                                  不传则默认 ["fact"]（兼容旧行为）
+      "seed_text": "..."          可选，用户直接粘贴的测试文档原文
+    }
+    返回 {"ok": true, "job_id": "..."}；用 GET /rag/gen-testset-status?job_id= 轮询。
+    任务在服务端后台执行并逐题型落盘，前端刷新/切页不影响生成。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    ds_id = str(body.get("dataset_id") or "").strip()
+    seed = str(body.get("seed_text") or "").strip()
+    if not ds_id and not seed:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id 或 seed_text"}, status_code=400)
+    if not str(CFG["api_key"]).strip():
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
+
+    job_id = f"gen_{uuid.uuid4().hex[:12]}"
+    qtypes = [str(x) for x in (body.get("qtypes") or ["fact"]) if str(x) in _QTYPE_PROMPTS] or ["fact"]
+    job = {
+        "id": job_id, "status": "running", "createdAt": time.time(),
+        "datasetId": ds_id, "category": str(body.get("category") or ""),
+        "qtypes": qtypes, "doneTypes": [], "items": [], "errors": [],
+        "error": None, "finishedAt": None,
+    }
+    _GEN_JOBS[job_id] = job
+    _save_job(job)
+    asyncio.get_event_loop().create_task(_run_gen_job(job_id, body))
+    return {"ok": True, "job_id": job_id}
+
+
+@app.post("/rag/gen-testset-cancel")
+async def gen_testset_cancel(request: Request):
+    """取消出题任务并清空记录：标记 cancelled、丢弃已生成题目、删除落盘文件。
+    body: {"job_id": "..."}。在途的 LLM 调用无法中断，但其结果会被丢弃。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    job_id = str(body.get("job_id") or "").strip()
+    job = _GEN_JOBS.get(job_id) or _load_job(job_id)
+    if not job:
+        return {"ok": True, "already": True}  # 任务本就不存在，视为已清
+    job["status"] = "cancelled"
+    job["items"] = []
+    job["error"] = "已取消"
+    job["finishedAt"] = time.time()
+    _GEN_JOBS[job_id] = job
+    try:
+        p = _job_path(job_id)
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+    return {"ok": True}
+
+
+@app.get("/rag/gen-testset-status")
+async def gen_testset_status(job_id: str = ""):
+    """查询出题任务进度/结果。running 时返回已完成题型与已生成题目（增量）。"""
+    job = _load_job(str(job_id).strip())
+    if not job:
+        return JSONResponse({"ok": False, "error": "任务不存在或已过期"}, status_code=404)
+    return {
+        "ok": True, "job_id": job["id"], "status": job["status"],
+        "qtypes": job.get("qtypes") or [], "doneTypes": job.get("doneTypes") or [],
+        "items": job.get("items") or [], "count": len(job.get("items") or []),
+        "errors": job.get("errors") or [], "error": job.get("error"),
+        "category": job.get("category") or "",
+    }
+
+
+async def _gen_testset_core(body: dict, job: dict):
+    """出题核心逻辑（原同步接口主体）：取原文 → 分题型 LLM 出题 → 规范化。
+    每完成一个题型即更新 job 并落盘，供前端增量展示。返回 (items, errors)。"""
+    ds_id = str(body.get("dataset_id") or "").strip()
+    seed = str(body.get("seed_text") or "").strip()
+    if not ds_id and not seed:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id 或 seed_text"}, status_code=400)
+    try:
+        count = max(1, min(60, int(body.get("count") or 20)))
+    except Exception:
+        count = 20
+    doc_names = [str(x) for x in (body.get("doc_names") or []) if str(x).strip()]
+    # 题型：默认只出事实题（兼容旧调用）；传入则按顺序均分配额
+    qtypes = [str(x) for x in (body.get("qtypes") or ["fact"]) if str(x) in _QTYPE_PROMPTS]
+    if not qtypes:
+        qtypes = ["fact"]
+    quota = {}
+    base_n, extra = divmod(count, len(qtypes))
+    for i, qt in enumerate(qtypes):
+        quota[qt] = base_n + (1 if i < extra else 0)
+    qtypes = [qt for qt in qtypes if quota[qt] > 0]
+
+    base = str(CFG["base_url"]).rstrip("/")
+    key = str(CFG["api_key"]).strip()
+    if not key:
+        raise RuntimeError("API Key 未配置")
+
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    # 1) 取原文：优先用户粘贴的文本，否则从库里检索切片
+    passages = []
+    try:
+        async with _client(base) as c:
+            if seed:
+                passages.append({"doc": "用户提供的测试文档", "text": seed[:12000]})
+            else:
+                listed = await c.get(
+                    f"/api/v1/datasets/{ds_id}/documents",
+                    params={"page": 1, "page_size": 100},
+                    headers=headers, timeout=30.0,
+                )
+                docs = ((listed.json().get("data") or {}).get("docs") or []) if listed.status_code == 200 else []
+                if doc_names:
+                    docs = [d for d in docs if d.get("name") in doc_names]
+                if not docs:
+                    raise RuntimeError("该知识库没有可用文档")
+                # 每份文档取前若干切片作为出题素材，控制总量避免超长上下文。
+                # 含推理题时取更多切片（30个/12000字），保证单文档内多处信息可被综合。
+                need_reason = "reasoning" in qtypes
+                per_chunks = 30 if need_reason else 12
+                per_chars = 12000 if need_reason else 4000
+                for d in docs[:10]:
+                    r = await c.get(
+                        f"/api/v1/datasets/{ds_id}/documents/{d['id']}/chunks",
+                        params={"page": 1, "page_size": per_chunks},
+                        headers=headers, timeout=30.0,
+                    )
+                    if r.status_code != 200:
+                        continue
+                    chunks = (r.json().get("data") or {}).get("chunks") or []
+                    text = "\n".join(str(x.get("content") or "") for x in chunks)[:per_chars]
+                    if text.strip():
+                        passages.append({"doc": d.get("name") or "未命名文档", "text": text})
+    except Exception as ex:
+        raise RuntimeError(f"读取文档失败: {ex}")
+
+    if not passages:
+        raise RuntimeError("未取到任何文档内容（可能尚未解析完成）")
+
+    # 2) 分题型交给 chat 模型出题。推理题给更长的单文档素材（上限 60000），
+    #    事实/改写题沿用 24000 上限。每题型独立调用，一类失败不影响其他类。
+    # 素材带编号：LLM 只报 doc_index，文件名由程序回填（出卷质检第一道闸）
+    material_std = "\n\n".join(f"【文档#{i + 1}：{p['doc']}】\n{p['text']}" for i, p in enumerate(passages))[:24000]
+    material_long = "\n\n".join(f"【文档#{i + 1}：{p['doc']}】\n{p['text']}" for i, p in enumerate(passages))[:60000]
+    prefix = {"fact": "F", "paraphrase": "P", "reasoning": "R"}
+    items, errors = [], []
+    async with _client(base) as c:
+        for qt in qtypes:
+            if job.get("status") == "cancelled":
+                break  # 用户已取消：不再出后续题型
+            mat = material_long if qt == "reasoning" else material_std
+            got, err = await _gen_one_type(c, headers, qt, quota[qt], mat, prefix[qt])
+            if job.get("status") == "cancelled":
+                break
+            if err:
+                errors.append(err)
+            for it in got:
+                it = _verify_item(it, passages)
+                td = it["target_doc"]
+                items.append({
+                    **it,
+                    "target_doc": td,
+                    "target_doc_ids": [td] if td else [],
+                    "category": str(body.get("category") or ""),
+                })
+            n_bad = sum(1 for x in items if not x.get("evidence_verified"))
+            if n_bad:
+                errors.append(f"{qt}：{n_bad} 题的 evidence 未能逐字命中出题素材（已标记，建议人工复核或重出）")
+            # 每完成一个题型立即落盘：刷新后前端能拿到已生成的部分
+            if job.get("status") == "cancelled":
+                break
+            job["doneTypes"] = list(job.get("doneTypes") or []) + [qt]
+            job["items"] = items
+            job["errors"] = errors
+            _save_job(job)
+    return items, errors
+
+
+# ---- 源文件文本提取（P1-6 体检升级：解析层归因的"最终裁判"） ----
+# 背景：切片是解析后的产物，对着切片比对只能证明"检索系统看不到"，
+# 分不清「解析丢内容」还是「考卷抄错」。源文件文本才是裁判：
+# 原话在源文件里但不在切片里 → 铁证解析丢内容；源文件里也没有 → 考卷依据抄错。
+# 实现：GET /api/v1/datasets/{ds}/documents/{doc} 下载原始文件（实测 200），
+# PyMuPDF 提取纯文本，按 (ds,doc) 缓存落盘，重入库不失效需手动清（文件内容不变）。
+DOC_TEXT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doc_texts")
+os.makedirs(DOC_TEXT_DIR, exist_ok=True)
+
+def _extract_pdf_text(data: bytes) -> str:
+    """PDF 提取主路：pdfplumber（MIT，可随项目商用分发）。"""
+    import io as _io
+    import pdfplumber
+    with pdfplumber.open(_io.BytesIO(data)) as pdf:
+        return "\n".join(page.extract_text() or "" for page in pdf.pages)
+
+def _pdf_pages_text(data: bytes) -> list:
+    """逐页文本（丢失定位用）：返回每页字符串列表。pdfplumber 优先，异常页回退 PyMuPDF。"""
+    import io as _io
+    import pdfplumber
+    pages = []
+    with pdfplumber.open(_io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            try:
+                pages.append(page.extract_text() or "")
+            except Exception:
+                pages.append("")
+    return pages
+
+def _extract_xlsx_text(data: bytes) -> str:
+    """openpyxl 直读（markitdown 的 xlsx 转换依赖 pandas，本机 DLL 被系统策略拦截，绕开）。
+    逐 sheet 逐行拼接单元格文本，保留表格语义顺序。"""
+    import io as _io
+    import openpyxl
+    wb = openpyxl.load_workbook(_io.BytesIO(data), read_only=True, data_only=True)
+    parts = []
+    try:
+        for ws in wb.worksheets:
+            parts.append(f"【表：{ws.title}】")
+            for row in ws.iter_rows(values_only=True):
+                cells = [str(c) for c in row if c is not None and str(c).strip()]
+                if cells:
+                    parts.append(" ".join(cells))
+    finally:
+        wb.close()
+    return "\n".join(parts)
+
+# 后缀 → markitdown 转换用的规范扩展名（md/markdown 同义）
+_MD_EXT = {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".html", ".htm", ".md", ".markdown", ".txt", ".csv", ".json", ".xml"}
+
+def _extract_text(data: bytes, filename: str) -> dict:
+    """按后缀分发提取（与知识库上传支持的格式一一对应）。
+    返回 {text, scanned?, image?}；不支持的格式抛 ValueError。
+    - PDF：PyMuPDF 直读文字层（"复印机"，全量不挑选）；为空 → 扫描版信号
+    - XLSX：openpyxl 直读（绕 pandas DLL 拦截）
+    - DOCX/PPTX/HTML/MD/TXT 等：markitdown（微软 MIT，199K★）统一转文本
+    - 图片：无本地 OCR，明确返回 image 标记（前端提示走 OCR 解析器）
+    """
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff", ".tif"):
+        return {"text": "", "image": True}
+    if ext == ".pdf" or (not ext and data.startswith(b"%PDF")):
+        text = _extract_pdf_text(data)
+        if not text.strip():
+            return {"text": "", "scanned": True}
+        return {"text": text}
+    if ext in (".xlsx", ".xls"):
+        return {"text": _extract_xlsx_text(data)}
+    if ext in _MD_EXT:
+        from markitdown import MarkItDown
+        import io as _io
+        r = MarkItDown().convert_stream(_io.BytesIO(data), file_extension=ext)
+        return {"text": r.text_content or ""}
+    raise ValueError(f"暂不支持「{ext or '未知'}」格式的源文件提取，请手动下载核对")
+
+@app.get("/rag/doc-text")
+async def doc_text(dataset_id: str = "", document_id: str = "", filename: str = "", locate: str = ""):
+    """下载源文件并提取纯文本（按后缀自动分发提取器）。
+    返回 {ok, text, chars, scanned?, image?, cached, locate?}。
+    filename 可选：不传则从下载响应头/文档列表推断后缀。
+    locate 可选：要在源文件里定位的原文片段（体检发现解析丢内容时传入），
+    PDF 返回 locate={page, context}——直接指出丢在第几页（pdfplumber 逐页比对）。"""
+    ds_id, doc_id = dataset_id.strip(), document_id.strip()
+    if not ds_id or not doc_id:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id"}, status_code=400)
+    # 缓存版本 v2：pdfplumber 主路（v1 是 PyMuPDF，字符覆盖略少，作废重提）
+    cache_p = os.path.join(DOC_TEXT_DIR, f"{ds_id}_{doc_id}.v2.json")
+    # 带 locate 时不走缓存短路（要现算页码），但仍复用缓存文本
+    cached = None
+    if os.path.exists(cache_p):
+        try:
+            cached = json.load(open(cache_p, encoding="utf-8"))
+        except Exception:
+            cached = None
+    if cached is not None and not locate.strip():
+        return {"ok": True, "text": cached["text"], "chars": len(cached["text"]),
+                "scanned": cached.get("scanned", False), "image": cached.get("image", False), "cached": True}
+    if not CFG["api_key"]:
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=500)
+    headers = {"Authorization": f"Bearer {CFG['api_key']}"}
+    try:
+        async with _client() as c:
+            r = await c.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}",
+                            headers=headers, timeout=60.0, follow_redirects=True)
+            if r.status_code != 200:
+                return JSONResponse({"ok": False, "error": f"下载源文件失败 HTTP {r.status_code}"}, status_code=502)
+            data = r.content
+            fname = filename.strip()
+            if not fname:
+                # 从 Content-Disposition 推断文件名；再不行查文档列表
+                cd = r.headers.get("content-disposition", "")
+                m = _re.search(r"filename\*?=(?:UTF-8''|\")?([^\";]+)", cd)
+                if m:
+                    from urllib.parse import unquote
+                    fname = unquote(m.group(1))
+            if not fname or not os.path.splitext(fname)[1]:
+                listed = await c.get(f"/api/v1/datasets/{ds_id}/documents",
+                                     params={"page": 1, "page_size": 100}, headers=headers, timeout=30.0)
+                docs = ((listed.json().get("data") or {}).get("docs") or []) if listed.status_code == 200 else []
+                fname = next((d.get("name", "") for d in docs if d.get("id") == doc_id), "")
+        try:
+            out = _extract_text(data, fname)
+        except ValueError as ve:
+            return JSONResponse({"ok": False, "error": str(ve)}, status_code=415)
+        text = out["text"]
+        result = {"ok": True, "text": text, "chars": len(text),
+                  "scanned": out.get("scanned", False), "image": out.get("image", False), "cached": False}
+        if text.strip() or out.get("scanned") or out.get("image"):
+            try:
+                json.dump({"text": text, "scanned": out.get("scanned", False), "image": out.get("image", False)},
+                          open(cache_p, "w", encoding="utf-8"), ensure_ascii=False)
+            except Exception:
+                pass
+        # 丢失定位：PDF 逐页找 locate 片段（归一化包含匹配），指出丢在第几页
+        # 判 PDF 用文件头（filename 可能为空——响应头无文件名且推断失败时）
+        loc_q = _ev_norm(locate)[:200]
+        if loc_q and data.startswith(b"%PDF"):
+            try:
+                for pi, pt in enumerate(_pdf_pages_text(data)):
+                    pn = _ev_norm(pt)
+                    at = pn.find(loc_q[:40])
+                    if at >= 0:
+                        result["locate"] = {"page": pi + 1, "context": pn[max(0, at - 20):at + 80]}
+                        break
+            except Exception:
+                pass
+        return result
+    except Exception as ex:
+        return JSONResponse({"ok": False, "error": f"提取失败: {ex}"}, status_code=500)
+
+
+# ---- 出错位置小窗口定位（P1-6：一键查看解析丢了哪一块 + 人工溯源路径） ----
+# 设计原则（用户 2026-12-01 定）：窗口要"一眼看出出错那一块长什么样"，且给可溯源路径。
+# 各格式窗口大小按天然结构定：
+#   PDF   → 命中页整页文字 + 命中句前后高亮标记 + 该页渲染 PNG（人工打开源文件第 N 页核对）
+#   XLSX  → sheet 名 + 命中行 ±2 行（含表头行）+ Excel 单元格地址（如 持股表!A5:D5）
+#   PPTX  → 幻灯片号 + 该张全部文字（一张天然就是一屏）
+#   DOCX  → 命中段 ±2 段 + 所属标题链（Heading 1 > Heading 2）
+#   HTML  → 命中块 ±1 块 + 标题链（h1>h2>h3）
+#   MD    → 命中行段 ±2 段 + 标题链（# 层级）
+#   TXT   → 命中行 ±2 行 + 行号
+# 通用返回：{ok, kind, path:[面包屑], anchor:{...}, window:{...}, hint}
+def _norm_find(hay_n: str, needle_n: str):
+    """归一化包含匹配；needle 太长时退化为前40字。返回命中起点或 -1。"""
+    if not needle_n:
+        return -1
+    at = hay_n.find(needle_n)
+    if at >= 0:
+        return at
+    return hay_n.find(needle_n[:40]) if len(needle_n) > 40 else -1
+
+def _locate_pdf(data: bytes, ev: str):
+    evn = _ev_norm(ev)
+    pages = _pdf_pages_text(data)
+    for pi, pt in enumerate(pages):
+        pn = _ev_norm(pt)
+        at = _norm_find(pn, evn)
+        if at < 0:
+            continue
+        # 页内定位命中句：在原始页文本里找带标点版本（找得到就精确截，找不到给整页）
+        lines = pt.splitlines()
+        hit_lines = [i for i, ln in enumerate(lines) if _norm_find(_ev_norm(ln), evn[:20]) >= 0]
+        center = hit_lines[0] if hit_lines else len(lines) // 2
+        lo, hi = max(0, center - 3), min(len(lines), center + 4)
+        # 渲染该页 PNG（pymupdf 仅做渲染回退用途；PDF 文字主路仍是 pdfplumber）
+        img_b64 = None
+        try:
+            import pymupdf, base64
+            doc = pymupdf.open(stream=data, filetype="pdf")
+            try:
+                pix = doc[pi].get_pixmap(matrix=pymupdf.Matrix(1.6, 1.6))
+                img_b64 = base64.b64encode(pix.tobytes("png")).decode()
+            finally:
+                doc.close()
+        except Exception:
+            pass
+        return {"ok": True, "kind": "pdf",
+                "path": [f"第 {pi + 1} 页 / 共 {len(pages)} 页"],
+                "anchor": {"page": pi + 1},
+                "window": {"lines": lines[lo:hi], "hitLine": center - lo, "totalLines": len(lines),
+                           "image": img_b64},
+                "hint": f"打开源 PDF 第 {pi + 1} 页，核对高亮句附近内容是否在切片里"}
+    return {"ok": False, "error": "逐页未找到该原文（可能措辞差异过大）"}
+
+def _locate_xlsx(data: bytes, ev: str):
+    import io as _io
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    evn = _ev_norm(ev)
+    wb = openpyxl.load_workbook(_io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        for ws in wb.worksheets:
+            rows = list(ws.iter_rows(values_only=True))
+            for ri, row in enumerate(rows):
+                row_text = " ".join(str(c) for c in row if c is not None)
+                if _norm_find(_ev_norm(row_text), evn) < 0:
+                    continue
+                lo, hi = max(0, ri - 2), min(len(rows), ri + 3)
+                # 表头：首行不在窗口内时单独带上（人工看列名）
+                header = [str(c) if c is not None else "" for c in rows[0]] if lo > 0 and ri != 0 else None
+                win_rows = []
+                for rj in range(lo, hi):
+                    win_rows.append({"rowNum": rj + 1,
+                                     "cells": [str(c) if c is not None else "" for c in rows[rj]]})
+                ncols = max((len(r["cells"]) for r in win_rows), default=1)
+                addr = f"{ws.title}!A{ri + 1}:{get_column_letter(max(ncols, 1))}{ri + 1}"
+                return {"ok": True, "kind": "xlsx",
+                        "path": [f"工作表「{ws.title}」", f"第 {ri + 1} 行"],
+                        "anchor": {"sheet": ws.title, "row": ri + 1, "address": addr},
+                        "window": {"rows": win_rows, "hitRow": ri - lo, "header": header},
+                        "hint": f"用 Excel/WPS 打开源文件，地址栏输入 {addr} 跳转核对"}
+        return {"ok": False, "error": "各工作表均未找到该原文"}
+    finally:
+        wb.close()
+
+def _locate_pptx(data: bytes, ev: str):
+    import io as _io
+    from pptx import Presentation
+    evn = _ev_norm(ev)
+    prs = Presentation(_io.BytesIO(data))
+    for si, slide in enumerate(prs.slides):
+        texts = []
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                texts += [p.text for p in shape.text_frame.paragraphs if p.text.strip()]
+            if getattr(shape, "has_table", False) and shape.has_table:
+                for row in shape.table.rows:
+                    texts.append(" ".join(c.text for c in row.cells))
+        joined = "\n".join(texts)
+        if _norm_find(_ev_norm(joined), evn) < 0:
+            continue
+        hit_idx = next((i for i, t in enumerate(texts) if _norm_find(_ev_norm(t), evn[:20]) >= 0), 0)
+        return {"ok": True, "kind": "pptx",
+                "path": [f"第 {si + 1} 张幻灯片 / 共 {len(prs.slides._sldIdLst)} 张"],
+                "anchor": {"slide": si + 1},
+                "window": {"lines": texts, "hitLine": hit_idx},
+                "hint": f"打开源 PPT 跳到第 {si + 1} 张，核对高亮文字是否在切片里"}
+    return {"ok": False, "error": "各幻灯片均未找到该原文"}
+
+def _locate_docx(data: bytes, ev: str):
+    import io as _io
+    import docx as _docx
+    evn = _ev_norm(ev)
+    d = _docx.Document(_io.BytesIO(data))
+    paras = [p for p in d.paragraphs]
+    # 标题链跟踪
+    trail, trails = [], []
+    for p in paras:
+        st = (p.style.name or "") if p.style is not None else ""
+        if st.startswith("Heading"):
+            try:
+                lv = int(st.split()[-1])
+            except Exception:
+                lv = 1
+            trail = trail[:lv - 1] + [p.text.strip()]
+        trails.append(list(trail))
+    for pi, p in enumerate(paras):
+        if _norm_find(_ev_norm(p.text), evn) < 0:
+            continue
+        lo, hi = max(0, pi - 2), min(len(paras), pi + 3)
+        win = [{"paraNum": j + 1, "text": paras[j].text,
+                "heading": (paras[j].style.name or "").startswith("Heading") if paras[j].style is not None else False}
+               for j in range(lo, hi)]
+        chain = trails[pi]
+        return {"ok": True, "kind": "docx",
+                "path": (chain or ["正文"]) + [f"第 {pi + 1} 段"],
+                "anchor": {"para": pi + 1, "headings": chain},
+                "window": {"paras": win, "hitPara": pi - lo},
+                "hint": f"打开源 Word，导航窗格按标题「{' > '.join(chain) if chain else '正文'}」找到第 {pi + 1} 段核对"}
+    return {"ok": False, "error": "各段落均未找到该原文"}
+
+def _locate_html(data: bytes, ev: str):
+    from bs4 import BeautifulSoup
+    evn = _ev_norm(ev)
+    soup = BeautifulSoup(data.decode("utf-8", errors="replace"), "html.parser")
+    for bad in soup(["script", "style"]):
+        bad.decompose()
+    blocks, trail, trails = [], [], []
+    for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "td", "th", "pre", "blockquote"]):
+        t = el.get_text(" ", strip=True)
+        if not t:
+            continue
+        if el.name in ("h1", "h2", "h3", "h4"):
+            lv = int(el.name[1])
+            trail = trail[:lv - 1] + [t]
+        blocks.append((el.name, t))
+        trails.append(list(trail))
+    for bi, (tag, t) in enumerate(blocks):
+        if _norm_find(_ev_norm(t), evn) < 0:
+            continue
+        lo, hi = max(0, bi - 1), min(len(blocks), bi + 2)
+        win = [{"tag": blocks[j][0], "text": blocks[j][1]} for j in range(lo, hi)]
+        chain = trails[bi]
+        return {"ok": True, "kind": "html",
+                "path": (chain or ["页面正文"]) + [f"第 {bi + 1} 个文本块"],
+                "anchor": {"block": bi + 1, "headings": chain},
+                "window": {"blocks": win, "hitBlock": bi - lo},
+                "hint": f"浏览器打开源 HTML，Ctrl+F 搜标题「{chain[-1] if chain else t[:20]}」核对"}
+    return {"ok": False, "error": "页面各文本块均未找到该原文"}
+
+def _locate_md_txt(data: bytes, ev: str, is_md: bool):
+    evn = _ev_norm(ev)
+    text = data.decode("utf-8", errors="replace")
+    # MD 按空行分段并跟踪 # 标题链；TXT 按行
+    if is_md:
+        paras = [p for p in _re.split(r"\n\s*\n", text) if p.strip()]
+        trail, trails = [], []
+        for p in paras:
+            m = _re.match(r"^(#{1,6})\s+(.+)", p.strip())
+            if m:
+                lv = len(m.group(1))
+                trail = trail[:lv - 1] + [m.group(2).strip()]
+            trails.append(list(trail))
+        for pi, p in enumerate(paras):
+            if _norm_find(_ev_norm(p), evn) < 0:
+                continue
+            lo, hi = max(0, pi - 2), min(len(paras), pi + 3)
+            win = [{"paraNum": pi_ + 1, "text": paras[pi_]} for pi_ in range(lo, hi)]
+            chain = trails[pi]
+            return {"ok": True, "kind": "md",
+                    "path": (chain or ["正文"]) + [f"第 {pi + 1} 段"],
+                    "anchor": {"para": pi + 1, "headings": chain},
+                    "window": {"paras": win, "hitPara": pi - lo},
+                    "hint": f"打开源 Markdown，按标题「{' > '.join(chain) if chain else '正文'}」找到该段核对"}
+        return {"ok": False, "error": "各段落均未找到该原文"}
+    lines = text.splitlines()
+    for li, ln in enumerate(lines):
+        if _norm_find(_ev_norm(ln), evn) < 0:
+            continue
+        lo, hi = max(0, li - 2), min(len(lines), li + 3)
+        win = [{"lineNum": j + 1, "text": lines[j]} for j in range(lo, hi)]
+        return {"ok": True, "kind": "txt",
+                "path": [f"第 {li + 1} 行 / 共 {len(lines)} 行"],
+                "anchor": {"line": li + 1},
+                "window": {"lines": win, "hitLine": li - lo},
+                "hint": f"编辑器打开源 TXT 跳到第 {li + 1} 行核对"}
+    return {"ok": False, "error": "各行均未找到该原文"}
+
+@app.get("/rag/doc-locate")
+async def doc_locate(dataset_id: str = "", document_id: str = "", filename: str = "", q: str = ""):
+    """定位解析丢失的原文在源文件中的位置，返回小窗口 + 溯源路径。
+    q=依据原文（evidence）。格式分发见上方各 _locate_*。"""
+    ds_id, doc_id, q = dataset_id.strip(), document_id.strip(), q.strip()
+    if not ds_id or not doc_id or not q:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id / q"}, status_code=400)
+    if not CFG["api_key"]:
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=500)
+    headers = {"Authorization": f"Bearer {CFG['api_key']}"}
+    try:
+        async with _client() as c:
+            r = await c.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}",
+                            headers=headers, timeout=60.0, follow_redirects=True)
+            if r.status_code != 200:
+                return JSONResponse({"ok": False, "error": f"下载源文件失败 HTTP {r.status_code}"}, status_code=502)
+            data = r.content
+            fname = filename.strip()
+            if not fname or not os.path.splitext(fname)[1]:
+                listed = await c.get(f"/api/v1/datasets/{ds_id}/documents",
+                                     params={"page": 1, "page_size": 100}, headers=headers, timeout=30.0)
+                docs = ((listed.json().get("data") or {}).get("docs") or []) if listed.status_code == 200 else []
+                fname = next((d.get("name", "") for d in docs if d.get("id") == doc_id), "")
+        ext = os.path.splitext(fname)[1].lower()
+        if ext == ".pdf" or (not ext and data.startswith(b"%PDF")):
+            out = _locate_pdf(data, q)
+        elif ext in (".xlsx", ".xls"):
+            out = _locate_xlsx(data, q)
+        elif ext in (".pptx", ".ppt"):
+            out = _locate_pptx(data, q)
+        elif ext in (".docx", ".doc"):
+            out = _locate_docx(data, q)
+        elif ext in (".html", ".htm"):
+            out = _locate_html(data, q)
+        elif ext in (".md", ".markdown"):
+            out = _locate_md_txt(data, q, True)
+        elif ext in (".txt", ".csv"):
+            out = _locate_md_txt(data, q, False)
+        else:
+            return JSONResponse({"ok": False, "error": f"「{ext or '未知'}」格式暂不支持定位"}, status_code=415)
+        out["filename"] = fname
+        return out
+    except Exception as ex:
+        return JSONResponse({"ok": False, "error": f"定位失败: {ex}"}, status_code=500)
+
+
+@app.post("/rag/llm-grade")
+async def llm_grade(request: Request):
+    """LLM 语义判分（AI 复核）：把一批题的 期望答案+实际回答 交给 chat 模型终判。
+
+    body: {"items": [{"id","question","expected","answer"}, ...]}  单批上限 10 题
+    返回 {"ok": true, "results": [{"id","verdict":"correct|partial|wrong","reason"}]}
+    判分 prompt 参考 RAGAS answer_correctness / DeepEval G-Eval 的思路：
+    语义一致即对，措辞/单位换算不扣分，编造扣分。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    items = body.get("items") or []
+    if not isinstance(items, list) or not items:
+        return JSONResponse({"ok": False, "error": "items 不能为空"}, status_code=400)
+    items = items[:10]
+
+    base = str(CFG["base_url"]).rstrip("/")
+    key = str(CFG["api_key"]).strip()
+    if not key:
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    qs = []
+    for i, it in enumerate(items):
+        q = str(it.get("question") or "").strip()
+        exp = str(it.get("expected") or it.get("expected_answer") or "").strip()
+        ans = str(it.get("answer") or "").strip()
+        qs.append(f"【第{i + 1}题】\n问题：{q}\n标准答案：{exp}\n学生回答：{ans[:2000] or '（空）'}")
+    prompt = (
+        "你是知识库问答评测的阅卷老师。请逐题判断学生回答与标准答案是否语义一致。\n"
+        "判卷规则：\n"
+        "1. 只看语义，不看措辞：同义改写、语序不同、繁简体差异均不扣分；\n"
+        "2. 数字等价算对：单位换算（如 1750亿 = 175 billion）、中文数字与阿拉伯数字互换、"
+        "合理的四舍五入均视为一致；\n"
+        "3. 学生回答比标准答案更详细，只要核心事实一致且没有错误内容，算对；\n"
+        "4. 核心事实一致但遗漏了标准答案中的部分要点，判 partial；\n"
+        "5. 核心事实错误、答非所问、回答为空、或明确说\u201c未找到\u201d而标准答案有内容，判 wrong；\n"
+        "6. 学生回答中编造了标准答案没有且与之矛盾的内容，判 wrong。\n"
+        "只输出 JSON 数组，不要解释、不要 markdown 代码块。\n"
+        "每项字段：index（从1开始的题号）、verdict（correct/partial/wrong）、reason（40字内的中文理由）。\n\n"
+        + "\n\n".join(qs)
+    )
+    try:
+        async with _client(base) as c:
+            r = await c.post(
+                "/api/v1/chat/completions",
+                json={"model": "model", "messages": [{"role": "user", "content": prompt}],
+                      "stream": False, "temperature": 0.0},
+                headers=headers, timeout=180.0,
+            )
+        if r.status_code != 200:
+            return JSONResponse({"ok": False, "error": f"判分模型返回 {r.status_code}: {r.text[:200]}"}, status_code=502)
+        data = r.json()
+        content = (data.get("data") or {}).get("answer") or ""
+        if not content:
+            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    except Exception as ex:
+        return JSONResponse({"ok": False, "error": f"判分失败: {ex}"}, status_code=502)
+
+    raw = content.strip()
+    if raw.startswith("```"):
+        raw = raw.split("```")[1] if "```" in raw[3:] else raw[3:]
+        raw = raw.replace("json\n", "", 1).strip()
+    s, e = raw.find("["), raw.rfind("]")
+    if s < 0 or e <= s:
+        return JSONResponse({"ok": False, "error": "模型未返回合法 JSON 数组", "raw": content[:300]}, status_code=502)
+    try:
+        arr = json.loads(raw[s:e + 1])
+    except Exception as ex:
+        return JSONResponse({"ok": False, "error": f"JSON 解析失败: {ex}"}, status_code=502)
+
+    results = []
+    for it in arr:
+        if not isinstance(it, dict):
+            continue
+        try:
+            idx = int(it.get("index")) - 1
+        except Exception:
+            continue
+        if not (0 <= idx < len(items)):
+            continue
+        verdict = str(it.get("verdict") or "").strip().lower()
+        if verdict not in ("correct", "partial", "wrong"):
+            continue
+        results.append({
+            "id": str(items[idx].get("id") or f"Q-{idx + 1:03d}"),
+            "verdict": verdict,
+            "reason": str(it.get("reason") or "").strip()[:120],
+        })
+    if not results:
+        return JSONResponse({"ok": False, "error": "模型返回的判分均不合法", "raw": content[:300]}, status_code=502)
+    return {"ok": True, "results": results}
+
+
+# ======================================================================
+# 检索增强层（P1-4 查询改写 / P1-5 上下文扩展）
+# 原则：不动 RAGFlow 引擎与已入库切片，只在代理侧做「检索前改写 + 检索后扩窗」。
+# 两项都是可选开关，默认关闭，便于用同一张考卷做 A/B 对比。
+# ======================================================================
+
+# 本机 rerank 服务（92 上 ONNX+分桶版，兼容 Xinference /v1/rerank）。
+# 多查询融合后需要给「合并候选集」统一打分，不能再走引擎的 rerank_id
+# （那是每路各自重排，跨路分数不可比）。
+RERANK_URL = os.environ.get("RERANK_URL", "http://127.0.0.1:8402/v1/rerank")
+RERANK_MODEL = os.environ.get("RERANK_MODEL", "bge-reranker-v2-m3")
+RERANK_MAX_DOCS = 64  # 实测引擎候选上限；直连服务同量级耗时约 6~15s
+
+# 文档切片顺序缓存：doc_id -> [chunk_id...]（P1-5 取相邻切片用）
+# 切片顺序在文档重新解析前不变，缓存 10 分钟足够，且避免每题都拉全量切片。
+_DOC_ORDER_CACHE: dict[str, tuple[float, list]] = {}
+_DOC_ORDER_TTL = 600.0
+_DOC_CHUNK_CACHE: dict[str, tuple[float, dict]] = {}  # chunk_id -> (ts, {content,...})
+
+
+def _rrf_fuse(rank_lists: list[list[dict]], k: int = 60) -> list[dict]:
+    """Reciprocal Rank Fusion：多路检索结果融合。
+
+    每路第 r 名（0 起）贡献 1/(k+r+1)，同一 chunk 多路命中则累加。
+    用排名而非原始分数，规避「不同 query 的相似度不可比」问题。
+    """
+    acc: dict[str, dict] = {}
+    for li, lst in enumerate(rank_lists):
+        for rank, ch in enumerate(lst):
+            cid = str(ch.get("id") or "")
+            if not cid:
+                continue
+            slot = acc.setdefault(cid, {"chunk": ch, "rrf": 0.0, "from": [], "best_rank": 999})
+            slot["rrf"] += 1.0 / (k + rank + 1)
+            slot["from"].append(li)
+            slot["best_rank"] = min(slot["best_rank"], rank)
+            # 保留信息最全的那份（带 highlight 的优先）
+            if ch.get("highlight") and not slot["chunk"].get("highlight"):
+                slot["chunk"] = ch
+    out = sorted(acc.values(), key=lambda x: (-x["rrf"], x["best_rank"]))
+    return out
+
+
+async def _rewrite_query(c, headers, question: str, n: int = 3) -> tuple[list[str], str | None]:
+    """P1-4：把用户问题改写/扩展成多个检索版本（术语还原 + 换措辞 + 关键词式）。
+
+    参考 RAG_Techniques 的 multi-query / query-expansion 思路（Apache-2.0，思路借鉴）。
+    返回 (queries, error)；queries[0] 恒为原问题，保证不比基线更差。
+    """
+    prompt = (
+        "你是检索查询改写器。用户问题可能与知识库文档的措辞不一致（口语化、用了俗称），"
+        "导致检索不到。请把下面的问题改写成若干条【用于向量+关键词检索】的查询。\n"
+        "要求：\n"
+        f"1. 一共输出 {n} 条，每条一行，不要编号、不要解释、不要 markdown；\n"
+        "2. 第 1 条：把口语/俗称还原成文档里可能使用的规范书面术语（术语还原）；\n"
+        "3. 第 2 条：换一种问法表达同一意图（同义句式）；\n"
+        "4. 第 3 条：只保留核心检索词，用空格分隔的关键词短语（不带疑问句）；\n"
+        "5. 每条都必须保持原问题的语义，不得引入新问题、不得回答问题本身；\n"
+        "6. 全部用简体中文（专有名词可保留原文）。\n\n"
+        f"用户问题：{question}"
+    )
+    try:
+        r = await c.post(
+            "/api/v1/chat/completions",
+            json={"model": "model", "messages": [{"role": "user", "content": prompt}],
+                  "stream": False, "temperature": 0.3},
+            headers=headers, timeout=90.0,
+        )
+        if r.status_code != 200:
+            return [question], f"改写模型返回 {r.status_code}"
+        data = r.json()
+        content = (data.get("data") or {}).get("answer") or ""
+        if not content:
+            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    except Exception as ex:
+        return [question], f"改写失败: {ex}"
+
+    seen, qs = {question.strip()}, [question.strip()]
+    for ln in str(content).splitlines():
+        q = ln.strip().lstrip("0123456789.、)）-• ").strip().strip('"“”')
+        if not q or len(q) < 4 or len(q) > 200:
+            continue
+        if q in seen:
+            continue
+        seen.add(q)
+        qs.append(q)
+        if len(qs) >= n + 1:
+            break
+    return qs[: n + 1], None
+
+
+async def _one_retrieval(c, headers, question: str, ds_ids: list, body: dict, use_rerank: bool):
+    """单路检索。rerank 由调用方决定（多查询融合时各路都不重排，融合后统一重排）。"""
+    payload = {
+        "question": question,
+        "dataset_ids": ds_ids,
+        "page": 1,
+        "page_size": int(body.get("page_size") or 20),
+        "similarity_threshold": float(body.get("similarity_threshold") or 0.1),
+        "vector_similarity_weight": float(body.get("vector_similarity_weight") if body.get("vector_similarity_weight") is not None else 0.3),
+        "top_k": int(body.get("top_k") or 1024),
+        "highlight": bool(body.get("highlight", True)),
+    }
+    if body.get("document_ids"):
+        payload["document_ids"] = body["document_ids"]
+    if use_rerank and body.get("rerank_id"):
+        payload["rerank_id"] = body["rerank_id"]
+    r = await c.post("/api/v1/retrieval", json=payload, headers=headers, timeout=180.0)
+    if r.status_code != 200:
+        raise RuntimeError(f"检索返回 {r.status_code}: {r.text[:150]}")
+    j = r.json()
+    if j.get("code") not in (0, None):
+        raise RuntimeError(str(j.get("message") or f"检索 code {j.get('code')}"))
+    d = j.get("data") or {}
+    return d.get("chunks") or [], d.get("total") or 0, d.get("doc_aggs") or []
+
+
+async def _rerank_direct(query: str, chunks: list[dict], top_n: int) -> tuple[list[dict], str | None]:
+    """直连本机 rerank 给融合候选统一打分。失败则退回 RRF 顺序（不阻断）。"""
+    if not chunks:
+        return [], None
+    docs = [str(ch.get("content") or "")[:1500] for ch in chunks[:RERANK_MAX_DOCS]]
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0), trust_env=False) as rc:
+            r = await rc.post(RERANK_URL, json={
+                "model": RERANK_MODEL, "query": query, "documents": docs, "top_n": min(top_n, len(docs)),
+            })
+        if r.status_code != 200:
+            return chunks[:top_n], f"rerank 返回 {r.status_code}"
+        results = (r.json() or {}).get("results") or []
+    except Exception as ex:
+        return chunks[:top_n], f"rerank 不可达: {ex}"
+    out = []
+    for it in results:
+        i = it.get("index")
+        if not isinstance(i, int) or not (0 <= i < len(chunks)):
+            continue
+        ch = dict(chunks[i])
+        ch["rerank_score"] = it.get("relevance_score")
+        out.append(ch)
+    return (out or chunks[:top_n]), None
+
+
+async def _doc_chunk_order(c, headers, ds_id: str, doc_id: str) -> list[str]:
+    """取文档内切片的顺序（chunk_id 列表）。分页拉全，带 10 分钟缓存。"""
+    ck = f"{ds_id}:{doc_id}"
+    hit = _DOC_ORDER_CACHE.get(ck)
+    if hit and time.time() - hit[0] < _DOC_ORDER_TTL:
+        return hit[1]
+    ids, contents, page = [], {}, 1
+    while page <= 20:  # 上限 2000 切片，防御性截断
+        r = await c.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}/chunks",
+                        params={"page": page, "page_size": 100}, headers=headers, timeout=60.0)
+        if r.status_code != 200:
+            break
+        d = r.json().get("data") or {}
+        arr = d.get("chunks") or []
+        if not arr:
+            break
+        for x in arr:
+            cid = str(x.get("id") or x.get("chunk_id") or "")
+            if not cid:
+                continue
+            ids.append(cid)
+            contents[cid] = str(x.get("content") or x.get("content_with_weight") or "")
+        if len(ids) >= int(d.get("total") or 0):
+            break
+        page += 1
+    _DOC_ORDER_CACHE[ck] = (time.time(), ids)
+    now = time.time()
+    for cid, txt in contents.items():
+        _DOC_CHUNK_CACHE[cid] = (now, {"content": txt, "doc_id": doc_id, "ds_id": ds_id})
+    return ids
+
+
+async def _expand_windows(c, headers, chunks: list[dict], window: int, max_chars: int = 6000) -> tuple[list[dict], dict]:
+    """P1-5：命中小切片 → 带出同文档相邻切片，合并成更大窗口再送生成。
+
+    参考 llama_index SentenceWindowNodeParser / AutoMergingRetriever 思路（MIT）。
+    - window=1 表示前后各取 1 个切片（共 3 个）
+    - 同文档相邻/重叠的命中会合并成一个窗口，避免重复内容占额度
+    - 总字数超 max_chars 时按排名截断，保证不撑爆上下文
+    """
+    stat = {"expanded": 0, "merged": 0, "docs_touched": 0, "chars_added": 0}
+    if window <= 0 or not chunks:
+        return chunks, stat
+    # 按文档分组，取各文档的顺序表
+    by_doc: dict[tuple[str, str], list[int]] = {}
+    for i, ch in enumerate(chunks):
+        key = (str(ch.get("dataset_id") or ""), str(ch.get("document_id") or ""))
+        if not key[0] or not key[1]:
+            continue
+        by_doc.setdefault(key, []).append(i)
+    out = [dict(ch) for ch in chunks]
+    used_chars = sum(len(str(ch.get("content") or "")) for ch in chunks)
+    for (ds_id, doc_id), idxs in by_doc.items():
+        try:
+            order = await _doc_chunk_order(c, headers, ds_id, doc_id)
+        except Exception:
+            continue
+        if not order:
+            continue
+        stat["docs_touched"] += 1
+        pos = {cid: k for k, cid in enumerate(order)}
+        # 命中位置 → 区间 [p-window, p+window]，同文档内合并重叠区间
+        spans = []
+        for i in idxs:
+            p = pos.get(str(chunks[i].get("id") or ""))
+            if p is None:
+                continue
+            spans.append((max(0, p - window), min(len(order) - 1, p + window), i))
+        if not spans:
+            continue
+        spans.sort()
+        merged = []
+        for s, e, i in spans:
+            if merged and s <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e), merged[-1][2] + [i])
+                stat["merged"] += 1
+            else:
+                merged.append((s, e, [i]))
+        for s, e, group in merged:
+            ids_in = order[s:e + 1]
+            texts = []
+            for cid in ids_in:
+                cached = _DOC_CHUNK_CACHE.get(cid)
+                txt = cached[1]["content"] if cached else ""
+                if not txt:
+                    # 缓存里没有（跨页/过期）：单独取一次
+                    try:
+                        rr = await c.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}/chunks",
+                                         params={"page": 1, "page_size": 100, "id": cid},
+                                         headers=headers, timeout=30.0)
+                        arr = (rr.json().get("data") or {}).get("chunks") or []
+                        txt = next((str(x.get("content") or "") for x in arr if str(x.get("id")) == cid), "")
+                    except Exception:
+                        txt = ""
+                texts.append(txt)
+            joined = "\n".join(t for t in texts if t).strip()
+            if not joined:
+                continue
+            lead = group[0]  # 该窗口里排名最高的命中，作为代表
+            base_len = len(str(out[lead].get("content") or ""))
+            add = len(joined) - base_len
+            if add > 0 and used_chars + add > max_chars:
+                continue  # 额度不够就不扩这一窗，保持原切片
+            if add > 0:
+                used_chars += add
+                stat["chars_added"] += add
+            out[lead]["content_original"] = out[lead].get("content")
+            out[lead]["content"] = joined
+            out[lead]["window"] = {"from": s, "to": e, "size": len(ids_in), "merged_hits": len(group)}
+            stat["expanded"] += 1
+            # 被合并进窗口的其他命中：标记但不删除（调试台仍可看到原始命中位置）
+            for i in group[1:]:
+                out[i]["merged_into"] = str(out[lead].get("id") or "")
+    return out, stat
+
+
+@app.post("/rag/retrieve")
+async def rag_retrieve(request: Request):
+    """增强检索 HTTP 入口：解析 body 后转 _retrieve_impl（与 /rag/answer 共用核心）。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    return await _retrieve_impl(body)
+
+
+async def _retrieve_impl(body: dict):
+    """增强检索核心：查询改写（多查询 RRF 融合）+ 上下文扩窗，两项独立开关。
+
+    body: {
+      question, dataset_ids, page_size, similarity_threshold, vector_similarity_weight,
+      rewrite: false|true, rewrite_n: 3,      # P1-4
+      window: 0|1|2,                          # P1-5 前后各取几个相邻切片
+      rerank_id: "..."（给了就重排）, highlight: true,
+      document_ids: [...]                     # 可选，限定文档
+    }
+    返回 dict 或 JSONResponse（错误）
+    - chunks 与 /api/v1/retrieval 同结构，额外带 rrf/from_queries/rerank_score/window
+    - stages 记录各阶段耗时，便于诊断「慢在哪一步」
+    """
+    question = str(body.get("question") or "").strip()
+    ds_ids = [str(x) for x in (body.get("dataset_ids") or []) if str(x).strip()]
+    if not question:
+        return JSONResponse({"ok": False, "error": "question 不能为空"}, status_code=400)
+    if not ds_ids:
+        return JSONResponse({"ok": False, "error": "dataset_ids 不能为空"}, status_code=400)
+    key = str(CFG["api_key"]).strip()
+    if not key:
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    do_rewrite = bool(body.get("rewrite"))
+    rewrite_n = max(1, min(4, int(body.get("rewrite_n") or 3)))
+    window = max(0, min(3, int(body.get("window") or 0)))
+    # rerank 语义与 /api/v1/retrieval 对齐：给了 rerank_id 就开（显式 rerank:false 可强制关）
+    do_rerank = bool(body.get("rerank_id")) and body.get("rerank") is not False
+    page_size = max(1, min(60, int(body.get("page_size") or 20)))
+    # 多路融合时的候选池：每路多取一些，融合后才有足够素材可重排
+    pool_size = max(page_size, min(60, int(body.get("pool_size") or max(30, page_size * 3))))
+    t_all = time.time()
+    stages = {}
+
+    async with _client() as c:
+        # ---- 1) 查询改写 ----
+        queries = [question]
+        rewrite_err = None
+        if do_rewrite:
+            t0 = time.time()
+            queries, rewrite_err = await _rewrite_query(c, headers, question, rewrite_n)
+            stages["rewrite_ms"] = round((time.time() - t0) * 1000)
+
+        # ---- 2) 多路检索（并发）----
+        t0 = time.time()
+        # 多路时各路都不重排（跨 query 的 rerank 分不可比），融合后统一重排
+        per_rerank = do_rerank and len(queries) == 1
+        # 单路：直接用引擎 rerank（与基线完全一致的链路）；多路：各路取大池不重排，融合后统一重排
+        path_body = {**body, "page_size": page_size if len(queries) == 1 else pool_size}
+        try:
+            results = await asyncio.gather(*[
+                _one_retrieval(c, headers, q, ds_ids, path_body, per_rerank) for q in queries
+            ], return_exceptions=True)
+        except Exception as ex:
+            return JSONResponse({"ok": False, "error": f"检索失败: {ex}"}, status_code=502)
+        lists, errors = [], []
+        for q, res in zip(queries, results):
+            if isinstance(res, Exception):
+                errors.append(f"{q[:20]}: {res}")
+                lists.append([])
+            else:
+                lists.append(res[0])
+        stages["retrieval_ms"] = round((time.time() - t0) * 1000)
+        if not any(lists):
+            return JSONResponse({"ok": False, "error": "；".join(errors) or "全部检索路均无结果"}, status_code=502)
+
+        # ---- 3) 融合 ----
+        if len(lists) == 1:
+            fused = [{"chunk": ch, "rrf": 0.0, "from": [0], "best_rank": i} for i, ch in enumerate(lists[0])]
+            total_hint = results[0][1] if not isinstance(results[0], Exception) else len(lists[0])
+            doc_aggs = results[0][2] if not isinstance(results[0], Exception) else []
+        else:
+            fused = _rrf_fuse(lists)
+            total_hint = len(fused)
+            agg: dict[str, dict] = {}
+            for res in results:
+                if isinstance(res, Exception):
+                    continue
+                for a in res[2]:
+                    k2 = str(a.get("doc_id") or a.get("doc_name") or "")
+                    slot = agg.setdefault(k2, {**a, "count": 0})
+                    slot["count"] = max(slot.get("count", 0), int(a.get("count") or 0))
+            doc_aggs = sorted(agg.values(), key=lambda x: -x.get("count", 0))
+
+        # ---- 4) 统一重排（多路融合后必做，否则跨路排名不可比）----
+        rerank_err = None
+        cand = [f["chunk"] for f in fused]
+        if do_rerank and not per_rerank:
+            t0 = time.time()
+            cand, rerank_err = await _rerank_direct(question, cand, max(page_size, 20))
+            stages["rerank_ms"] = round((time.time() - t0) * 1000)
+        # 把融合信息挂回 chunk
+        meta_by_id = {str(f["chunk"].get("id")): f for f in fused}
+        chunks = []
+        for ch in cand:
+            m = meta_by_id.get(str(ch.get("id")))
+            if m:
+                ch = {**ch, "rrf": round(m["rrf"], 5), "from_queries": m["from"], "best_rank": m["best_rank"]}
+            chunks.append(ch)
+
+        # ---- 5) 上下文扩窗 ----
+        expand_stat = {}
+        if window > 0:
+            t0 = time.time()
+            chunks, expand_stat = await _expand_windows(c, headers, chunks[:page_size], window)
+            stages["expand_ms"] = round((time.time() - t0) * 1000)
+        else:
+            chunks = chunks[:page_size]
+
+    return {
+        "ok": True,
+        "chunks": chunks,
+        "total": total_hint,
+        "doc_aggs": doc_aggs,
+        "queries": queries,
+        "fusion": {"enabled": len(lists) > 1, "paths": len(lists), "candidates": len(fused),
+                   "pool_size": pool_size if len(lists) > 1 else page_size},
+        "reranked": do_rerank,
+        "rerank_via": "engine" if per_rerank else ("direct" if do_rerank else "none"),
+        "expand": {"window": window, **(expand_stat or {})},
+        "errors": errors + ([rewrite_err] if rewrite_err else []) + ([rerank_err] if rerank_err else []),
+        "stages": stages,
+        "ms": round((time.time() - t_all) * 1000),
+    }
+
+
+_ENH_SYSTEM = (
+    "你是一个专业的中文知识库问答助手。请严格依据下面的知识库内容回答问题，"
+    "先列出依据的原文数据（保留 [ID:n] 引用角标），再给出详细解答。"
+    "无论知识库原文是什么语言，你的回答必须全部使用简体中文（文档名、法条编号、专有名词可保留原文）。"
+    "当知识库内容与问题完全无关时，你的回答必须包含这句话：\"知识库中未找到相关内容\"，不得编造。"
+    "若问题需要综合多处信息（计算、条件判断、对比），请把相关条款都找出来再推导，并说明推导依据。"
+)
+
+
+@app.post("/rag/answer")
+async def rag_answer(request: Request):
+    """增强问答：增强检索 → 组装上下文 → 流式生成（SSE，与 RAGFlow 会话格式一致）。
+
+    用于跑分 A/B 与问答页开关。不改 RAGFlow 会话，也不动引擎参数。
+    body: {question, dataset_ids, rewrite, window, page_size, similarity_threshold,
+           vector_similarity_weight, rerank_id, top_n}
+    SSE 帧：{"code":0,"data":{"answer":"增量或全量","final":bool,"reference":{...}}}
+    首帧先发 reference（引用列表），便于前端渲染角标。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    question = str(body.get("question") or "").strip()
+    ds_ids = [str(x) for x in (body.get("dataset_ids") or []) if str(x).strip()]
+    if not question or not ds_ids:
+        return JSONResponse({"ok": False, "error": "question / dataset_ids 不能为空"}, status_code=400)
+    key = str(CFG["api_key"]).strip()
+    if not key:
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
+
+    # 复用增强检索核心（内部函数直接调，省一次 HTTP 往返）
+    top_n = max(1, min(30, int(body.get("top_n") or 12)))
+    retr = await _retrieve_impl({**body, "page_size": top_n})
+    if isinstance(retr, JSONResponse):
+        return retr
+    chunks = retr.get("chunks") or []
+    # 被合并进别的窗口的切片不重复喂给模型
+    feed = [c for c in chunks if not c.get("merged_into")][:top_n]
+
+    know = "\n\n".join(
+        f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
+        for i, c in enumerate(feed)
+    )
+    reference = {
+        "chunks": [
+            {"id": c.get("id"), "content": str(c.get("content") or "")[:600],
+             "document_id": c.get("document_id"), "document_name": c.get("document_keyword"),
+             "dataset_id": c.get("dataset_id"), "similarity": c.get("similarity"),
+             "positions": c.get("positions")}
+            for c in feed
+        ],
+        "doc_aggs": retr.get("doc_aggs") or [],
+    }
+    meta = {"queries": retr.get("queries"), "fusion": retr.get("fusion"),
+            "expand": retr.get("expand"), "stages": retr.get("stages"), "retrieve_ms": retr.get("ms")}
+    prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{question}"
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    async def gen():
+        # 首帧：引用 + 增强元信息（answer 为空，前端只取 reference）
+        yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
+                                                        "reference": reference, "enh": meta}}, ensure_ascii=False) + "\n\n"
+        if not feed:
+            ans = "知识库中未找到相关内容"
+            yield "data:" + json.dumps({"code": 0, "data": {"answer": ans, "final": True,
+                                                            "reference": reference}}, ensure_ascii=False) + "\n\n"
+            yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
+            return
+        client = _client()
+        try:
+            req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
+                                       json={"model": "model", "stream": True, "temperature": 0.1,
+                                             "messages": [{"role": "user", "content": prompt}]})
+            up = await client.send(req, stream=True)
+            async for ln in up.aiter_lines():
+                if ln:
+                    yield ln + "\n\n"
+            await up.aclose()
+        except Exception as ex:
+            yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
+        finally:
+            await client.aclose()
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @app.api_route(

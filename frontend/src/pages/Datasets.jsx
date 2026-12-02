@@ -49,6 +49,7 @@ function CreateModal({ onClose }) {
         </div>
         <div className="hint" style={{ marginTop: 4 }}>图标按名称关键词自动生成（如"法律"→⚖️、"财报"→📊），创建后仍可随时改名</div>
       </Field>
+      <div className="hint" style={{ marginBottom: 10 }}>分块策略不用在这里选：上传文档时会按 <b>文件类型 + 库类别 + PDF 文字层</b> 自动为每份文件推荐解析模板，可逐份改。</div>
       <div className="field-row">
         <Field label="Embedding 模型" hint="固定本地 bge-m3 · 本地推理，数据不出内网">
           <input className="input mono" value={shortModel(EMBEDDING_MODEL)} readOnly aria-label="Embedding 模型（固定）" />
@@ -58,7 +59,7 @@ function CreateModal({ onClose }) {
         </Field>
       </div>
       <div className="field-row">
-        <Field label="切片大小 chunk_token_size" hint="实测推荐 128（答案正确率最优）">
+        <Field label="切片大小 chunk_token_size" hint="实测推荐 128（答案正确率最优）；仅对「通用固定切片」的文件生效，结构模板按条款/标题切">
           <input className="input" type="number" min={32} max={2048} value={form.chunkTokenSize}
             onChange={(e) => set('chunkTokenSize', Math.max(32, Math.min(2048, Number(e.target.value) || 128)))} />
         </Field>

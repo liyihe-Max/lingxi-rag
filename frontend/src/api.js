@@ -69,6 +69,11 @@ export const parseDocuments = (dsId, documentIds) =>
 export const deleteDocuments = (dsId, ids) =>
   request(`/api/v1/datasets/${dsId}/documents`, { method: 'DELETE', body: { ids } });
 
+// 单文档配置更新（P1-5b：按文档改解析模板/切片参数，改完需重新解析才生效）
+// 实测（2026-12-02）：PUT 404，正确端点是 PATCH 且必须带 parse_type:1
+export const updateDocument = (dsId, docId, body) =>
+  request(`/api/v1/datasets/${dsId}/documents/${docId}`, { method: 'PATCH', body: { parse_type: 1, ...body }, timeout: 20000 });
+
 // ---------- 切片 ----------
 export const listChunks = (dsId, docId, page = 1, size = 30, keywords = '') =>
   request(`/api/v1/datasets/${dsId}/documents/${docId}/chunks?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`);
@@ -76,8 +81,9 @@ export const listChunks = (dsId, docId, page = 1, size = 30, keywords = '') =>
 export const updateChunk = (dsId, docId, chunkId, body) =>
   request(`/api/v1/datasets/${dsId}/documents/${docId}/chunks/${chunkId}`, { method: 'PUT', body });
 
+// 实测（2026-12-02）：单切片路径 DELETE 404，正确端点是批量 DELETE 带 chunk_ids
 export const deleteChunk = (dsId, docId, chunkId) =>
-  request(`/api/v1/datasets/${dsId}/documents/${docId}/chunks/${chunkId}`, { method: 'DELETE' });
+  request(`/api/v1/datasets/${dsId}/documents/${docId}/chunks`, { method: 'DELETE', body: { chunk_ids: [chunkId] } });
 
 export const addChunk = (dsId, docId, content) =>
   request(`/api/v1/datasets/${dsId}/documents/${docId}/chunks`, { method: 'POST', body: { content } });
@@ -96,11 +102,104 @@ export const deleteChats = (ids) =>
   request('/api/v1/chats', { method: 'DELETE', body: { ids } });
 
 // ---------- 检索调试 ----------
+// 带 rerank + 大候选池时实测可达 30s+，超时放宽到 90s，避免把「慢」误判成「失败」
 export const retrieval = (body) =>
-  request('/api/v1/retrieval', { method: 'POST', body, timeout: 30000 });
+  request('/api/v1/retrieval', { method: 'POST', body, timeout: 90000 });
+
+// ---------- 增强检索（P1-4 查询改写 / P1-5 上下文扩窗） ----------
+// 代理侧实现，不动引擎。返回结构与 retrieval 兼容，另带 queries/fusion/expand/stages。
+export const retrieveEnhanced = (body) =>
+  request('/rag/retrieve', { method: 'POST', body, timeout: 180000 });
+
+// ---------- 源文件文本（P1-6 体检最终裁判：解析前的原文） ----------
+export const docText = (dsId, docId, filename = '', locate = '') =>
+  request(`/rag/doc-text?dataset_id=${encodeURIComponent(dsId)}&document_id=${encodeURIComponent(docId)}${filename ? `&filename=${encodeURIComponent(filename)}` : ''}${locate ? `&locate=${encodeURIComponent(locate.slice(0, 200))}` : ''}`, { timeout: 90000 });
+
+// 出错位置小窗口定位（P1-6：一键查看解析丢了哪一块 + 溯源路径）
+export const docLocate = (dsId, docId, filename, q) =>
+  request(`/rag/doc-locate?dataset_id=${encodeURIComponent(dsId)}&document_id=${encodeURIComponent(docId)}&filename=${encodeURIComponent(filename || '')}&q=${encodeURIComponent(String(q).slice(0, 300))}`, { timeout: 120000 });
 
 // ---------- 模型清单 ----------
 export const listModels = () => request('/api/v1/models', { timeout: 15000 });
+
+// ---------- 自动出题（测试文档 → 封存考卷，后台任务模式） ----------
+// POST /rag/gen-testset 立即返回 job_id；服务端后台逐题型生成并落盘。
+// 前端用 genTestsetStatus 轮询进度，刷新/切页后凭 job_id 恢复，不丢已生成题目。
+export const genTestset = (body) =>
+  request('/rag/gen-testset', { method: 'POST', body, timeout: 20000 });
+export const genTestsetStatus = (jobId) =>
+  request(`/rag/gen-testset-status?job_id=${encodeURIComponent(jobId)}`, { timeout: 10000 });
+export const genTestsetCancel = (jobId) =>
+  request('/rag/gen-testset-cancel', { method: 'POST', body: { job_id: jobId }, timeout: 10000 });
+
+// ---------- LLM 语义判分（AI 复核） ----------
+// 走薄代理 /rag/llm-grade：一批最多 10 题，服务端调 chat 模型判卷。
+export const llmGrade = (items) =>
+  request('/rag/llm-grade', { method: 'POST', body: { items }, timeout: 190000 });
+
+// ---------- 增强问答（SSE，走代理 /rag/answer） ----------
+// 与 streamChat 相同的 onEvent 契约，跑分/问答可无缝切换。
+// body: {question, dataset_ids, rewrite, window, top_n, rerank_id, ...}
+export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  try {
+    const res = await fetch(`${API_BASE}/rag/answer`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let msg = `HTTP ${res.status}`;
+      try { msg = JSON.parse(text)?.error || JSON.parse(text)?.message || msg; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t.startsWith('data:')) continue;
+        try {
+          const j = JSON.parse(t.slice(5).trim());
+          if (j.code && j.code !== 0) throw new Error(j.message || `code ${j.code}`);
+          const d = j.data;
+          if (!d || typeof d !== 'object') continue;
+          const ref = d.reference?.chunks;
+          onEvent({
+            // 代理转发的是 RAGFlow 原生格式：answer 为「累计全文」，final 帧给完整答案
+            delta: typeof d.answer === 'string' && !d.final ? d.answer : '',
+            finalContent: d.final && typeof d.answer === 'string' ? d.answer : null,
+            reference: Array.isArray(ref) ? ref.map((c) => ({ ...c, document_name: c.document_name || c.document_keyword })) : null,
+            cumulative: true, // 标记：delta 是累计文本而非增量，调用方应整体替换
+            enh: d.enh || null,
+          });
+        } catch (e) {
+          if (e instanceof SyntaxError) continue; // 不完整帧
+          throw e;
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      if (signal?.aborted) return;
+      throw new Error('生成超时（240s），请重试');
+    }
+    if (e instanceof TypeError) throw new Error('无法连接后端代理：请确认薄代理已启动');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
 
 // ---------- 问答（SSE 流式，核心） ----------
 // onEvent({ delta, finalContent, reference })；signal 用于停止生成；超时 ≥180s。

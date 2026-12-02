@@ -1,0 +1,112 @@
+// 自定义考卷存储：内置封存考卷（public/testsets/*.json）+ 用户考卷（localStorage）。
+//
+// 三种来源：
+//   builtin  —— 随仓库发布的 5 份人工封存卷，只读，不可删
+//   upload   —— 用户直接上传的 JSON 考卷
+//   generated—— 由测试文档经 chat 模型自动出题生成
+//
+// 考卷与知识库靠「库名」关联；库被删除后考卷仍保留，但跑分时会提示库不存在。
+
+const LS_KEY = 'lingxi_custom_testsets_v1';
+
+export const BUILTIN_CATS = ['产品技术', '企业规章制度', '客服FAQ问答库', '法律法规', '经营分析数据库'];
+
+// 三类题型元数据（P0-2 考卷升级）。旧卷 type 为 generated_fact/custom_fact 或空 → 归为事实类。
+export const QTYPES = {
+  fact:       { label: '事实类',     short: '事实', badge: 'badge-blue',  desc: '答案能在原文一句话里直接找到' },
+  paraphrase: { label: '同义改写类', short: '改写', badge: 'badge-amber', desc: '问题刻意换说法/口语化，考检索鲁棒性' },
+  reasoning:  { label: '单文档推理类', short: '推理', badge: 'badge-green', desc: '需综合同一文档多处信息才能答出' },
+};
+export const qtypeOf = (item) => {
+  const t = String(item?.type || '');
+  return QTYPES[t] ? t : 'fact';
+};
+// 考卷的题型构成统计：{ fact: n, paraphrase: n, reasoning: n }
+export const qtypeStats = (items) => {
+  const s = { fact: 0, paraphrase: 0, reasoning: 0 };
+  (items || []).forEach((it) => { s[qtypeOf(it)] += 1; });
+  return s;
+};
+
+export function loadCustomTestsets() {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function persist(list) {
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify(list));
+    return true;
+  } catch (e) {
+    // 考卷体积可能较大，超配额时明确报错而不是静默丢弃
+    throw new Error(`考卷保存失败（浏览器存储可能已满）：${e.message}`);
+  }
+}
+
+export function saveCustomTestset(entry) {
+  const list = loadCustomTestsets();
+  const item = {
+    id: entry.id || `ts_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: entry.name,
+    cat: entry.cat || '',
+    source: entry.source || 'upload',
+    items: entry.items,
+    createdAt: entry.createdAt || Date.now(),
+  };
+  const next = [item, ...list.filter((x) => x.id !== item.id)];
+  persist(next);
+  return item;
+}
+
+export function deleteCustomTestset(id) {
+  persist(loadCustomTestsets().filter((x) => x.id !== id));
+}
+
+// 校验并规范化考卷数组。返回 { ok, items, error }
+// 只要求 question + expected_answer；target_doc / evidence 缺失时降级但不拒收。
+export function normalizeTestset(arr, fallbackCat = '') {
+  if (!Array.isArray(arr)) return { ok: false, error: '考卷必须是 JSON 数组' };
+  if (!arr.length) return { ok: false, error: '考卷为空' };
+  const items = [];
+  const skipped = [];
+  arr.forEach((it, i) => {
+    if (!it || typeof it !== 'object') { skipped.push(i + 1); return; }
+    const q = String(it.question || '').trim();
+    const a = String(it.expected_answer ?? it.answer ?? '').trim();
+    if (!q || !a) { skipped.push(i + 1); return; }
+    const td = String(it.target_doc || '').trim();
+    items.push({
+      id: String(it.id || `Q-${String(items.length + 1).padStart(3, '0')}`),
+      question: q,
+      expected_answer: a,
+      target_doc: td,
+      target_doc_ids: Array.isArray(it.target_doc_ids) && it.target_doc_ids.length
+        ? it.target_doc_ids : (td ? [td] : []),
+      evidence: String(it.evidence || '').trim(),
+      category: String(it.category || fallbackCat || ''),
+      type: String(it.type || 'custom_fact'),
+    });
+  });
+  if (!items.length) return { ok: false, error: '没有一道题包含 question 与 expected_answer' };
+  return { ok: true, items, skipped };
+}
+
+// 统一读取：内置走 fetch，自定义走内存
+export async function resolveTestset(task) {
+  if (task.testsetItems?.length) return task.testsetItems;
+  if (task.testsetId) {
+    const found = loadCustomTestsets().find((x) => x.id === task.testsetId);
+    if (found?.items?.length) return found.items;
+    throw new Error('考卷已被删除，无法执行');
+  }
+  const res = await fetch(`/testsets/${task.cat}.json`);
+  if (!res.ok) throw new Error(`测试集加载失败：${task.cat}（HTTP ${res.status}）`);
+  const data = await res.json();
+  if (!Array.isArray(data) || !data.length) throw new Error(`测试集为空：${task.cat}`);
+  return data;
+}

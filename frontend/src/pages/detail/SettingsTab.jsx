@@ -41,8 +41,9 @@ export default function SettingsTab({ ds }) {
             切片参数已修改：<b>需对文档重新解析后才生效</b>，旧切片不会自动更新。
           </Banner>
         )}
+        <div className="hint" style={{ marginBottom: 10 }}>此处参数是库默认（供「通用固定切片」的文件用）。每份文档的解析模板在<b>上传时的「解析方案」表</b>里自动分配，也可在评测体检里按建议重入库。</div>
         <div className="field-row">
-          <Field label="切片大小 chunk_token_size" hint="实测推荐 128（答案正确率最优）">
+          <Field label="切片大小 chunk_token_size" hint="实测推荐 128（答案正确率最优）；仅对通用固定切片的文件生效">
             <input className="input" type="number" min={32} max={2048} value={form.chunkTokenSize}
               onChange={(e) => set('chunkTokenSize', Math.max(32, Math.min(2048, Number(e.target.value) || 128)))} />
           </Field>
@@ -65,8 +66,8 @@ export default function SettingsTab({ ds }) {
           <span className="badge badge-gray">固定</span>
         </div>
         <div className="toggle-row">
-          <div className="tr-text"><b>解析器</b><span className="mono">{ds.parser_id || 'general'}</span></div>
-          <span className="badge badge-gray">general</span>
+          <div className="tr-text"><b>库默认解析器</b><span className="mono">{ds.parser_id || 'general'}（逐份文档的模板以上传时自动分配为准）</span></div>
+          <span className="badge badge-gray">自动分配</span>
         </div>
       </div>
 

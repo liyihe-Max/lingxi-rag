@@ -6,19 +6,21 @@ import DatasetsPage from './pages/Datasets.jsx';
 import DatasetDetailPage from './pages/DatasetDetail.jsx';
 import ChatPage from './pages/Chat.jsx';
 import EvalPage from './pages/Eval.jsx';
+import RetrievalLabPage from './pages/RetrievalLab.jsx';
 import SettingsPage from './pages/Settings.jsx';
 
 const NAV = [
   { id: 'datasets', label: '知识库', icon: 'database' },
   { id: 'chat', label: '智能问答', icon: 'chat' },
   { id: 'eval', label: '质量评测', icon: 'chart', badge: 'Pro' },
+  { id: 'retrieval', label: '检索调试台', icon: 'search' },
   { id: 'settings', label: '模型设置', icon: 'settings' },
 ];
 
-const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', settings: '模型设置' };
+const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', retrieval: '检索调试台', settings: '模型设置' };
 
 export default function App() {
-  const { route, navigate, toasts, conn, boot, evalJob, evalTasks } = useStore();
+  const { route, navigate, toasts, conn, boot, evalJob, evalTasks, genJob, labRunningBatch, openLabBatch } = useStore();
   const evalQueueLeft = (evalTasks || []).filter((t) => t.status === 'queued').length;
   const [sideOpen, setSideOpen] = useState(false);
   const activeNav = route.page === 'detail' ? 'datasets' : route.page;
@@ -73,6 +75,17 @@ export default function App() {
           </button>
           <span className="topbar-title">{TITLES[route.page] || '灵犀 RAG'}</span>
           <div className="topbar-right">
+            {genJob?.status === 'running' && route.page !== 'eval' && (
+              <button
+                className="demo-pill"
+                style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
+                onClick={() => navigate('eval')}
+                title="点击查看出题进度"
+              >
+                <span className="dot" />
+                出题中 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类 · {genJob.count || 0} 题
+              </button>
+            )}
             {evalJob && route.page !== 'eval' && (
               <button
                 className={`demo-pill${evalJob.phase === 'done' ? ' live' : ''}`}
@@ -81,10 +94,21 @@ export default function App() {
                 title="点击查看跑分任务"
               >
                 {evalJob.phase === 'running'
-                  ? <><span className="dot" />跑分 {evalJob.rows.length}/20{evalQueueLeft > 0 ? ` · 排队${evalQueueLeft}` : ''}</>
+                  ? <><span className="dot" />跑分 {evalJob.rows.length}/{evalJob.total || evalJob.testsetItems?.length || 20}{evalQueueLeft > 0 ? ` · 排队${evalQueueLeft}` : ''}</>
                   : evalJob.phase === 'done'
                     ? <><span className="dot" />跑分完成 {Math.round((evalJob.summary?.acc || 0) * 100)}%</>
                     : <><span className="dot" />跑分失败</>}
+              </button>
+            )}
+            {labRunningBatch && route.page !== 'retrieval' && (
+              <button
+                className="demo-pill"
+                style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
+                onClick={() => { openLabBatch(labRunningBatch.bid); navigate('retrieval'); }}
+                title="批量测召回在后台继续跑，点击回到检索调试台看进度"
+              >
+                <span className="dot" />
+                测召回 {labRunningBatch.items.filter((it) => it.status === 'done' || it.status === 'error').length}/{labRunningBatch.items.length}
               </button>
             )}
             <span className={`demo-pill ${pill.cls}`} role="status">
@@ -112,11 +136,14 @@ export default function App() {
           </div>
         )}
 
-        {route.page === 'datasets' && <DatasetsPage />}
-        {route.page === 'detail' && <DatasetDetailPage />}
-        {route.page === 'chat' && <ChatPage />}
-        {route.page === 'eval' && <EvalPage />}
-        {route.page === 'settings' && <SettingsPage />}
+        <div className="main-scroll" key={route.page}>
+          {route.page === 'datasets' && <DatasetsPage />}
+          {route.page === 'detail' && <DatasetDetailPage />}
+          {route.page === 'chat' && <ChatPage />}
+          {route.page === 'eval' && <EvalPage />}
+          {route.page === 'retrieval' && <RetrievalLabPage />}
+          {route.page === 'settings' && <SettingsPage />}
+        </div>
       </div>
 
       <Toasts toasts={toasts} />

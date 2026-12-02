@@ -1,6 +1,9 @@
 // 真实后端常量与纯工具函数（无任何模拟数据）。
-// 唯一入口：后端薄代理（backend/app.py），路径与 RAGFlow 官方 API 一致，鉴权由代理在服务端注入。
-// 同源相对路径：由 Vite dev server 把 /api 与 /rag 代理到本机薄代理 127.0.0.1:8400。
+// 唯一入口：后端薄代理（公网 HTTPS 隧道映射），路径与 RAGFlow 官方 API 一致，鉴权由代理在服务端注入。
+// 预览运行在 WebContainer 公网域名中，127.0.0.1 指向容器自身而非后端，必须走公网地址。
+
+// 磁盘运行：走同源相对路径，由 Vite dev server 代理到本机薄代理 127.0.0.1:8400。
+// （原 WebContainer 版本需公网隧道，因容器内 127.0.0.1 指向容器自身；磁盘运行无此限制。）
 export const API_BASE = '';
 
 // 库名 → 图标/配色：按名称关键词自动匹配（无对照表，任何新建库都能自动获得图案）。
@@ -35,14 +38,263 @@ export const RERANK_ID = 'bge-reranker-v2-m3@localrerank@Xinference';
 // 参数调优最终结论（实测依据），默认值照抄
 export const CHAT_DEFAULTS = { top_n: 20, similarity_threshold: 0, keywords_similarity_weight: 0.7 };
 
+// 中文提示词：RAGFlow 默认 system 是英文（"answer in detail"），会导致回答夹英文。
+// 新建会话一律带上这份中文配置（存量 6 个会话已通过 API 同步更新）。
+export const ZH_PROMPT_CONFIG = {
+  system:
+    '你是一个专业的中文知识库问答助手。请严格依据下面的知识库内容回答问题，' +
+    '先列出依据的原文数据（保留 [ID:n] 引用角标），再给出详细解答。' +
+    '无论知识库原文是什么语言，你的回答必须全部使用简体中文（文档名、法条编号、专有名词可保留原文）。' +
+    '当知识库内容与问题完全无关时，你的回答必须包含这句话："知识库中未找到相关内容"，不得编造。' +
+    '回答需结合聊天历史。\n' +
+    '以下是知识库内容：\n{knowledge}\n以上是知识库内容。',
+  empty_response: '知识库中未找到相关内容',
+  parameters: [{ key: 'knowledge', optional: false }],
+  quote: true,
+  refine_multiturn: true,
+  tts: false,
+  prologue: '您好！我是知识库助手，请问有什么可以帮您？',
+};
+
 export const shortModel = (name) => String(name || '').split('@')[0];
-export const isLocalModel = (name) => /@localollama@|@localrerank@/i.test(String(name || ''));
+
+// 内网实例白名单：这两个实例的 base_url 指向内网（92 的 Ollama / 本机 Xinference）
+const LOCAL_INSTANCES = ['localollama', 'localrerank'];
+
+// 判断模型是否跑在内网。
+// 注意 /api/v1/models 返回的 name 只有裸模型名（如 bge-m3:latest），
+// 实例信息在 instance_name / provider_name 字段里，不能只看 name 里的 @ 后缀。
+// 同时兼容数据集配置里的全限定写法（bge-m3:latest@localollama@Ollama）。
+export const isLocalModel = (model) => {
+  if (!model) return false;
+  if (typeof model === 'string') {
+    return LOCAL_INSTANCES.some((i) => model.toLowerCase().includes('@' + i));
+  }
+  const inst = String(model.instance_name || '').toLowerCase();
+  if (LOCAL_INSTANCES.includes(inst)) return true;
+  // 兜底：provider 是本地推理引擎且实例名不是公网基线
+  const prov = String(model.provider_name || '').toLowerCase();
+  return (prov === 'ollama' || prov === 'xinference') && inst !== 'sf-baseline';
+};
 
 export const chunkerConfig = (ds) => ds?.parser_config?.[CHUNKER_KEY] || {};
 
-export const buildParserConfig = (chunkTokenSize, overlappedPercent) => ({
-  [CHUNKER_KEY]: { chunk_token_size: chunkTokenSize, overlapped_percent: overlappedPercent },
-});
+// 实测（2026-12-02，_probe_parser_* 探测库）：
+// - general 键固定 GeneralChunker:SixApplesFall，chunk_token_size/overlapped_percent 有效；
+// - laws→TitleChunker / manual→ManualChunker / paper→TitleChunker / qa→QAChunker，
+//   配置键带实例随机后缀，由引擎建库时自动生成默认结构（按条款/标题正则切）；
+//   实测往这些键塞 chunk_token_size 会被引擎丢弃——结构模板不吃 token 参数。
+// 所以：general 显式写 chunk 参数；非 general 传空配置让引擎生成默认，别画蛇添足。
+export const buildParserConfig = (chunkTokenSize, overlappedPercent, parserId = 'general') => {
+  if (parserId && parserId !== 'general') return {};
+  return { [CHUNKER_KEY]: { chunk_token_size: chunkTokenSize, overlapped_percent: overlappedPercent } };
+};
+
+// 该模板是否吃"切片大小/重叠"参数（结构模板不吃，UI 应禁用这两项）
+export const parserUsesChunkParams = (parserId) => !parserId || parserId === 'general';
+
+// ---------- P1-5b 解析模板（分块策略） ----------
+// RAGFlow 引擎自带的按结构切分模板：建库/库设置可选，不再写死 general。
+export const PARSERS = [
+  { id: 'general', label: '通用（固定切片）', hint: '按固定 token 数切，适合大多数文档；当前基线 92% 用的就是它' },
+  { id: 'laws', label: '法律法规（按条款）', hint: '按「第X条/章/节」结构切，条款不被拦腰切断，适合制度、合同、法规' },
+  { id: 'manual', label: '手册（按标题层级）', hint: '按标题层级切，适合产品手册、技术文档、操作规范' },
+  { id: 'paper', label: '论文（按章节）', hint: '按摘要/章节结构切，适合学术论文、研究报告' },
+  { id: 'qa', label: 'QA（按问答对）', hint: '按一问一答切，适合 FAQ、客服问答（要求文档本身是问答格式）' },
+];
+export const parserLabel = (id) => PARSERS.find((p) => p.id === id)?.label || id || 'general';
+
+// 库类别 → 默认解析模板（词表 2026-12-02 扩充：覆盖常见同义词/英文写法）
+// 注意顺序：laws 最先（"产品质保条款"这类混合名优先按条款），qa 次之，manual 再次。
+export function defaultParserFor(name) {
+  const s = String(name || '');
+  // 按条款切：法律/法规/规章/制度/合同/章程/协议/办法/条例/细则/守则/公约/政策/合规/风控/劳动/人事/考勤/薪酬/绩效/奖惩/保密/竞业/知识产权/授权/许可/诉讼/仲裁/司法/判例 + 英文
+  if (/法律|法规|法条|法治|法务|合同|协议|章程|规章|制度|条例|办法|细则|守则|公约|条款|政策|合规|风控|审计|劳动法|劳动|人事|考勤|员工|薪酬|薪资|绩效|奖惩|行政|规范|保密|竞业|知识产权|授权|许可|诉讼|仲裁|司法|判例|案例法|legal|law|contract|policy|compliance|regulation/i.test(s)) return 'laws';
+  // 按问答对切：客服/FAQ/问答/售后/工单/帮助中心/知识库问答/常见问题/咨询/答疑 + 英文
+  if (/客服|FAQ|问答|售后|工单|帮助中心|常见问题|咨询|答疑|客诉|投诉处理|support|helpdesk|help\s*center/i.test(s)) return 'qa';
+  // 按标题切：手册/指南/教程/说明书/文档/产品/技术/研发/开发/部署/架构/运维/API/SDK/操作/使用/安装/配置/白皮书/规范文档 + 英文
+  if (/手册|指南|教程|说明书|使用说明|操作规范|产品|技术|研发|开发|部署|架构|运维|API|SDK|文档|白皮书|安装|配置|快速上手|入门|manual|guide|handbook|tutorial|docs|documentation|wiki/i.test(s)) return 'manual';
+  // 论文章节切：论文/学报/期刊/研究报告/综述/学术/预印本 + 英文
+  if (/论文|学报|期刊|研究报告|综述|学术|预印本|paper|journal|arxiv|thesis/i.test(s)) return 'paper';
+  return 'general';
+}
+
+// ---------- P1-5b 1c：内容信号判定（照开源实现移植，不再猜名字） ----------
+// 出处（2026-12-02 核实原文）：
+// - RAGFlow v0.19.1 rag/nlp/__init__.py 的 BULLET_PATTERN（4 套编号体系）+ not_bullet
+//   + bullets_category（按"命中行数"给每套体系计分取最高，全 0 返回 -1=无编号结构）；
+//   qa.py 的 QUESTION_PATTERN（11 条问题编号正则）+ rmPrefix（问答前缀正则）+
+//   txt/csv 两列配对（逐行 split 后恰好 2 列的行数决定能否按问答对切）。
+// - langchain MarkdownHeaderTextSplitter：只认 "#"+空格 的标题行，``` 代码块内不算。
+// - unstructured text_type.py / RAGFlow not_title：短行、无句末标点才算标题。
+// 用法：对 /rag/doc-text 已提取的全文数一遍结构信号 → contentParserSignal(text)；
+// suggestParser 的优先级：扫描版/图片警告 > 内容信号（有文本才生效）> 库名关键词兜底。
+const CN_NUM = '零一二三四五六七八九十百0-9';
+// RAGFlow BULLET_PATTERN 原文四套（索引 0=法条编章节条 / 1=数字编号 / 2=中文章节+中文序号 / 3=英文 PART/Chapter/Section/Article）
+export const BULLET_PATTERN = [
+  [
+    new RegExp(`^第[${CN_NUM}]+(分?编|部分)`),
+    new RegExp(`^第[${CN_NUM}]+章`),
+    new RegExp(`^第[${CN_NUM}]+节`),
+    new RegExp(`^第[${CN_NUM}]+条`),
+    new RegExp(`^[\\(（][${CN_NUM}]+[\\)）]`),
+  ],
+  [
+    /^第[0-9]+章/, /^第[0-9]+节/,
+    /^[0-9]{0,2}[\. 、]/,
+    /^[0-9]{0,2}\.[0-9]{0,2}[^a-zA-Z/%~-]/,
+    /^[0-9]{0,2}\.[0-9]{0,2}\.[0-9]{0,2}/,
+    /^[0-9]{0,2}\.[0-9]{0,2}\.[0-9]{0,2}\.[0-9]{0,2}/,
+  ],
+  [
+    new RegExp(`^第[${CN_NUM}]+章`),
+    new RegExp(`^第[${CN_NUM}]+节`),
+    new RegExp(`^[${CN_NUM}]+[ 、]`),
+    new RegExp(`^[\\(（][${CN_NUM}]+[\\)）]`),
+    /^[\(（][0-9]{0,2}[\)）]/,
+  ],
+  [
+    /^PART (ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN)/,
+    /^Chapter (I+V?|VI*|XI|IX|X)/,
+    /^Section [0-9]+/, /^Article [0-9]+/,
+  ],
+];
+// RAGFlow not_bullet 原文：排除"0 开头/数字+空格+数字量词/目录点线"这类伪编号行
+const NOT_BULLET = [/^0/, /^[0-9]+ +[0-9~个只-]/, /^[0-9]+\.{2,}/];
+const notBullet = (line) => NOT_BULLET.some((r) => r.test(line));
+// RAGFlow bullets_category 原文逻辑：每行对每套体系最多计 1 分，取命中最多的体系；全 0 → -1
+export function bulletsCategory(lines) {
+  const hits = BULLET_PATTERN.map(() => 0);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || notBullet(line)) continue;
+    for (let i = 0; i < BULLET_PATTERN.length; i++) {
+      if (BULLET_PATTERN[i].some((p) => p.test(line))) { hits[i]++; break; }
+    }
+  }
+  let best = -1, max = 0;
+  for (let i = 0; i < hits.length; i++) if (hits[i] > max) { max = hits[i]; best = i; }
+  return { category: best, hits, max };
+}
+// RAGFlow qa.py QUESTION_PATTERN 原文 11 条（问题编号行）
+const QUESTION_PATTERN = [
+  new RegExp(`^第([${CN_NUM}]+)问`),
+  new RegExp(`^第([${CN_NUM}]+)条`),
+  new RegExp(`^[\\(（]([${CN_NUM}]+)[\\)）]`),
+  /^第([0-9]+)问/, /^第([0-9]+)条/,
+  /^([0-9]{1,2})[\. 、]/,
+  new RegExp(`^([${CN_NUM}]+)[ 、]`),
+  /^[\(（]([0-9]{1,2})[\)）]/,
+  /^QUESTION (ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN)/,
+  /^QUESTION (I+V?|VI*|XI|IX|X)/,
+  /^QUESTION ([0-9]+)/,
+];
+// RAGFlow qa.py rmPrefix 的前缀词表：问答前缀行（"问：/答：/Q:/A:"）
+const QA_PREFIX = /^(问题|答案|回答|user|assistant|Q|A|Question|Answer|问|答)[\t:： ]+/i;
+// langchain MarkdownHeaderTextSplitter 的标题行判定（# 后必须跟空格；代码块内不算）
+const mdHeadingLevel = (line) => {
+  const m = /^(#{1,6})\s+\S/.exec(line);
+  return m ? m[1].length : 0;
+};
+// 内容信号判定：返回 null（无明确结构信号，走库名兜底）或 {id, reason}
+// 阈值（自定，标注为工程判断）：编号行 ≥5 且占比 ≥2% 才算"结构成体系"，防零星编号误判；
+// markdown 标题 ≥3 才按标题切；两列行 ≥5 且过半才算真·问答表格。
+export function contentParserSignal(text) {
+  const t = String(text || '');
+  if (!t.trim() || t.length < 20) return null;
+  const lines = t.split('\n').map((s) => s.trim()).filter(Boolean);
+  if (lines.length < 3) return null;
+
+  // 1) 问答对信号（qa.py 两条路）：a. "问：/答："前缀行成对；b. txt/csv 两列行过半
+  const qPrefix = lines.filter((l) => /^(问|问题|Q|Question)[\t:： ]/i.test(l)).length;
+  const aPrefix = lines.filter((l) => /^(答|答案|回答|A|Answer)[\t:： ]/i.test(l)).length;
+  if (qPrefix >= 3 && aPrefix >= 3 && Math.min(qPrefix, aPrefix) >= 0.5 * Math.max(qPrefix, aPrefix)) {
+    return { id: 'qa', reason: `内容为问答格式（问 ${qPrefix} 行 / 答 ${aPrefix} 行成对），按问答对切` };
+  }
+  const tab2 = lines.filter((l) => l.split('\t').length === 2).length;
+  const comma2 = lines.filter((l) => l.split(',').length === 2).length;
+  const pairs = Math.max(tab2, comma2);
+  if (pairs >= 5 && pairs >= lines.length * 0.5) {
+    return { id: 'qa', reason: `内容为两列问答表（${pairs}/${lines.length} 行恰好两列），按问答对切` };
+  }
+  // 问题编号行（QUESTION_PATTERN）+ 问号密度：编号问句成体系才认 qa
+  const qBull = lines.filter((l) => !notBullet(l) && QUESTION_PATTERN.some((p) => p.test(l)) && /[？?]\s*$/.test(l)).length;
+  if (qBull >= 5) {
+    return { id: 'qa', reason: `内容含 ${qBull} 个编号问句（第X问/QUESTION N），按问答对切` };
+  }
+
+  // 2) markdown 标题层级（langchain 逻辑：# 行 + 代码块排除）
+  let mdHeads = 0, inCode = false;
+  for (const l of lines) {
+    if (l.startsWith('```')) { inCode = !inCode; continue; }
+    if (!inCode && mdHeadingLevel(l)) mdHeads++;
+  }
+  if (mdHeads >= 3) {
+    return { id: 'manual', reason: `内容含 ${mdHeads} 个 Markdown 标题（#/##…），按标题层级切` };
+  }
+
+  // 3) 编号体系（RAGFlow bullets_category）：法条体系(0/2)或英文章节(3) → laws；数字编号(1) → manual
+  const { category, max } = bulletsCategory(lines);
+  const ratio = max / lines.length;
+  if (category >= 0 && max >= 5 && ratio >= 0.02) {
+    if (category === 0 || category === 2 || category === 3) {
+      return { id: 'laws', reason: `内容按「第X章/节/条」编号成文（${max} 个编号行，占 ${(ratio * 100).toFixed(0)}%），按条款切` };
+    }
+    return { id: 'manual', reason: `内容为数字编号层级结构（${max} 个编号行），按标题层级切` };
+  }
+  return null;
+}
+
+// ---------- P1-5b 1b：上传时自动选解析器 ----------
+// 优先级（2026-12-02 升级）：扫描版/图片警告 > 内容信号（看正文结构，开源方法）> 后缀 + 库名关键词兜底。
+// probe：/rag/doc-text 的返回 {scanned, image, chars, text?}；带 text 才做内容判定。
+// 返回 {id, reason, warn?}；warn 表示引擎现有模板搞不定（扫描版/图片需 OCR），要明示用户。
+export function suggestParser(filename, dsName, probe = null) {
+  const ext = String(filename || '').split('.').pop().toLowerCase();
+  const byCat = defaultParserFor(dsName);
+  const catLabel = parserLabel(byCat);
+  if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'tif', 'tiff'].includes(ext)) {
+    return { id: 'general', reason: '图片文件：文字需 OCR 识别', warn: '引擎当前模板不含 OCR，图片内容可能读不进来；建议转成带文字层的 PDF 或文本后再传' };
+  }
+  if (ext === 'pdf' && (probe?.scanned || (probe && !probe.image && !(probe.chars > 0)))) {
+    return { id: 'general', reason: '扫描版 PDF：无文字层', warn: '提取不到文字层，普通解析读进来是空的；需带 OCR 的解析器（引擎侧待接入），或先转成文字版 PDF' };
+  }
+  // 内容信号优先：正文里有明确结构就按结构选，库名只作兜底（治《劳动合同法》进问答库这类误判）
+  const structural = ['pdf', 'txt', 'md', 'markdown', 'docx', 'doc', 'html', 'htm'];
+  if (structural.includes(ext) && probe?.text) {
+    const sig = contentParserSignal(probe.text);
+    if (sig) {
+      if (byCat !== 'general' && byCat !== sig.id) {
+        sig.reason += `（库名提示「${catLabel}」，以内容为准）`;
+      }
+      return sig;
+    }
+  }
+  // 表格文件的特例：两列问答表内容信号成立时推荐 qa（qa.py 原生支持 excel/csv 两列）
+  if (['xlsx', 'xls', 'csv'].includes(ext)) {
+    if (probe?.text) {
+      const sig = contentParserSignal(probe.text);
+      if (sig?.id === 'qa') return sig;
+    }
+    return { id: 'general', reason: '表格文件：按行块切（表格无标题层级，结构模板不适用）' };
+  }
+  if (ext === 'pdf') {
+    if (byCat !== 'general') return { id: byCat, reason: `PDF 有文字层 + 库类别推荐「${catLabel}」` };
+    return { id: 'general', reason: 'PDF 有文字层，按固定切片解析' };
+  }
+  if (['md', 'markdown', 'docx', 'doc', 'html', 'htm'].includes(ext)) {
+    if (byCat === 'qa') return { id: 'qa', reason: `${ext.toUpperCase()} + FAQ 库：按问答对切` };
+    if (byCat === 'laws') return { id: 'laws', reason: `${ext.toUpperCase()} + 制度法规库：按条款切` };
+    return { id: 'manual', reason: `${ext.toUpperCase()} 有标题结构：按标题层级切` };
+  }
+  if (['pptx', 'ppt'].includes(ext)) {
+    return { id: 'general', reason: '幻灯片：按页内容切（无长文标题结构）' };
+  }
+  if (ext === 'txt') {
+    return byCat !== 'general' ? { id: byCat, reason: `TXT + 库类别推荐「${catLabel}」` } : { id: 'general', reason: '纯文本：按固定切片' };
+  }
+  return { id: byCat, reason: `按库类别推荐「${catLabel}」` };
+}
 
 // 文档状态映射（照实测规则，不自行发明）
 export function docStatus(doc) {
