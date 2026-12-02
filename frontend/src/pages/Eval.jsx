@@ -1007,6 +1007,14 @@ const saveEvBatchHist = (taskId, entry) => {
     localStorage.setItem(EV_BATCH_KEY, JSON.stringify(all));
   } catch { /* 存储满静默降级 */ }
 };
+const deleteEvBatchHist = (taskId, at) => {
+  try {
+    const all = loadEvBatchHist();
+    all[taskId] = (all[taskId] || []).filter((h) => h.at !== at);
+    if (!all[taskId].length) delete all[taskId];
+    localStorage.setItem(EV_BATCH_KEY, JSON.stringify(all));
+  } catch { /* 静默 */ }
+};
 // 汇总结论口径：full=完整在库；split=在库但被切断（算"在库"，扩窗可救）；其余为问题档
 const EV_BATCH_GROUPS = [
   { k: 'ok', txt: '完整在库', cls: 'badge-green', vs: ['full'] },
@@ -1022,13 +1030,16 @@ function EvBatchModal({ task, onClose }) {
   const rows = task.rows || [];
   const [st, setSt] = React.useState({ phase: 'idle', done: 0, results: [] }); // idle | running | done
   const [reparseFor, setReparseFor] = React.useState(null); // {docName}
+  const [hist, setHist] = React.useState(() => loadEvBatchHist()[task.id] || []);
+  const [viewAt, setViewAt] = React.useState(null); // 查看某条历史记录的时间戳；null=看本次
+  const [delAt, setDelAt] = React.useState(null); // 待确认删除的记录
   const abortRef = React.useRef(false);
-  const hist = loadEvBatchHist()[task.id] || [];
   const checkable = rows.filter((r) => r.evidence && r.targetDoc);
   const totalN = rows.length;
 
   const run = async () => {
     abortRef.current = false;
+    setViewAt(null); // 新体检开始，退出历史查看态
     setSt({ phase: 'running', done: 0, results: [] });
     const results = [];
     for (let i = 0; i < rows.length; i++) {
@@ -1052,13 +1063,27 @@ function EvBatchModal({ task, onClose }) {
       results,
     };
     saveEvBatchHist(task.id, entry);
+    setHist(loadEvBatchHist()[task.id] || []);
     setSt({ phase: 'done', done: results.length, results, entry });
     if (!abortRef.current) toast(`解析体检完成：证据完整率 ${entry.fullRate == null ? '—' : Math.round(entry.fullRate * 100) + '%'}（${fullN}/${checked.length}）`);
   };
 
-  const entry = st.phase === 'done' ? st.entry : null;
-  const problems = st.results.filter((x) => !['full', 'split', 'none'].includes(x.verdict));
+  const doDelete = () => {
+    deleteEvBatchHist(task.id, delAt);
+    const next = loadEvBatchHist()[task.id] || [];
+    setHist(next);
+    if (viewAt === delAt) setViewAt(null); // 正在看的记录被删 → 退回本次/空态
+    setDelAt(null);
+    toast('体检记录已删除');
+  };
+
+  // 展示口径：viewAt 有值 → 看历史那条；否则看本次结果
+  const viewed = viewAt != null ? hist.find((h) => h.at === viewAt) : null;
+  const entry = viewed || (st.phase === 'done' ? st.entry : null);
+  const shownResults = viewed ? (viewed.results || []) : st.results;
+  const problems = shownResults.filter((x) => !['full', 'split', 'none'].includes(x.verdict));
   return (
+    <>
     <Modal title={`解析体检 · ${displayName(task.cat)}（${totalN} 题）`} onClose={onClose}
       footer={
         <>
@@ -1095,7 +1120,15 @@ function EvBatchModal({ task, onClose }) {
                 {entry.inLibRate == null ? '—' : `${Math.round(entry.inLibRate * 100)}%`}
               </div>
             </div>
-            <div className="muted" style={{ fontSize: 12 }}>可体检 {entry.checked}/{entry.total} 题 · {fmtTs(entry.at)}</div>
+            <div className="muted" style={{ fontSize: 12 }}>
+              可体检 {entry.checked}/{entry.total} 题 · {fmtTs(entry.at)}
+              {viewed && <span className="badge badge-blue" style={{ marginLeft: 6 }}>历史记录</span>}
+            </div>
+            {viewed && (
+              <button className="btn btn-sm" onClick={() => setViewAt(null)}>
+                <Icon name="close" size={12} />退出查看{st.phase === 'done' ? '，回本次结果' : ''}
+              </button>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
             {EV_BATCH_GROUPS.map((g) => {
@@ -1103,25 +1136,11 @@ function EvBatchModal({ task, onClose }) {
               return n ? <span key={g.k} className={`badge ${g.cls}`}>{g.txt} {n}</span> : null;
             })}
           </div>
-          {hist.length > 1 && (
-            <div className="hint" style={{ marginBottom: 8 }}>
-              历史对比：{hist.slice(0, 5).map((h, i) => (
-                <span key={h.at} style={{ marginRight: 10 }}>
-                  {i === 0 ? '本次' : fmtTs(h.at)} 完整率 <b>{h.fullRate == null ? '—' : Math.round(h.fullRate * 100) + '%'}</b>
-                  {i > 0 && hist[i - 1] && h.fullRate != null && hist[i - 1].fullRate != null && (
-                    <span style={{ color: hist[i - 1].fullRate >= h.fullRate ? 'var(--success)' : 'var(--error)' }}>
-                      （{hist[i - 1].fullRate >= h.fullRate ? '↑' : '↓'}{Math.abs(Math.round((hist[i - 1].fullRate - h.fullRate) * 100))}pt）
-                    </span>
-                  )}
-                </span>
-              ))}
-            </div>
-          )}
         </>
       )}
-      {st.results.length > 0 && (
+      {shownResults.length > 0 && (
         <div style={{ maxHeight: '42vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {(problems.length ? problems : st.results).map((x) => {
+          {(problems.length ? problems : shownResults).map((x) => {
             const v = EV_VERDICT[x.verdict] || EV_VERDICT.none;
             return (
               <div key={x.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px', fontSize: 12.5 }}>
@@ -1142,13 +1161,58 @@ function EvBatchModal({ task, onClose }) {
           {problems.length > 0 && <div className="muted" style={{ fontSize: 11.5 }}>只列出 {problems.length} 道有问题的题；完整在库/被切断的题不逐条展开。</div>}
         </div>
       )}
-      {st.phase === 'idle' && hist.length > 0 && (
-        <Banner type="blue" icon="info">
-          本任务已有 {hist.length} 次体检记录，最近一次（{fmtTs(hist[0].at)}）完整率 <b>{hist[0].fullRate == null ? '—' : Math.round(hist[0].fullRate * 100) + '%'}</b>。重新体检会自动对比升降。
-        </Banner>
+      {/* 历史体检记录（2026-12-02 用户需求）：可查看完整报告、可删除；与上一条自动对比升降 */}
+      {st.phase !== 'running' && hist.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>历史体检记录（{hist.length}）</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: '30vh', overflowY: 'auto' }}>
+            {hist.map((h, i) => {
+              const prev = hist[i + 1]; // 上一条（更早一次）
+              const delta = prev && h.fullRate != null && prev.fullRate != null
+                ? Math.round((h.fullRate - prev.fullRate) * 100) : null;
+              const isViewing = viewAt === h.at;
+              const isCurrent = st.phase === 'done' && st.entry?.at === h.at && viewAt == null;
+              return (
+                <div key={h.at} className={`rl-batch-item${isViewing || isCurrent ? ' active' : ''}`}
+                  style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 12px', border: '1px solid var(--border)', borderRadius: 8, fontSize: 12.5 }}>
+                  <Icon name="clock" size={13} style={{ color: 'var(--text-3)', flexShrink: 0 }} />
+                  <span style={{ flexShrink: 0 }}>{fmtTs(h.at)}</span>
+                  <span>完整率 <b style={{ color: (h.fullRate ?? 0) >= 0.9 ? 'var(--success)' : '#b45309' }}>
+                    {h.fullRate == null ? '—' : Math.round(h.fullRate * 100) + '%'}</b></span>
+                  <span className="muted">在库率 {h.inLibRate == null ? '—' : Math.round(h.inLibRate * 100) + '%'} · {h.checked}/{h.total} 题</span>
+                  {delta != null && delta !== 0 && (
+                    <span className={`badge ${delta > 0 ? 'badge-green' : 'badge-red'}`} title="与上一条记录相比">
+                      {delta > 0 ? '↑' : '↓'}{Math.abs(delta)}pt
+                    </span>
+                  )}
+                  {isCurrent && <span className="badge badge-blue">本次</span>}
+                  <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexShrink: 0 }}>
+                    <button className="btn btn-sm" onClick={() => setViewAt(isViewing ? null : h.at)}>
+                      <Icon name="eye" size={12} />{isViewing ? '收起' : '查看'}
+                    </button>
+                    <button className="btn btn-ghost btn-icon btn-sm" title="删除该体检记录" aria-label="删除该体检记录"
+                      onClick={() => setDelAt(h.at)}>
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       )}
       {reparseFor && <ReparseModal datasetId={task.datasetId} docName={reparseFor.docName} onClose={() => setReparseFor(null)} />}
     </Modal>
+    {/* Confirm 与主 Modal 平级（Fragment 包裹）：嵌套时点内层遮罩会冒泡触发外层 onClose 误关 */}
+    {delAt != null && (
+      <Confirm
+        title="删除体检记录"
+        message={`确定删除 ${fmtTs(delAt)} 这次体检记录吗？删除后无法恢复，与相邻记录的升降对比也会随之变化。`}
+        onConfirm={doDelete}
+        onClose={() => setDelAt(null)}
+      />
+    )}
+    </>
   );
 }
 
