@@ -2,11 +2,11 @@ import React from 'react';
 import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
 import { BENCHMARK_RUNS, displayName, catInfo, fmtTs, suggestParser, parserLabel, PARSERS, buildParserConfig, chunkerConfig } from '../lib.js';
-import { Modal, Banner, Confirm, Loading, Toggle } from '../ui.jsx';
+import { Modal, Banner, Confirm, Loading, Toggle, useClickOutside } from '../ui.jsx';
 import * as api from '../api.js';
 import {
   BUILTIN_CATS, loadCustomTestsets, saveCustomTestset,
-  deleteCustomTestset, normalizeTestset, QTYPES, qtypeOf, qtypeStats,
+  deleteCustomTestset, normalizeTestset, resolveTestset, QTYPES, qtypeOf, qtypeStats,
 } from '../testsets.js';
 
 const pct = (v) => (v == null ? '—' : `${Math.round(v * 100)}%`);
@@ -1155,6 +1155,28 @@ function TaskReport({ task }) {
     URL.revokeObjectURL(a.href);
   };
 
+  // 导出菜单（2026-12-02 用户需求）：评测结果 / 考卷 二选一。
+  // 考卷用 resolveTestset 统一读取（自定义卷存内存、内置卷走 fetch），
+  // 导出格式与"导入考卷"完全兼容（question/expected_answer 数组），可直接回灌复用。
+  const [exportMenu, setExportMenu] = React.useState(false);
+  const [exportingPaper, setExportingPaper] = React.useState(false);
+  const exportMenuRef = useClickOutside(() => setExportMenu(false));
+  const downloadPaper = async () => {
+    setExportingPaper(true);
+    try {
+      const items = await resolveTestset(task);
+      const blob = new Blob([JSON.stringify(items, null, 1)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `考卷_${task.testsetName || task.cat}_${task.id}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast(`考卷已导出（${items.length} 题），可在新建跑分任务里导入复用`);
+    } catch (e) {
+      toast(`考卷导出失败：${e.message}`, 'error');
+    } finally { setExportingPaper(false); }
+  };
+
   // 进行中 / 排队中：不展示汇总，只给"正在测试"提示 + 实时逐题流水
   if (task.status === 'running' || task.status === 'queued') {
     const isQueued = task.status === 'queued';
@@ -1404,9 +1426,22 @@ function TaskReport({ task }) {
             </button>
           </>
         )}
-        <button className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={download}>
-          <Icon name="download" size={13} />导出 JSON
-        </button>
+        <div className="ds-menu" ref={exportMenuRef} style={{ marginLeft: 'auto' }}>
+          <button className="btn btn-sm" onClick={() => setExportMenu((v) => !v)} aria-expanded={exportMenu}
+            title="选择导出内容：本次评测结果，或这份考卷（可导入复用）">
+            <Icon name={exportingPaper ? 'refresh' : 'download'} size={13} className={exportingPaper ? 'spin' : ''} />导出 JSON
+          </button>
+          {exportMenu && (
+            <div className="menu-pop" style={{ minWidth: 210 }}>
+              <button onClick={() => { setExportMenu(false); download(); }}>
+                <Icon name="chart" size={14} />评测结果（成绩 + 逐题判定）
+              </button>
+              <button onClick={() => { setExportMenu(false); downloadPaper(); }} disabled={exportingPaper}>
+                <Icon name="file" size={14} />考卷（{total} 题，可导入复用）
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       {shown.length === 0 ? (
