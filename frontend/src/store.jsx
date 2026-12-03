@@ -395,9 +395,16 @@ export function StoreProvider({ children }) {
       const arr = JSON.parse(localStorage.getItem(EVAL_KEY) || '[]');
       if (!Array.isArray(arr)) return [];
       // 刷新恢复：运行中/排队中的任务标记为中断（页面内存里的执行流已丢失）
-      return arr.map((t) => (t.status === 'running' || t.status === 'queued')
-        ? { ...t, status: 'stopped', error: t.error || '页面刷新导致中断，可重新发起' }
-        : t);
+      // llmGrading 同理（2026-12-03 报障）：AI 复核执行流也在页面内存里，刷新即丢；
+      // 不清掉会留下"AI 复核中 已判 10/24"的僵尸进度，按钮永远禁用。已判结果在 rows 里，点续判即可。
+      return arr.map((t) => {
+        let n = t;
+        if (n.status === 'running' || n.status === 'queued') {
+          n = { ...n, status: 'stopped', error: n.error || '页面刷新导致中断，可重新发起' };
+        }
+        if (n.llmGrading) n = { ...n, llmGrading: null };
+        return n;
+      });
     } catch { return []; }
   };
   const [evalTasks, setEvalTasks] = React.useState(loadTasks);
