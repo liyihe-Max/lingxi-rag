@@ -869,13 +869,35 @@ export function StoreProvider({ children }) {
   // 任务在服务端执行并逐题型落盘；前端只存 job_id（localStorage），轮询恢复。
   // genJob: { jobId, dsId, dsName, status, doneTypes, qtypes, count, error }
   const GEN_KEY = 'lingxi_gen_job_v1';
+  // 出题完成待查看标记：完成后不自动弹窗，顶栏「出题完成」胶囊 → 评测页消费后弹预览
+  const GEN_DONE_KEY = 'lingxi_gen_done_v1';
   const loadGenJob = () => {
-    try { return JSON.parse(localStorage.getItem(GEN_KEY) || 'null'); } catch { return null; }
+    try {
+      const j = JSON.parse(localStorage.getItem(GEN_KEY) || 'null');
+      // 刷新时占位任务（POST 在途）已丢：服务端根本没建 job，诚实标中断
+      if (j && j.status === 'running' && !j.jobId) {
+        return { ...j, status: 'error', pending: false, error: '页面刷新导致发起中断，请重新出卷' };
+      }
+      return j;
+    } catch { return null; }
   };
   const [genJob, setGenJob] = useState(loadGenJob);
   const genJobRef = useRef(genJob);
   genJobRef.current = genJob;
   const genPollRef = useRef(false);
+  // 出题完成待查看：{id,name,at} | null。tick 用于完成时触发顶栏重渲染
+  const loadGenDone = () => {
+    try { return JSON.parse(localStorage.getItem(GEN_DONE_KEY) || 'null'); } catch { return null; }
+  };
+  const [genDone, setGenDone] = useState(loadGenDone);
+  const [, setGenDoneTick] = useState(0);
+  useEffect(() => { setGenDone(loadGenDone()); }, [genJob]); // eslint-disable-line
+  const consumeGenDone = useCallback(() => {
+    const d = loadGenDone();
+    try { localStorage.removeItem(GEN_DONE_KEY); } catch { /* 忽略 */ }
+    setGenDone(null);
+    return d;
+  }, []);
 
   const persistGenJob = useCallback((j) => {
     try {
@@ -903,8 +925,12 @@ export function StoreProvider({ children }) {
       unbound: !j.dsId,
     });
     setGenJob(null); persistGenJob(null);
+    // 完成不弹窗（用户约定 2026-12-03）：挂「出题完成」待查看标记，
+    // 顶栏胶囊点击 → 跳评测页 → 评测页消费标记弹预览。跨刷新有效（localStorage）。
+    try { localStorage.setItem(GEN_DONE_KEY, JSON.stringify({ id: saved.id, name: saved.name, at: Date.now() })); } catch { /* 忽略 */ }
+    setGenDoneTick((t) => t + 1);
     const detail = (qtypes.length ? qtypes : ['fact']).map((k) => `${QTYPES[k]?.short || k} ${stats[k] || 0}`).join(' / ');
-    toast(`已生成 ${norm.items.length} 道题（${detail}），考卷已保存，可在评测页查看`);
+    toast(`已生成 ${norm.items.length} 道题（${detail}），考卷已保存，点顶栏「出题完成」查看`);
     if (errors?.length) toast(`部分题型出题失败：${errors.join('；')}`, 'error');
     return saved;
   }, [toast, persistGenJob]);
@@ -917,6 +943,7 @@ export function StoreProvider({ children }) {
       for (;;) {
         const j = genJobRef.current;
         if (!j || j.status !== 'running') break;
+        if (!j.jobId) break; // 占位任务（POST 还在途）：等回填真 jobId 后再轮询
         let r = null;
         try {
           r = await api.genTestsetStatus(j.jobId);
@@ -957,16 +984,28 @@ export function StoreProvider({ children }) {
       toast('已有出题任务在进行中，请等它完成', 'error');
       return null;
     }
+    // 立即挂占位任务（用户反馈 2026-12-03：上传要几秒，之前 Banner/顶栏要等 POST 返回才出现，
+    // 让人以为没开始）。jobId 空 = 发起中，轮询会跳过它，POST 返回后回填真 jobId。
+    const pending = { jobId: '', dsId: dsId || '', dsName, status: 'running', pending: true,
+      qtypes, doneTypes: [], count: 0, error: null, startedAt: Date.now() };
+    setGenJob(pending); persistGenJob(pending);
     let r;
-    if (files?.length) {
-      r = await api.genTestsetUpload(files, { count, qtypes, category: dsName });
-    } else {
-      const body = { dataset_id: dsId, count, qtypes, category: dsName };
-      if (seedText) body.seed_text = seedText;
-      if (docNames?.length) body.doc_names = docNames;
-      r = await api.genTestset(body);
+    try {
+      if (files?.length) {
+        r = await api.genTestsetUpload(files, { count, qtypes, category: dsName });
+      } else {
+        const body = { dataset_id: dsId, count, qtypes, category: dsName };
+        if (seedText) body.seed_text = seedText;
+        if (docNames?.length) body.doc_names = docNames;
+        r = await api.genTestset(body);
+      }
+      if (!r?.job_id) throw new Error(r?.error || '发起出题失败');
+    } catch (ex) {
+      // 发起失败：占位转 error，Banner 显示原因（不能悄悄消失）
+      const nj = { ...pending, status: 'error', pending: false, error: ex.message || '发起出题失败' };
+      setGenJob(nj); persistGenJob(nj);
+      throw ex;
     }
-    if (!r?.job_id) throw new Error(r?.error || '发起出题失败');
     const j = { jobId: r.job_id, dsId: dsId || '', dsName, status: 'running', qtypes, doneTypes: [], count: 0, error: null, startedAt: Date.now() };
     setGenJob(j); persistGenJob(j);
     setTimeout(() => { pollGenJob(); }, 100);
@@ -1101,7 +1140,7 @@ export function StoreProvider({ children }) {
     labBatches, labBatch, labBatchId, labRunningBatch,
     startLabBatch, runLabBatch, stopLabBatch, abortLabBatch, resumeLabPause,
     openLabBatch, closeLabBatch, deleteLabBatch,
-    genJob, startGenTestset, dismissGenJob, cancelGenJob,
+    genJob, genDone, consumeGenDone, startGenTestset, dismissGenJob, cancelGenJob,
     parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan,
     models, loadModels, saveConfig, loadConfig, testConnection,
     toasts, toast, displayName,

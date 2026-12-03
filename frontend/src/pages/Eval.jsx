@@ -1966,10 +1966,11 @@ function GenTestsetModal({ onClose }) {
         const ds = list.find((d) => d.id === dsId);
         await startGenTestset({ dsId, dsName: ds?.name || '', count: Number(count) || 20, qtypes, docNames: pickedDocs });
       }
-      toast('出题任务已在后台启动，可关窗/切页/刷新，完成后自动弹考卷预览（可导出 JSON）');
+      toast('出题任务已在后台启动，可关窗/切页/刷新，完成后点顶栏「出题完成」查看考卷');
       onClose();
     } catch (ex) {
-      setErr(`出题失败：${ex.message}`);
+      // 失败态已写入 genJob（Banner 会显示原因），关窗让用户直接看到
+      onClose();
     } finally { setStarting(false); }
   };
 
@@ -2130,24 +2131,22 @@ function RecoverDoneGen() {
 
 // ---------- 页面 ----------
 export default function EvalPage() {
-  const { categoryDatasets, evalTasks, deleteEvalTask, genJob, dismissGenJob, cancelGenJob } = useStore();
+  const { categoryDatasets, evalTasks, deleteEvalTask, genJob, genDone, consumeGenDone, dismissGenJob, cancelGenJob } = useStore();
   const [newOpen, setNewOpen] = React.useState(false);
   const [genOpen, setGenOpen] = React.useState(false);   // 独立出卷弹窗
   const [selectedId, setSelectedId] = React.useState(null);
   const [confirmDel, setConfirmDel] = React.useState(null);
   const [genPreview, setGenPreview] = React.useState(null);
 
-  // 出题完成（genJob 消失）→ 找到刚保存的新卷，弹预览。
-  // 初值 null：完成发生在切页间隙时，挂载后也能补弹（60s 窗口内）。
-  const prevGenRef = React.useRef(null);
+  // 出题完成不自动弹窗（用户约定 2026-12-03）：只有带着「待查看」标记进入本页才弹。
+  // 标记由 finalizeGenJob 写入，顶栏「出题完成」胶囊点击跳来时消费；直接切页进来也会消费。
   React.useEffect(() => {
-    const prev = prevGenRef.current;
-    prevGenRef.current = genJob;
-    if (genJob) return;
-    if (prev && prev.status !== 'running') return; // 已知失败态被清除，不弹
-    const newest = loadCustomTestsets().find((c) => c.source === 'generated' && Date.now() - c.createdAt < 60000);
-    if (newest) setGenPreview({ id: newest.id, name: newest.name, items: newest.items });
-  }, [genJob]);
+    if (!genDone) return;
+    const d = consumeGenDone();
+    if (!d) return;
+    const ts = loadCustomTestsets().find((c) => c.id === d.id);
+    if (ts) setGenPreview({ id: ts.id, name: ts.name, items: ts.items });
+  }, [genDone]); // eslint-disable-line
 
   // 默认选中：手动选择 > 运行中 > 最新一条
   const selected = evalTasks.find((t) => t.id === selectedId)
@@ -2185,7 +2184,9 @@ export default function EvalPage() {
           >
             <b>后台出题中</b>：「{genJob.dsName}」正在生成考卷
             {genJob.qtypes?.length > 0 && <>（{genJob.qtypes.map((k) => QTYPES[k]?.short || k).join('+')}）</>}
-            ，已完成 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类、{genJob.count || 0} 题。
+            {genJob.pending
+              ? <>，正在上传文档并发起任务…</>
+              : <>，已完成 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类、{genJob.count || 0} 题。</>}
             {genJob.reviewing && <>正在对「{QTYPES[genJob.reviewing]?.short || genJob.reviewing}」做双盲复核（另一模型遮答案重答，一致才收）。</>}
             可随意切换页面或刷新，完成后自动保存考卷并弹出预览。
           </Banner>

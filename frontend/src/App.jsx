@@ -20,7 +20,7 @@ const NAV = [
 const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', retrieval: '检索调试台', settings: '模型设置' };
 
 export default function App() {
-  const { route, navigate, toasts, conn, boot, evalJob, evalTasks, genJob, labRunningBatch, openLabBatch } = useStore();
+  const { route, navigate, toasts, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
   const evalQueueLeft = (evalTasks || []).filter((t) => t.status === 'queued').length;
   const [sideOpen, setSideOpen] = useState(false);
   const activeNav = route.page === 'detail' ? 'datasets' : route.page;
@@ -83,7 +83,18 @@ export default function App() {
                 title="点击查看出题进度"
               >
                 <span className="dot" />
-                出题中 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类 · {genJob.count || 0} 题
+                {genJob.pending ? '出题发起中…' : <>出题中 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类 · {genJob.count || 0} 题</>}
+              </button>
+            )}
+            {/* 出题完成待查看：点击跳评测页弹考卷预览（消费后消失）。这是用户明确要求的完成通知入口 */}
+            {genDone && route.page !== 'eval' && (
+              <button
+                className="demo-pill live"
+                style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
+                onClick={() => navigate('eval')}
+                title="点击查看刚出完的考卷"
+              >
+                <span className="dot" />出题完成 · 查看考卷
               </button>
             )}
             {/* 顶栏胶囊只显进行中任务的进度（用户约定 2026-12-03）：完成/失败即消失，结果去评测页看 */}
