@@ -5,7 +5,7 @@ import {
   buildParserConfig, displayName, uid, suggestParser, parserLabel, chunkerConfig,
 } from './lib.js';
 import { runEval } from './evalRunner.js';
-import { resolveTestset, saveCustomTestset, normalizeTestset, QTYPES, qtypeStats, qtypeOf } from './testsets.js';
+import { resolveTestset, saveCustomTestset, normalizeTestset, QTYPES, qtypeStats, qtypeOf, tsName } from './testsets.js';
 
 const StoreCtx = createContext(null);
 export const useStore = () => useContext(StoreCtx);
@@ -919,7 +919,7 @@ export function StoreProvider({ children }) {
     const stats = qtypeStats(norm.items);
     const typeTag = (qtypes.length ? qtypes : ['fact']).map((k) => QTYPES[k]?.short || k).join('+');
     const saved = saveCustomTestset({
-      name: `${j.dsName}·${typeTag}卷 ${new Date().toLocaleDateString('zh-CN')}`,
+      name: `${j.dsName}·${typeTag}卷 ${tsName()}`,
       cat: j.dsName, source: 'generated', items: norm.items,
       // 上传出卷没有绑定库（dsId 空）：标记 unbound，跑分时任何库都可选这份卷
       unbound: !j.dsId,

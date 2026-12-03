@@ -17,6 +17,10 @@ export const QTYPES = {
   paraphrase: { label: '同义改写类', short: '改写', badge: 'badge-amber', desc: '问题刻意换说法/口语化，考检索鲁棒性' },
   reasoning:  { label: '单文档推理类', short: '推理', badge: 'badge-green', desc: '需综合同一文档多处信息才能答出' },
 };
+// 考卷名里的出题时间戳（2026-12-03 用户要求：同一天出多份卷要能区分）：2026/12/3 13:42
+export const tsName = (d = new Date()) =>
+  `${d.toLocaleDateString('zh-CN')} ${d.toTimeString().slice(0, 5)}`;
+
 export const qtypeOf = (item) => {
   const t = String(item?.type || '');
   return QTYPES[t] ? t : 'fact';

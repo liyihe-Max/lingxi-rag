@@ -6,7 +6,7 @@ import { Modal, Banner, Confirm, Loading, Toggle, useClickOutside } from '../ui.
 import * as api from '../api.js';
 import {
   BUILTIN_CATS, loadCustomTestsets, saveCustomTestset,
-  deleteCustomTestset, normalizeTestset, resolveTestset, QTYPES, qtypeOf, qtypeStats,
+  deleteCustomTestset, normalizeTestset, resolveTestset, QTYPES, qtypeOf, qtypeStats, tsName,
 } from '../testsets.js';
 // 解析质量四指标（照 OmniDocBench 口径拆分：字覆盖 / 编辑距离 / 阅读顺序 / 表格结构）
 import { normText, parseMetrics, classify as classifyParse, looksLikeTable, TH as PM_TH } from '../parseMetrics.js';
@@ -2133,7 +2133,7 @@ function RecoverDoneGen() {
     const qtypes = (j.qtypes || []).filter((k) => QTYPES[k]);
     const typeTag = (qtypes.length ? qtypes : ['fact']).map((k) => QTYPES[k]?.short || k).join('+');
     saveCustomTestset({
-      name: `${j.category || '上传文档'}·${typeTag}卷 ${new Date().toLocaleDateString('zh-CN')}`,
+      name: `${j.category || '上传文档'}·${typeTag}卷 ${tsName()}`,
       cat: j.category || '', source: 'generated', items: norm.items, unbound: !j.datasetId,
     });
     toast(`已领回 ${norm.items.length} 道题，考卷已保存`);
