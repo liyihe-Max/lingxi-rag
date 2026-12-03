@@ -104,6 +104,36 @@ export default function DocsTab({ ds }) {
       setSelected((p) => p.filter((id) => !ids.includes(id)));
       await load(page, q, true);
     } catch (e) {
+      // 引擎拒绝重复提交（2026-12-03 用户报障）：文档已有 RUNNING 任务时 POST /chunks
+      // 报 "stop it and wait for a terminal state before re-parsing"。自动处理：
+      // 从报错里认出文档 id → 停旧任务 → 轮询等落地（STOPPING→STOPPED，约30s）→ 重新提交。
+      const msg = String(e.message || e);
+      const stuck = ids.filter((id) => msg.includes(id));
+      if (/RUNNING/i.test(msg) && /stop/i.test(msg) && stuck.length) {
+        toast(`有 ${stuck.length} 份文档存在未结束的解析任务，正在先停止再重新提交…`);
+        try {
+          await api.stopParseDocuments(ds.id, stuck);
+          let landed = false;
+          for (let i = 0; i < 15; i++) {
+            await new Promise((r) => setTimeout(r, 4000));
+            const list = await load(page, q, true);
+            const still = list.filter((d) => stuck.includes(d.id)
+              && ['RUNNING', 'STOPPING', 'SCHEDULED'].includes(String(d.ingestion_status || '').toUpperCase()));
+            if (!still.length) { landed = true; break; }
+          }
+          if (!landed) {
+            toast('旧解析任务停止超时，请稍后手动重试', 'error');
+            return;
+          }
+          await api.parseDocuments(ds.id, stuck);
+          toast(`已停止旧任务并重新提交 ${stuck.length} 份文档解析`);
+          setSelected((p) => p.filter((id) => !ids.includes(id)));
+          await load(page, q, true);
+        } catch (e2) {
+          toast(`停止旧任务失败：${e2.message}`, 'error');
+        }
+        return;
+      }
       toast(`提交解析失败：${e.message}`, 'error');
     }
   };

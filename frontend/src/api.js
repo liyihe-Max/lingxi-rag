@@ -66,6 +66,12 @@ export const uploadDocuments = (dsId, files) => {
 export const parseDocuments = (dsId, documentIds) =>
   request(`/api/v1/datasets/${dsId}/chunks`, { method: 'POST', body: { document_ids: documentIds }, timeout: 20000 });
 
+// 停止解析（2026-12-03 实测）：DELETE /chunks 带 delete:false 只停任务不删切片。
+// 引擎对 RUNNING 中的文档拒绝重复提交（"stop it and wait for a terminal state"），
+// 重新解析前需先停旧任务。停止是异步的：RUNNING → STOPPING → STOPPED（约 30s）。
+export const stopParseDocuments = (dsId, documentIds) =>
+  request(`/api/v1/datasets/${dsId}/chunks`, { method: 'DELETE', body: { document_ids: documentIds, delete: false }, timeout: 20000 });
+
 export const deleteDocuments = (dsId, ids) =>
   request(`/api/v1/datasets/${dsId}/documents`, { method: 'DELETE', body: { ids } });
 

@@ -330,6 +330,8 @@ export function suggestParser(filename, dsName, probe = null) {
 export function docStatus(doc) {
   const s = String(doc?.ingestion_status || '').toUpperCase();
   const p = Number(doc?.progress ?? 0);
+  // STOPPED（用户/系统停止，progress=-1）要在 p<0 之前判：它是"未开始"不是"失败"
+  if (s === 'STOPPED' || s === 'STOPPING') return 'pending';
   if (s === 'FAILED' || s === 'FAIL' || p < 0) return 'failed';
   if (s === 'SCHEDULED') return 'queued';
   if (s === 'RUNNING' || (p > 0 && p < 1)) return 'parsing';
