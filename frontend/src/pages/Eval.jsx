@@ -2108,6 +2108,7 @@ function GenTestsetModal({ onClose }) {
 function RecoverDoneGen() {
   const { toast } = useStore();
   const [cand, setCand] = React.useState(null);
+  const [confirmDel, setConfirmDel] = React.useState(false);
   React.useEffect(() => {
     let alive = true;
     (async () => {
@@ -2138,12 +2139,31 @@ function RecoverDoneGen() {
     toast(`已领回 ${norm.items.length} 道题，考卷已保存`);
     setCand(null);
   };
+  // 删除：连服务端记录一起清掉（含上传原件），刷新后不再提示。区别于「忽略」只关本次提示。
+  const doDelete = async () => {
+    try {
+      await api.genTestsetDelete(cand.job.job_id);
+      toast('服务端考卷记录已删除');
+    } catch (e) {
+      toast(`删除失败：${e.message || e}`, 'error');
+    }
+    setCand(null);
+  };
   return (
     <div style={{ marginBottom: 12 }}>
+      {confirmDel && (
+        <Confirm
+          title="删除服务端考卷"
+          message={`确定删除服务端的「${cand.job.category}」（${cand.items.length} 题）吗？出题记录与上传的原始文档将一并删除，不可恢复。本地已保存的考卷不受影响。`}
+          onConfirm={doDelete}
+          onClose={() => setConfirmDel(false)}
+        />
+      )}
       <Banner type="blue" icon="doc" action={
         <span style={{ display: 'flex', gap: 8 }}>
           <button className="btn btn-sm btn-primary" onClick={claim}><Icon name="check" size={13} />领回考卷</button>
           <button className="btn btn-sm" onClick={() => setCand(null)}>忽略</button>
+          <button className="btn btn-sm btn-danger" onClick={() => setConfirmDel(true)} title="删除服务端这份考卷记录（含上传原件），刷新后不再提示"><Icon name="trash" size={13} />删除</button>
         </span>
       }>
         服务端有一份已出完的考卷「{cand.job.category}」（{cand.items.length} 题）尚未保存到本机——可能因代理重启错过了自动保存。

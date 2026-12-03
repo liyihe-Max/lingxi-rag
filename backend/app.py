@@ -20,9 +20,11 @@
   安全由「完整 key 永不下发前端」保证，局域网内也拿不到凭据。
 """
 import os
+import re
 import json
 import time
 import uuid
+import shutil
 import asyncio
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -811,6 +813,37 @@ async def gen_testset_cancel(request: Request):
             os.remove(p)
     except Exception:
         pass
+    return {"ok": True}
+
+
+@app.post("/rag/gen-testset-delete")
+async def gen_testset_delete(request: Request):
+    """删除服务端出题任务记录（含落盘文件与上传原件）。「领回考卷」提示的删除按钮用。
+    body: {"job_id": "..."}。running 任务拒绝删除（先停止出题再删），防误删在跑任务。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    job_id = str(body.get("job_id") or "").strip()
+    if not re.fullmatch(r"gen_[0-9a-f]{6,32}", job_id):
+        return JSONResponse({"ok": False, "error": "job_id 不合法"}, status_code=400)
+    job = _GEN_JOBS.get(job_id) or _load_job(job_id)
+    if job and job.get("status") == "running" and job_id in _GEN_JOBS:
+        return JSONResponse({"ok": False, "error": "任务正在出题中，请先停止出题再删除"}, status_code=409)
+    _GEN_JOBS.pop(job_id, None)
+    try:
+        p = _job_path(job_id)
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+    # 上传原件一并清理（仅限本任务专属目录，job_id 已白名单校验，无穿越风险）
+    updir = os.path.join(GEN_JOBS_DIR, "uploads", job_id)
+    if os.path.isdir(updir):
+        try:
+            shutil.rmtree(updir)
+        except Exception:
+            pass
     return {"ok": True}
 
 
