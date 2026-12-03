@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Icon from './icons.jsx';
 import { useStore } from './store.jsx';
 import { Toasts, Banner } from './ui.jsx';
@@ -18,6 +18,56 @@ const NAV = [
 ];
 
 const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', retrieval: '检索调试台', settings: '模型设置' };
+
+// 「管」头像入口：跳转两家模型平台的余额/额度页（新标签页打开，需已登录对应平台）
+const BALANCE_LINKS = [
+  { name: '百炼平台', desc: '我的订阅 · 套餐额度', url: 'https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal' },
+  { name: '硅基流动', desc: '余额充值 · 账户余额', url: 'https://cloud.siliconflow.cn/me/expansebill' },
+];
+
+function AdminBalanceMenu() {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDoc = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+  return (
+    <div className="admin-wrap" ref={wrapRef}>
+      <button
+        className="avatar"
+        title="账户与平台余额"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >管</button>
+      {open && (
+        <div className="admin-menu" role="menu">
+          <div className="admin-menu-head">平台余额 · 新标签页打开</div>
+          {BALANCE_LINKS.map((l) => (
+            <a
+              key={l.name}
+              className="admin-menu-item"
+              role="menuitem"
+              href={l.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setOpen(false)}
+            >
+              <span className="admin-menu-name">{l.name}</span>
+              <span className="admin-menu-desc">{l.desc}</span>
+              <Icon name="link" size={13} />
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   const { route, navigate, toasts, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
@@ -123,7 +173,7 @@ export default function App() {
               <span className="dot" />
               {pill.text}
             </span>
-            <div className="avatar" title="管理员">管</div>
+            <AdminBalanceMenu />
           </div>
         </header>
 

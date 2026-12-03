@@ -111,7 +111,26 @@ a { color: var(--primary); text-decoration: none; }
 .avatar {
   width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, #f59e0b, #ef4444);
   color: #fff; display: grid; place-items: center; font-size: 13px; font-weight: 700;
+  border: none; padding: 0; cursor: pointer; transition: box-shadow 0.15s, transform 0.15s;
 }
+.avatar:hover { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25); transform: translateY(-1px); }
+.admin-wrap { position: relative; }
+.admin-menu {
+  position: absolute; right: 0; top: calc(100% + 8px); z-index: 60;
+  min-width: 230px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow-lg); padding: 6px;
+}
+.admin-menu-head { font-size: 11px; color: var(--text-3); padding: 4px 10px 6px; }
+.admin-menu-item {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px;
+  color: var(--text); text-decoration: none; font-size: 13px;
+}
+.admin-menu-item:hover { background: var(--primary-soft); color: var(--primary); }
+.admin-menu-name { font-weight: 600; white-space: nowrap; }
+.admin-menu-desc { color: var(--text-2); font-size: 12px; flex: 1; white-space: nowrap; }
+.admin-menu-item:hover .admin-menu-desc { color: var(--primary); }
+.admin-menu-item svg { flex-shrink: 0; color: var(--text-3); }
+.admin-menu-item:hover svg { color: var(--primary); }
 .page { padding: 24px; max-width: 1280px; width: 100%; margin: 0 auto; }
 .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
 .page-head h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0.2px; }
