@@ -128,16 +128,12 @@ function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
 // 知识库列表来自后端真实数据（与知识库页同源），不再硬编码库名。
 // 考卷三种来源：内置封存卷 / 上传 JSON / 由测试文档自动出题。
 function NewTaskModal({ onClose }) {
-  const { conn, enqueueEval, evalTasks, categoryDatasets, datasetsLoading, loadDatasets, toast, genJob, startGenTestset } = useStore();
+  const { conn, enqueueEval, evalTasks, categoryDatasets, datasetsLoading, loadDatasets, toast, genJob } = useStore();
   const [picked, setPicked] = React.useState([]);      // 选中的库 id
   const [customs, setCustoms] = React.useState(() => loadCustomTestsets());
   const [choice, setChoice] = React.useState({});      // { [dsId]: 'builtin' | testsetId }
-  const [busy, setBusy] = React.useState('');          // 出题/上传中的库 id
+  const [busy, setBusy] = React.useState('');          // 上传考卷中的库 id
   const [err, setErr] = React.useState('');
-  const [genFor, setGenFor] = React.useState(null);    // 正在为哪个库出题（展开面板）
-  const [genText, setGenText] = React.useState('');
-  const [genCount, setGenCount] = React.useState(20);
-  const [genTypes, setGenTypes] = React.useState(['fact', 'paraphrase', 'reasoning']); // 勾选的题型
   const [preview, setPreview] = React.useState(null);  // { name, items } 考卷预览
   const [enhRewrite, setEnhRewrite] = React.useState(false); // P1-4 查询改写（默认关＝基线）
   const [enhWindow, setEnhWindow] = React.useState(0);       // P1-5 上下文扩窗（0=关）
@@ -170,20 +166,18 @@ function NewTaskModal({ onClose }) {
     return () => { alive = false; };
   }, [picked]); // eslint-disable-line
 
-  const toggleType = (k) => setGenTypes((p) => (p.includes(k) ? p.filter((x) => x !== k) : [...p, k]));
-
   React.useEffect(() => { if (conn.status === 'ok') loadDatasets(); }, [conn.status]); // eslint-disable-line
 
   const queuedCount = evalTasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
   // 与知识库页同一口径（隐藏 test-*/bank-* 历史实验库），保证所有选库处同步
   const list = Array.isArray(categoryDatasets) ? categoryDatasets : [];
 
-  // 某库可用的考卷：内置卷（同名）+ 绑定该库的自定义卷
+  // 某库可用的考卷：内置卷（同名）+ 绑定该库的自定义卷 + 上传出卷（unbound，任何库可选）
   const optionsFor = (ds) => {
     const opts = [];
     if (BUILTIN_CATS.includes(ds.name)) opts.push({ key: 'builtin', label: '内置封存卷', n: 20 });
-    customs.filter((c) => c.cat === ds.name).forEach((c) => {
-      opts.push({ key: c.id, label: c.name, n: c.items.length, source: c.source });
+    customs.filter((c) => c.cat === ds.name || c.unbound).forEach((c) => {
+      opts.push({ key: c.id, label: c.unbound ? `${c.name}（通用）` : c.name, n: c.items.length, source: c.source });
     });
     return opts;
   };
@@ -228,24 +222,6 @@ function NewTaskModal({ onClose }) {
       toast(`考卷已导入：${r.items.length} 题${r.skipped?.length ? `（跳过 ${r.skipped.length} 条不合格）` : ''}`);
     } catch (ex) {
       setErr(`导入失败：${ex.message}`);
-    } finally { setBusy(''); }
-  };
-
-  // ---- 自动出题：后台任务模式（服务端生成+落盘，刷新/切页不丢） ----
-  const doGenerate = async (ds, useSeed) => {
-    if (!genTypes.length) { setErr('请至少勾选一种题型'); return; }
-    setErr(''); setBusy(ds.id);
-    try {
-      const qtypes = ['fact', 'paraphrase', 'reasoning'].filter((k) => genTypes.includes(k));
-      await startGenTestset({
-        dsId: ds.id, dsName: ds.name,
-        count: Number(genCount) || 20, qtypes,
-        seedText: useSeed ? genText.trim() : '',
-      });
-      setGenFor(null); setGenText('');
-      toast('出题任务已在后台启动，可关闭本窗口或切换页面，完成后自动保存考卷');
-    } catch (ex) {
-      setErr(`出题失败：${ex.message}`);
     } finally { setBusy(''); }
   };
 
@@ -378,9 +354,6 @@ function NewTaskModal({ onClose }) {
                     <button className="btn btn-sm btn-ghost" onClick={() => onPickFile(ds)} disabled={working}>
                       <Icon name="upload" size={12} />上传考卷
                     </button>
-                    <button className="btn btn-sm btn-ghost" onClick={() => { setGenFor(genFor === ds.id ? null : ds.id); setErr(''); }} disabled={working}>
-                      <Icon name="bolt" size={12} />自动出题
-                    </button>
                     {sel && sel !== 'builtin' && (
                       <button
                         className="btn btn-sm btn-ghost"
@@ -399,40 +372,6 @@ function NewTaskModal({ onClose }) {
                     {working && <span className="muted" style={{ fontSize: 12 }}><Icon name="refresh" size={12} className="spin" />处理中…</span>}
                   </div>
 
-                  {genFor === ds.id && (
-                    <div style={{ padding: '0 14px 12px', borderTop: '1px dashed var(--border)', marginTop: 2, paddingTop: 10 }}>
-                      <p style={{ margin: '0 0 8px', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
-                        粘贴测试文档原文由回答模型出题；留空则直接用<b>该库已解析的文档</b>出题。
-                        题目答案均取自原文，生成后建议先抽查几道再跑分。
-                      </p>
-                      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
-                        <span style={{ fontSize: 12.5 }}>题型</span>
-                        {Object.entries(QTYPES).map(([k, m]) => (
-                          <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12.5, cursor: 'pointer' }} title={m.desc}>
-                            <input type="checkbox" checked={genTypes.includes(k)} onChange={() => toggleType(k)} style={{ accentColor: 'var(--primary)' }} />
-                            {m.label}
-                          </label>
-                        ))}
-                        <span className="muted" style={{ fontSize: 11.5 }}>题数按勾选均分</span>
-                      </div>
-                      <textarea
-                        value={genText}
-                        onChange={(e) => setGenText(e.target.value)}
-                        placeholder="可选：粘贴测试文档内容（留空＝用库内文档）"
-                        rows={4}
-                        style={{ width: '100%', fontSize: 12.5, padding: 8, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)', resize: 'vertical', fontFamily: 'inherit' }}
-                      />
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
-                        <span style={{ fontSize: 12.5 }}>出题总数</span>
-                        <input type="number" min={1} max={60} value={genCount} onChange={(e) => setGenCount(e.target.value)}
-                          style={{ width: 64, fontSize: 12.5, padding: '3px 6px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)' }} />
-                        <button className="btn btn-sm btn-primary" onClick={() => doGenerate(ds, !!genText.trim())} disabled={working || !genTypes.length || genJob?.status === 'running'}>
-                          {working ? '启动中…' : genJob?.status === 'running' ? '后台出题中…' : genText.trim() ? '用粘贴内容出题' : '用库内文档出题'}
-                        </button>
-                        <span className="muted" style={{ fontSize: 11.5 }}>后台生成，可关窗/切页/刷新，完成自动保存</span>
-                      </div>
-                    </div>
-                  )}
                 </div>
               );
             })}
@@ -1952,10 +1891,181 @@ function TaskCard({ task, active, onSelect, onDelete }) {
   );
 }
 
+// ---------- 出卷弹窗（2026-12-03 独立入口：给文档 → 出卷 → 导出，与跑分解耦） ----------
+// 两条路都读【源文件】出题（扫描件/图片自动 OCR），与知识库解析结果无关——
+// 入口从"新建跑分任务"里挪出来，就是为了消除"拿解析好的库出卷"的误解。
+const GEN_ACCEPT = '.pdf,.docx,.xlsx,.pptx,.md,.markdown,.html,.htm,.txt,.png,.jpg,.jpeg,.gif,.bmp,.webp,.tiff,.tif';
+
+function GenTestsetModal({ onClose }) {
+  const { conn, categoryDatasets, loadDatasets, toast, genJob, startGenTestset } = useStore();
+  const [mode, setMode] = React.useState('upload');   // upload | library
+  const [files, setFiles] = React.useState([]);        // 上传的文档 File 列表
+  const [dsId, setDsId] = React.useState('');          // 从库挑文档：选中的库
+  const [docs, setDocs] = React.useState([]);          // 该库文档列表
+  const [docsLoading, setDocsLoading] = React.useState(false);
+  const [pickedDocs, setPickedDocs] = React.useState([]); // 勾选的文档名（空=全部）
+  const [count, setCount] = React.useState(20);
+  const [types, setTypes] = React.useState(['fact', 'paraphrase', 'reasoning']);
+  const [err, setErr] = React.useState('');
+  const [starting, setStarting] = React.useState(false);
+  const fileRef = React.useRef(null);
+
+  React.useEffect(() => { if (conn.status === 'ok') loadDatasets(); }, [conn.status]); // eslint-disable-line
+  const list = Array.isArray(categoryDatasets) ? categoryDatasets : [];
+
+  // 选库后拉文档列表（供勾选；不勾=全库前10篇）
+  React.useEffect(() => {
+    if (!dsId) { setDocs([]); setPickedDocs([]); return; }
+    let alive = true;
+    setDocsLoading(true);
+    (async () => {
+      try {
+        const data = await api.listDocuments(dsId, 1, 100, '');
+        if (alive) setDocs(Array.isArray(data?.docs) ? data.docs : []);
+      } catch { if (alive) setDocs([]); }
+      finally { if (alive) setDocsLoading(false); }
+    })();
+    return () => { alive = false; };
+  }, [dsId]);
+
+  const onFiles = (e) => {
+    const fs = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!fs.length) return;
+    setErr('');
+    setFiles((prev) => {
+      const next = [...prev];
+      for (const f of fs) {
+        if (next.length >= 10) { setErr('单次最多 10 个文档'); break; }
+        if (!next.some((x) => x.name === f.name && x.size === f.size)) next.push(f);
+      }
+      return next;
+    });
+  };
+  const toggleType = (k) => setTypes((p) => (p.includes(k) ? p.filter((x) => x !== k) : [...p, k]));
+  const toggleDoc = (name) => setPickedDocs((p) => (p.includes(name) ? p.filter((x) => x !== name) : [...p, name]));
+
+  const start = async () => {
+    if (!types.length) { setErr('请至少勾选一种题型'); return; }
+    if (mode === 'upload' && !files.length) { setErr('请先选择要出题的文档'); return; }
+    if (mode === 'library' && !dsId) { setErr('请选择知识库'); return; }
+    setErr(''); setStarting(true);
+    try {
+      const qtypes = ['fact', 'paraphrase', 'reasoning'].filter((k) => types.includes(k));
+      if (mode === 'upload') {
+        // 上传出卷：卷名用第一个文件名（多文档加"等N篇"），不绑库
+        const label = files.length > 1 ? `${files[0].name} 等${files.length}篇` : files[0].name;
+        await startGenTestset({ dsId: '', dsName: label, count: Number(count) || 20, qtypes, files });
+      } else {
+        const ds = list.find((d) => d.id === dsId);
+        await startGenTestset({ dsId, dsName: ds?.name || '', count: Number(count) || 20, qtypes, docNames: pickedDocs });
+      }
+      toast('出题任务已在后台启动，可关窗/切页/刷新，完成后自动弹考卷预览（可导出 JSON）');
+      onClose();
+    } catch (ex) {
+      setErr(`出题失败：${ex.message}`);
+    } finally { setStarting(false); }
+  };
+
+  const running = genJob?.status === 'running';
+  return (
+    <Modal
+      title="出卷 · 给文档出考卷"
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn btn-primary" onClick={start} disabled={starting || running}>
+            <Icon name="bolt" size={13} />{starting ? '启动中…' : running ? '已有出题任务进行中' : '开始出卷'}
+          </button>
+        </>
+      }
+    >
+      <p style={{ margin: '0 0 10px', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
+        直接读<b>文档源文件</b>出题（扫描件/图片自动 OCR），与知识库解析结果无关。
+        每题带逐字质检 + 双盲复核（另一模型遮答案重答，一致才收，不合格自动重出）。
+        出完自动保存考卷，可导出 JSON。
+      </p>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+        <button className={`btn btn-sm ${mode === 'upload' ? 'btn-primary' : ''}`} onClick={() => { setMode('upload'); setErr(''); }}>
+          <Icon name="upload" size={12} />上传文档出卷
+        </button>
+        <button className={`btn btn-sm ${mode === 'library' ? 'btn-primary' : ''}`} onClick={() => { setMode('library'); setErr(''); }}>
+          <Icon name="book" size={12} />从已有库挑文档
+        </button>
+      </div>
+
+      {mode === 'upload' ? (
+        <div className="field">
+          <label>选择文档（支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片，最多 10 个）</label>
+          <input ref={fileRef} type="file" accept={GEN_ACCEPT} multiple style={{ display: 'none' }} onChange={onFiles} />
+          <button className="btn" onClick={() => fileRef.current?.click()}>
+            <Icon name="upload" size={13} />选择文件
+          </button>
+          {files.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+              {files.map((f, i) => (
+                <div key={`${f.name}_${i}`} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, border: '1px solid var(--border)', borderRadius: 8, padding: '6px 10px' }}>
+                  <Icon name="file" size={13} />
+                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+                  <span className="muted" style={{ fontSize: 11 }}>{(f.size / 1024).toFixed(0)} KB</span>
+                  <button className="btn btn-sm btn-ghost" onClick={() => setFiles((p) => p.filter((_, j) => j !== i))} title="移除">
+                    <Icon name="close" size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="field">
+          <label>选择知识库（出题仍读源文件，不用解析后的切片）</label>
+          <select className="input" value={dsId} onChange={(e) => { setDsId(e.target.value); setPickedDocs([]); }}>
+            <option value="">— 请选择 —</option>
+            {list.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+          {dsId && (
+            docsLoading ? <Loading text="加载文档列表…" /> : (
+              <div style={{ maxHeight: 180, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8, padding: 8, marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="muted" style={{ fontSize: 11.5 }}>不勾选＝全库前 10 篇；勾选则只出所选文档</span>
+                {docs.map((d) => (
+                  <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={pickedDocs.includes(d.name)} onChange={() => toggleDoc(d.name)} style={{ accentColor: 'var(--primary)' }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.name}</span>
+                  </label>
+                ))}
+              </div>
+            )
+          )}
+        </div>
+      )}
+
+      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', margin: '10px 0' }}>
+        <span style={{ fontSize: 12.5 }}>题型</span>
+        {Object.entries(QTYPES).map(([k, m]) => (
+          <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12.5, cursor: 'pointer' }} title={m.desc}>
+            <input type="checkbox" checked={types.includes(k)} onChange={() => toggleType(k)} style={{ accentColor: 'var(--primary)' }} />
+            {m.label}
+          </label>
+        ))}
+        <span className="muted" style={{ fontSize: 11.5 }}>题数按勾选均分</span>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span style={{ fontSize: 12.5 }}>出题总数</span>
+        <input type="number" min={1} max={60} value={count} onChange={(e) => setCount(e.target.value)}
+          style={{ width: 64, fontSize: 12.5, padding: '3px 6px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg)' }} />
+        <span className="muted" style={{ fontSize: 11.5 }}>上限 60</span>
+      </div>
+      {err && <p style={{ color: 'var(--error)', fontSize: 12.5, margin: '10px 0 0' }}>{err}</p>}
+    </Modal>
+  );
+}
+
 // ---------- 页面 ----------
 export default function EvalPage() {
   const { categoryDatasets, evalTasks, deleteEvalTask, genJob, dismissGenJob, cancelGenJob } = useStore();
   const [newOpen, setNewOpen] = React.useState(false);
+  const [genOpen, setGenOpen] = React.useState(false);   // 独立出卷弹窗
   const [selectedId, setSelectedId] = React.useState(null);
   const [confirmDel, setConfirmDel] = React.useState(null);
   const [genPreview, setGenPreview] = React.useState(null);
@@ -1987,6 +2097,9 @@ export default function EvalPage() {
           <div className="sub">用数据证明检索质量 · 多任务串行跑分 · 结果永久保存</div>
         </div>
         <div className="actions">
+          <button className="btn" onClick={() => setGenOpen(true)} title="上传文档或从库挑文档出考卷（读源文件，与解析结果无关），出完可导出 JSON">
+            <Icon name="bolt" size={15} />出卷
+          </button>
           <button className="btn btn-primary" onClick={() => setNewOpen(true)}>
             <Icon name="play" size={15} />新建跑分任务
           </button>
@@ -2083,6 +2196,7 @@ export default function EvalPage() {
       </div>
 
       {newOpen && <NewTaskModal onClose={() => setNewOpen(false)} />}
+      {genOpen && <GenTestsetModal onClose={() => setGenOpen(false)} />}
       {genPreview && (
         <TestsetPreviewModal name={genPreview.name} items={genPreview.items} testsetId={genPreview.id} onClose={() => setGenPreview(null)} />
       )}

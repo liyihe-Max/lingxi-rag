@@ -99,7 +99,11 @@
 
 回归测试：`node frontend/scripts/parse_metrics.mjs`（语料自包含合成，不含版权原文）。
 
-### 考卷可信：独立取样 + 双盲复核（可选，需百炼 API Key）
+### 考卷可信：独立出卷 + 独立取样 + 双盲复核（可选，需百炼 API Key）
+评测页顶栏有独立的**「出卷」**入口：上传文档（PDF / DOCX / XLSX / PPTX / Markdown /
+HTML / TXT / 图片，单次最多 10 个）或从已有库挑文档，直接读**源文件**出考卷，
+与跑分解耦——避免"拿解析好的知识库切片出卷"的误解。上传出的卷不绑库，任何库跑分时都可选。
+
 体检的前提是**考卷本身可信**。两处源头治理：
 
 1. **出卷取样源独立于被测库切片**：出题素材直接提取源文件（与体检的源文件裁判同一套提取器），
@@ -177,7 +181,9 @@ python rerank_server.py --port 8402
 cd backend
 cp .env.example .env
 # 编辑 .env，填入 RAGFLOW_BASE 与 RAGFLOW_API_KEY
-pip install fastapi uvicorn httpx python-dotenv
+pip install fastapi uvicorn httpx python-dotenv python-multipart
+# 文档提取与出卷所需（上传出卷 / 独立取样 / 扫描件 OCR）
+pip install pdfplumber pymupdf openpyxl python-pptx python-docx beautifulsoup4 "markitdown[all]"
 python -m uvicorn app:app --host 0.0.0.0 --port 8400
 ```
 

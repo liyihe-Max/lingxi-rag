@@ -899,6 +899,8 @@ export function StoreProvider({ children }) {
     const saved = saveCustomTestset({
       name: `${j.dsName}·${typeTag}卷 ${new Date().toLocaleDateString('zh-CN')}`,
       cat: j.dsName, source: 'generated', items: norm.items,
+      // 上传出卷没有绑定库（dsId 空）：标记 unbound，跑分时任何库都可选这份卷
+      unbound: !j.dsId,
     });
     setGenJob(null); persistGenJob(null);
     const detail = (qtypes.length ? qtypes : ['fact']).map((k) => `${QTYPES[k]?.short || k} ${stats[k] || 0}`).join(' / ');
@@ -949,16 +951,23 @@ export function StoreProvider({ children }) {
   }, [finalizeGenJob, persistGenJob, toast]);
 
   // 发起出题：POST 拿 job_id → 存 localStorage → 开始轮询
-  const startGenTestset = useCallback(async ({ dsId, dsName, count, qtypes, seedText }) => {
+  // files 非空走上传出卷（不建知识库，源文件直接出题）；否则从库挑文档（读源文件）
+  const startGenTestset = useCallback(async ({ dsId, dsName, count, qtypes, seedText, files, docNames }) => {
     if (genJobRef.current?.status === 'running') {
       toast('已有出题任务在进行中，请等它完成', 'error');
       return null;
     }
-    const body = { dataset_id: dsId, count, qtypes, category: dsName };
-    if (seedText) body.seed_text = seedText;
-    const r = await api.genTestset(body);
+    let r;
+    if (files?.length) {
+      r = await api.genTestsetUpload(files, { count, qtypes, category: dsName });
+    } else {
+      const body = { dataset_id: dsId, count, qtypes, category: dsName };
+      if (seedText) body.seed_text = seedText;
+      if (docNames?.length) body.doc_names = docNames;
+      r = await api.genTestset(body);
+    }
     if (!r?.job_id) throw new Error(r?.error || '发起出题失败');
-    const j = { jobId: r.job_id, dsId, dsName, status: 'running', qtypes, doneTypes: [], count: 0, error: null, startedAt: Date.now() };
+    const j = { jobId: r.job_id, dsId: dsId || '', dsName, status: 'running', qtypes, doneTypes: [], count: 0, error: null, startedAt: Date.now() };
     setGenJob(j); persistGenJob(j);
     setTimeout(() => { pollGenJob(); }, 100);
     return j;

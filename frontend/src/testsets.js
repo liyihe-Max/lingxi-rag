@@ -58,6 +58,8 @@ export function saveCustomTestset(entry) {
     items: entry.items,
     createdAt: entry.createdAt || Date.now(),
   };
+  // 上传文档出卷（2026-12-03）：不绑知识库，跑分时再挑库（文档入哪个库就用哪个库跑）
+  if (entry.unbound) item.unbound = true;
   const next = [item, ...list.filter((x) => x.id !== item.id)];
   persist(next);
   return item;

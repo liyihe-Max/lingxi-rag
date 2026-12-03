@@ -127,6 +127,15 @@ export const listModels = () => request('/api/v1/models', { timeout: 15000 });
 // 前端用 genTestsetStatus 轮询进度，刷新/切页后凭 job_id 恢复，不丢已生成题目。
 export const genTestset = (body) =>
   request('/rag/gen-testset', { method: 'POST', body, timeout: 20000 });
+// 上传文档出卷（八格式：PDF/DOCX/XLSX/PPTX/Markdown/HTML/TXT/图片），不建知识库
+export const genTestsetUpload = (files, { count, qtypes, category }) => {
+  const fd = new FormData();
+  files.forEach((f) => fd.append('files', f));
+  fd.append('count', String(count || 20));
+  fd.append('qtypes', JSON.stringify(qtypes || ['fact']));
+  if (category) fd.append('category', category);
+  return request('/rag/gen-testset-upload', { method: 'POST', formData: fd, timeout: 120000 });
+};
 export const genTestsetStatus = (jobId) =>
   request(`/rag/gen-testset-status?job_id=${encodeURIComponent(jobId)}`, { timeout: 10000 });
 export const genTestsetCancel = (jobId) =>

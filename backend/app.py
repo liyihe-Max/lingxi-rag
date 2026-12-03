@@ -663,6 +663,81 @@ async def gen_testset(request: Request):
     return {"ok": True, "job_id": job_id}
 
 
+# ---- 上传文档出卷（2026-12-03，用户拍板：出卷独立于跑分，传文档→出卷→导出）----
+# 八格式基准（用户长期约定）：PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片。
+# 文件存 gen_jobs/uploads/<job_id>/，后台任务直接读源文件提取（扫描件/图片走 OCR），
+# 与"从库挑文档"共用同一套出题+双盲复核+重出流程。不建知识库、不碰 RAGFlow。
+_GEN_UPLOAD_EXTS = {
+    ".pdf", ".docx", ".xlsx", ".pptx", ".md", ".markdown",
+    ".html", ".htm", ".txt",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff", ".tif",
+}
+
+@app.post("/rag/gen-testset-upload")
+async def gen_testset_upload(request: Request):
+    """multipart 上传文档出卷：files=八格式文件（1~10 个），count/qtypes/category 表单字段。
+    立即返回 job_id，进度走 /rag/gen-testset-status（与库出卷同一套）。"""
+    if not str(CFG["api_key"]).strip():
+        return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
+    try:
+        form = await request.form()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求必须是 multipart 表单"}, status_code=400)
+    files = [f for f in form.getlist("files") if getattr(f, "filename", None)]
+    if not files:
+        return JSONResponse({"ok": False, "error": "没有收到文件"}, status_code=400)
+    if len(files) > 10:
+        return JSONResponse({"ok": False, "error": "单次最多 10 个文档"}, status_code=400)
+    bad = [f.filename for f in files
+           if os.path.splitext(f.filename)[1].lower() not in _GEN_UPLOAD_EXTS]
+    if bad:
+        return JSONResponse({"ok": False, "error":
+            "不支持的格式：" + "、".join(bad) + "（支持 PDF/DOCX/XLSX/PPTX/Markdown/HTML/TXT/图片）"},
+            status_code=415)
+    try:
+        count = max(1, min(60, int(form.get("count") or 20)))
+    except Exception:
+        count = 20
+    try:
+        qtypes_in = json.loads(form.get("qtypes") or '["fact"]')
+    except Exception:
+        qtypes_in = ["fact"]
+    qtypes = [str(x) for x in qtypes_in if str(x) in _QTYPE_PROMPTS] or ["fact"]
+
+    job_id = f"gen_{uuid.uuid4().hex[:12]}"
+    up_dir = os.path.join(GEN_JOBS_DIR, "uploads", job_id)
+    os.makedirs(up_dir, exist_ok=True)
+    saved = []
+    for i, f in enumerate(files):
+        data = await f.read()
+        if len(data) > 30 * 1024 * 1024:
+            return JSONResponse({"ok": False, "error": f"{f.filename} 超过 30MB 上限"}, status_code=413)
+        # 文件名只留基名（防路径穿越），重名加序号
+        name = os.path.basename(f.filename) or f"文档{i + 1}"
+        p = os.path.join(up_dir, name)
+        k = 1
+        while os.path.exists(p):
+            stem, ext = os.path.splitext(name)
+            p = os.path.join(up_dir, f"{stem}_{k}{ext}"); k += 1
+        with open(p, "wb") as fp:
+            fp.write(data)
+        saved.append(p)
+
+    job = {
+        "id": job_id, "status": "running", "createdAt": time.time(),
+        "datasetId": "", "category": str(form.get("category") or "上传文档"),
+        "qtypes": qtypes, "doneTypes": [], "items": [], "errors": [],
+        "error": None, "finishedAt": None,
+        "source": "upload", "uploadNames": [os.path.basename(p) for p in saved],
+    }
+    _GEN_JOBS[job_id] = job
+    _save_job(job)
+    body = {"count": count, "qtypes": qtypes, "category": job["category"],
+            "upload_files": saved}
+    asyncio.get_event_loop().create_task(_run_gen_job(job_id, body))
+    return {"ok": True, "job_id": job_id}
+
+
 @app.post("/rag/gen-testset-cancel")
 async def gen_testset_cancel(request: Request):
     """取消出题任务并清空记录：标记 cancelled、丢弃已生成题目、删除落盘文件。
@@ -711,8 +786,9 @@ async def _gen_testset_core(body: dict, job: dict):
     每完成一个题型即更新 job 并落盘，供前端增量展示。返回 (items, errors)。"""
     ds_id = str(body.get("dataset_id") or "").strip()
     seed = str(body.get("seed_text") or "").strip()
-    if not ds_id and not seed:
-        return JSONResponse({"ok": False, "error": "缺少 dataset_id 或 seed_text"}, status_code=400)
+    upload_files = [str(x) for x in (body.get("upload_files") or []) if str(x).strip()]
+    if not ds_id and not seed and not upload_files:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id / seed_text / upload_files"}, status_code=400)
     try:
         count = max(1, min(60, int(body.get("count") or 20)))
     except Exception:
@@ -735,9 +811,41 @@ async def _gen_testset_core(body: dict, job: dict):
 
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
-    # 1) 取原文：优先用户粘贴的文本，否则从库里检索切片
+    # 1) 取原文：上传文件 > 用户粘贴文本 > 库内文档源文件（三条路都不喂切片）
     passages = []
-    try:
+    need_reason = "reasoning" in qtypes
+    per_chars = 12000 if need_reason else 4000
+    if upload_files:
+        # 上传出卷：直接读落盘源文件，不建知识库、不碰 RAGFlow
+        skipped = []
+        for p in upload_files[:10]:
+            name = os.path.basename(p)
+            try:
+                with open(p, "rb") as fp:
+                    data = fp.read()
+                out = _extract_text(data, name)
+            except ValueError as ve:
+                skipped.append(f"{name}（{ve}）"); continue
+            except Exception as ex:
+                skipped.append(f"{name}（源文件提取失败: {ex}）"); continue
+            text = out.get("text") or ""
+            if not text.strip() and (out.get("scanned") or out.get("image")):
+                try:
+                    text = await _ocr_source_text(data, name)
+                except Exception as ex:
+                    skipped.append(f"{name}（扫描件/图片 OCR 失败: {ex}）"); continue
+            if text.strip():
+                passages.append({"doc": name, "text": text[:per_chars]})
+            else:
+                skipped.append(f"{name}（源文件无文字内容）")
+        if skipped:
+            job["errors"] = list(job.get("errors") or []) + [
+                "以下文档未参与出题：" + "；".join(skipped)]
+            _save_job(job)
+        if not passages:
+            raise RuntimeError("上传的文档都没能读出文字内容")
+    else:
+      try:
         async with _client(base) as c:
             if seed:
                 passages.append({"doc": "用户提供的测试文档", "text": seed[:12000]})
@@ -759,8 +867,6 @@ async def _gen_testset_core(body: dict, job: dict):
                 # 参照 ragas generate_with_langchain_docs（自己读原始文档）口径。
                 # 源文件提取失败/扫描件无 OCR 时【显式报错跳过】，不悄悄退回切片。
                 # 含推理题时每篇取更多字（12000），保证单文档内多处信息可被综合。
-                need_reason = "reasoning" in qtypes
-                per_chars = 12000 if need_reason else 4000
                 skipped_docs = []
                 for d in docs[:10]:
                     name = d.get("name") or "未命名文档"
@@ -793,7 +899,7 @@ async def _gen_testset_core(body: dict, job: dict):
                     job["errors"] = list(job.get("errors") or []) + [
                         "以下文档未参与出题（取样源=源文件，不退回库切片）：" + "；".join(skipped_docs)]
                     _save_job(job)
-    except Exception as ex:
+      except Exception as ex:
         raise RuntimeError(f"读取文档失败: {ex}")
 
     if not passages:
