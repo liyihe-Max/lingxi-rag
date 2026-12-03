@@ -141,6 +141,9 @@ a { color: var(--primary); text-decoration: none; }
 .btn-ghost { border-color: transparent; background: transparent; color: var(--text-2); }
 .btn-ghost:hover { background: var(--surface); color: var(--text); border-color: transparent; }
 .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+/* 选中态页签/过滤按钮（P1-7 报障修复）：btn-primary 会被 .btn:hover 的同权重规则盖掉，
+   鼠标一悬停蓝底就变白。这里用双类选择器提高权重，选中态悬停也保持蓝底白字。 */
+.btn.btn-primary:hover { background: linear-gradient(180deg, #2563eb, #1d4ed8); border-color: var(--primary-dark); color: #fff; }
 .btn-icon { padding: 6px; border-radius: 8px; }
 .btn-link { border: none; background: none; color: var(--primary); cursor: pointer; font-size: 13px; padding: 2px 4px; font-weight: 500; }
 .btn-link:hover { text-decoration: underline; }

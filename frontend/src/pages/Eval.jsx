@@ -2,7 +2,7 @@ import React from 'react';
 import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
 import { BENCHMARK_RUNS, displayName, catInfo, fmtTs, suggestParser, parserLabel, PARSERS, buildParserConfig, chunkerConfig, docStatus } from '../lib.js';
-import { Modal, Banner, Confirm, Loading, Toggle, useClickOutside } from '../ui.jsx';
+import { Modal, Banner, Confirm, Loading, Toggle, Field, useClickOutside } from '../ui.jsx';
 import * as api from '../api.js';
 import {
   BUILTIN_CATS, loadCustomTestsets, saveCustomTestset,
