@@ -1908,6 +1908,7 @@ function GenTestsetModal({ onClose }) {
   const [types, setTypes] = React.useState(['fact', 'paraphrase', 'reasoning']);
   const [err, setErr] = React.useState('');
   const [starting, setStarting] = React.useState(false);
+  const [drag, setDrag] = React.useState(false);       // 拖拽悬停高亮
   const fileRef = React.useRef(null);
 
   React.useEffect(() => { if (conn.status === 'ok') loadDatasets(); }, [conn.status]); // eslint-disable-line
@@ -1928,20 +1929,25 @@ function GenTestsetModal({ onClose }) {
     return () => { alive = false; };
   }, [dsId]);
 
-  const onFiles = (e) => {
-    const fs = Array.from(e.target.files || []);
-    e.target.value = '';
+  // 统一收文件：点选与拖拽共用。拖拽绕过 accept 属性，这里按八格式白名单再过滤一道
+  const GEN_EXTS = GEN_ACCEPT.split(',');
+  const addFiles = (list) => {
+    const fs = Array.from(list || []);
     if (!fs.length) return;
-    setErr('');
+    const bad = fs.filter((f) => !GEN_EXTS.some((ext) => f.name.toLowerCase().endsWith(ext)));
+    const good = fs.filter((f) => GEN_EXTS.some((ext) => f.name.toLowerCase().endsWith(ext)));
+    setErr(bad.length ? `已跳过不支持的文件：${bad.map((f) => f.name).join('、')}（支持 PDF/DOCX/XLSX/PPTX/Markdown/HTML/TXT/图片）` : '');
+    if (!good.length) return;
     setFiles((prev) => {
       const next = [...prev];
-      for (const f of fs) {
+      for (const f of good) {
         if (next.length >= 10) { setErr('单次最多 10 个文档'); break; }
         if (!next.some((x) => x.name === f.name && x.size === f.size)) next.push(f);
       }
       return next;
     });
   };
+  const onFiles = (e) => { addFiles(e.target.files); e.target.value = ''; };
   const toggleType = (k) => setTypes((p) => (p.includes(k) ? p.filter((x) => x !== k) : [...p, k]));
   const toggleDoc = (name) => setPickedDocs((p) => (p.includes(name) ? p.filter((x) => x !== name) : [...p, name]));
 
@@ -1999,9 +2005,21 @@ function GenTestsetModal({ onClose }) {
         <div className="field">
           <label>选择文档（支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片，最多 10 个）</label>
           <input ref={fileRef} type="file" accept={GEN_ACCEPT} multiple style={{ display: 'none' }} onChange={onFiles} />
-          <button className="btn" onClick={() => fileRef.current?.click()}>
-            <Icon name="upload" size={13} />选择文件
-          </button>
+          <div
+            className={`dropzone${drag ? ' drag' : ''}`}
+            role="button"
+            tabIndex={0}
+            aria-label="上传文档出卷"
+            onClick={() => fileRef.current?.click()}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current?.click(); }}
+            onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+            onDragLeave={() => setDrag(false)}
+            onDrop={(e) => { e.preventDefault(); setDrag(false); addFiles(e.dataTransfer.files); }}
+          >
+            <div className="dz-icon"><Icon name="upload" size={22} /></div>
+            <b>拖拽文件到此处，或点击选择文件</b>
+            <p>直接读源文件出题，扫描件/图片自动 OCR · 单次最多 10 个</p>
+          </div>
           {files.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
               {files.map((f, i) => (
