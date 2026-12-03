@@ -1162,7 +1162,14 @@ async def _gen_testset_core(body: dict, job: dict):
                 # 源文件提取失败/扫描件无 OCR 时【显式报错跳过】，不悄悄退回切片。
                 # 含推理题时每篇取更多字（12000），保证单文档内多处信息可被综合。
                 skipped_docs = []
-                for d in docs[:10]:
+                # 2026-12-03：勾选了文档就全部出题（上限 30 防超时），不再截 10 篇；
+                # 未勾选仍默认全库前 10 篇。用户库有 30 份文档，截 10 会漏掉后 20 份。
+                take = docs[:30] if doc_names else docs[:10]
+                if doc_names and len(docs) > 30:
+                    job["errors"] = list(job.get("errors") or []) + [
+                        f"勾选了 {len(docs)} 篇，单次出题上限 30 篇，超出部分未参与"]
+                    _save_job(job)
+                for d in take:
                     name = d.get("name") or "未命名文档"
                     try:
                         r = await c.get(f"/api/v1/datasets/{ds_id}/documents/{d['id']}",
@@ -1573,7 +1580,7 @@ def _extract_text(data: bytes, filename: str) -> dict:
     raise ValueError(f"暂不支持「{ext or '未知'}」格式的源文件提取，请手动下载核对")
 
 @app.get("/rag/doc-text")
-async def doc_text(dataset_id: str = "", document_id: str = "", filename: str = "", locate: str = ""):
+async def doc_text(request: Request, dataset_id: str = "", document_id: str = "", filename: str = "", locate: str = ""):
     """下载源文件并提取纯文本（按后缀自动分发提取器）。
     返回 {ok, text, chars, scanned?, image?, cached, locate?}。
     filename 可选：不传则从下载响应头/文档列表推断后缀。
@@ -1905,7 +1912,7 @@ def _locate_md_txt(data: bytes, ev: str, is_md: bool):
     return {"ok": False, "error": "各行均未找到该原文"}
 
 @app.get("/rag/doc-locate")
-async def doc_locate(dataset_id: str = "", document_id: str = "", filename: str = "", q: str = ""):
+async def doc_locate(request: Request, dataset_id: str = "", document_id: str = "", filename: str = "", q: str = ""):
     """定位解析丢失的原文在源文件中的位置，返回小窗口 + 溯源路径。
     q=依据原文（evidence）。格式分发见上方各 _locate_*。"""
     err = AUTH.guard_doc_query(request.state.user, dataset_id.strip())

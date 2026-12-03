@@ -2082,7 +2082,16 @@ function GenTestsetModal({ onClose }) {
           {dsId && (
             docsLoading ? <Loading text="加载文档列表…" /> : (
               <div style={{ maxHeight: 180, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8, padding: 8, marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span className="muted" style={{ fontSize: 11.5 }}>不勾选＝全库前 10 篇；勾选则只出所选文档</span>
+                <span className="muted" style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                  不勾选＝全库前 10 篇；勾选则只出所选文档（上限 30 篇）
+                  {docs.length > 0 && (
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      style={{ padding: '1px 8px', fontSize: 11 }}
+                      onClick={() => setPickedDocs(pickedDocs.length === docs.length ? [] : docs.map((d) => d.name))}
+                    >{pickedDocs.length === docs.length ? '取消全选' : `全选 ${docs.length} 篇`}</button>
+                  )}
+                </span>
                 {docs.map((d) => (
                   <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
                     <input type="checkbox" checked={pickedDocs.includes(d.name)} onChange={() => toggleDoc(d.name)} style={{ accentColor: 'var(--primary)' }} />
