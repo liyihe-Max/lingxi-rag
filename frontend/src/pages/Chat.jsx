@@ -3,6 +3,7 @@ import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
 import { catInfo, displayName, refPage, CHAT_DEFAULTS } from '../lib.js';
 import { Modal, Confirm, Field, Markdown, Loading, Toggle } from '../ui.jsx';
+import { FB_REASONS, saveFeedback, removeFeedback, getFeedbackByMsg, fbReasonLabel } from '../feedback.js';
 
 const SUGGESTIONS = [
   '劳动合同期限一年以上不满三年的，试用期最长多久？',
@@ -121,9 +122,77 @@ function SessionSettings({ session, onClose }) {
   );
 }
 
-function AiMessage({ msg, onCite, onRetry }) {
+// P1-7 👎 原因选择弹窗：必选原因才算反馈成立；存完整现场供"真实错题"转考卷
+function DownReasonModal({ msg, question, sessionLabel, onClose, onSaved }) {
+  const [reason, setReason] = useState('');
+  const [note, setNote] = useState('');
+  const submit = () => {
+    if (!reason) return;
+    const refs = msg.refs || [];
+    const saved = saveFeedback({
+      msgId: msg.id, rating: 'down', reason, note: note.trim() || undefined,
+      question: question || '', answer: msg.content || '',
+      notFound: !!msg.notFound,
+      refs: refs.slice(0, 5).map((r) => ({
+        document_name: r.document_name || r.document_keyword || '',
+        content: String(r.content || '').slice(0, 600),
+      })),
+      sessionName: sessionLabel || '', enhUsed: msg.enhUsed || null, msgTs: msg.ts || Date.now(),
+    });
+    if (saved) onSaved(saved);
+    onClose();
+  };
+  return (
+    <Modal
+      title="这条回答哪里不对？"
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn btn-primary" disabled={!reason} onClick={submit}>
+            <Icon name="thumbdown" size={13} />记下这条错题
+          </button>
+        </>
+      }
+    >
+      <p style={{ margin: '0 0 10px', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
+        问题、回答与引用切片会一起存到本机，稍后可在<b>质量评测 → 真实错题</b>里补上正确答案、一键转成考卷，让跑分持续贴近实战。
+      </p>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 }}>
+        {FB_REASONS.map((r) => (
+          <label key={r.key} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', border: `1px solid ${reason === r.key ? 'var(--primary-border)' : 'var(--border)'}`, background: reason === r.key ? 'var(--primary-soft)' : 'var(--bg)', borderRadius: 10, cursor: 'pointer', fontSize: 13 }}>
+            <input type="radio" name="fb-reason" className="checkbox" checked={reason === r.key} onChange={() => setReason(r.key)} />
+            <span style={{ fontWeight: 600 }}>{r.label}</span>
+          </label>
+        ))}
+      </div>
+      <Field label="补充说明（可选）" hint="比如正确答案应该是什么、原文在哪个文档——转考卷时能少打字">
+        <textarea className="input" rows={2} value={note} maxLength={300} onChange={(e) => setNote(e.target.value)} placeholder="正确答案应该是…" />
+      </Field>
+    </Modal>
+  );
+}
+
+function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
   const [panelOpen, setPanelOpen] = useState(false);
+  // P1-7 反馈：挂载时读 localStorage 恢复（刷新后按钮状态不丢）
+  const [fb, setFb] = useState(() => getFeedbackByMsg(msg.id));
+  const [downOpen, setDownOpen] = useState(false);
+  const { toast } = useStore();
   const refs = msg.refs || [];
+  const canFeedback = !msg.streaming && !msg.error && (msg.content || msg.notFound);
+  const thumbUp = () => {
+    if (fb?.rating === 'up') { removeFeedback(msg.id); setFb(null); return; }
+    const saved = saveFeedback({
+      msgId: msg.id, rating: 'up', question: question || '', answer: msg.content || '',
+      sessionName: sessionLabel || '', enhUsed: msg.enhUsed || null, msgTs: msg.ts || Date.now(),
+    });
+    if (saved) { setFb(saved); toast('已记录 👍，感谢反馈'); }
+  };
+  const thumbDown = () => {
+    if (fb?.rating === 'down') { removeFeedback(msg.id); setFb(null); toast('已撤销这条错题反馈'); return; }
+    setDownOpen(true);
+  };
   return (
     <div className="msg ai">
       <div className="msg-avatar"><Icon name="logo" size={16} /></div>
@@ -170,7 +239,31 @@ function AiMessage({ msg, onCite, onRetry }) {
               )}
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
+              {canFeedback && (
+                <span className="fb-btns">
+                  <button
+                    className={`fb-btn${fb?.rating === 'up' ? ' on-up' : ''}`}
+                    onClick={thumbUp}
+                    title={fb?.rating === 'up' ? '点击撤销 👍' : '回答有帮助'}
+                    aria-label="回答有帮助"
+                  ><Icon name="thumbup" size={13} /></button>
+                  <button
+                    className={`fb-btn${fb?.rating === 'down' ? ' on-down' : ''}`}
+                    onClick={thumbDown}
+                    title={fb?.rating === 'down' ? `已记为错题（${fbReasonLabel(fb.reason)}），点击撤销` : '回答有问题，记为真实错题'}
+                    aria-label="回答有问题"
+                  ><Icon name="thumbdown" size={13} /></button>
+                  {fb?.rating === 'down' && <span className="badge badge-red">已记错题 · {fbReasonLabel(fb.reason)}</span>}
+                </span>
+              )}
             </div>
+          )}
+          {downOpen && (
+            <DownReasonModal
+              msg={msg} question={question} sessionLabel={sessionLabel}
+              onClose={() => setDownOpen(false)}
+              onSaved={(saved) => { setFb(saved); toast('已记为真实错题，可在质量评测页转考卷'); }}
+            />
           )}
           {!msg.streaming && !msg.error && msg.enhMeta && (
             <div className="msg-enh-detail">
@@ -350,7 +443,7 @@ export default function ChatPage() {
             </div>
           ) : (
             <div className="chat-inner">
-              {list.map((m) =>
+              {list.map((m, i) =>
                 m.role === 'user' ? (
                   <div key={m.id} className="msg user">
                     <div className="msg-avatar">我</div>
@@ -360,6 +453,8 @@ export default function ChatPage() {
                   <AiMessage
                     key={m.id}
                     msg={m}
+                    question={m.retryQuestion || (list[i - 1]?.role === 'user' ? list[i - 1].content : '')}
+                    sessionLabel={sessionLabel}
                     onCite={(ref, idx) => setCite({ ref, idx })}
                     onRetry={() => retryMessage(session.id, m.id)}
                   />

@@ -33,6 +33,8 @@ const paths = {
   clock: <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 5h-2v6l4.7 2.8 1-1.7-3.7-2.2V7z" />,
   copy: <path d="M8 2h12v14h-2V4H8V2zM4 6h12v16H4V6zm2 2v12h8V8H6z" />,
   eye: <path d="M12 5c5 0 9 4.5 10 7-1 2.5-5 7-10 7S3 14.5 2 12c1-2.5 5-7 10-7zm0 2a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0 2.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5z" />,
+  thumbup: <path d="M2 10h4v11H2V10zm6 11h9.3a2 2 0 0 0 2-1.6l1.6-7A2 2 0 0 0 18.9 10H14l.9-4.4A1.8 1.8 0 0 0 13.1 3.5c-.6 0-1.1.3-1.4.9L8 10.5V21z" />,
+  thumbdown: <path d="M22 14h-4V3h4v11zm-6-11H6.7a2 2 0 0 0-2 1.6l-1.6 7A2 2 0 0 0 5.1 14H10l-.9 4.4a1.8 1.8 0 0 0 1.8 2.1c.6 0 1.1-.3 1.4-.9l3.7-6.1V3z" />,
 };
 
 export default function Icon({ name, size = 18, className = '', style }) {

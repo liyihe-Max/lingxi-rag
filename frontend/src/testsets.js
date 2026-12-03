@@ -129,6 +129,15 @@ export function normalizeTestset(arr, fallbackCat = '') {
       const oq = String(it.original_question).trim();
       if (oq) row.original_question = oq;
     }
+    // P1-7 真实错题溯源：踩的原因/补充/当时的坏回答，随卷保存供 badcase 归因
+    if (it.badcase && typeof it.badcase === 'object') {
+      row.badcase = {
+        reason: String(it.badcase.reason || ''),
+        note: String(it.badcase.note || ''),
+        badAnswer: String(it.badcase.badAnswer || ''),
+        at: it.badcase.at || null,
+      };
+    }
     items.push(row);
   });
   if (!items.length) return { ok: false, error: '没有一道题包含 question 与 expected_answer' };

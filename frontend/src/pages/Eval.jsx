@@ -13,6 +13,8 @@ import {
 backfillTsNames();
 // 解析质量四指标（照 OmniDocBench 口径拆分：字覆盖 / 编辑距离 / 阅读顺序 / 表格结构）
 import { normText, parseMetrics, classify as classifyParse, looksLikeTable, TH as PM_TH } from '../parseMetrics.js';
+// P1-7 问答反馈闭环：真实错题列表 + 一键转考卷
+import { loadFeedback, removeFeedback, markConverted, feedbackStats, fbReasonLabel } from '../feedback.js';
 
 const pct = (v) => (v == null ? '—' : `${Math.round(v * 100)}%`);
 
@@ -124,6 +126,9 @@ function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
                 {it.evidence_verified === false && (
                   <span className="badge badge-amber" title={`evidence 未能逐字命中出题素材（命中率 ${Math.round((it.evidence_hit_ratio || 0) * 100)}%），建议人工核对`}>依据待核</span>
                 )}
+                {it.badcase && (
+                  <span className="badge badge-red" title={`真实使用踩过的题（${fbReasonLabel(it.badcase.reason)}）${it.badcase.note ? `；补充：${it.badcase.note}` : ''}`}>真实错题</span>
+                )}
                 {it.target_doc && <span className="muted" style={{ fontSize: 11.5, marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '50%' }}>{it.target_doc}</span>}
               </div>
               <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.6 }}>{it.question}</div>
@@ -139,6 +144,11 @@ function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
               {it.evidence && (
                 <div style={{ fontSize: 12, color: 'var(--text-3)', lineHeight: 1.7, marginTop: 4, borderLeft: '3px solid var(--border)', paddingLeft: 8 }}>
                   原文依据：{it.evidence}
+                </div>
+              )}
+              {it.badcase?.badAnswer && (
+                <div style={{ fontSize: 12, color: '#991b1b', lineHeight: 1.7, marginTop: 4, borderLeft: '3px solid #fecaca', paddingLeft: 8 }}>
+                  当时被踩的回答：{it.badcase.badAnswer}
                 </div>
               )}
             </div>
@@ -2106,6 +2116,137 @@ function GenTestsetModal({ onClose }) {
   );
 }
 
+// ---------- P1-7 真实错题：Chat 👎 反馈 → 补正确答案 → 一键转考卷 ----------
+// 离线考卷测不到真实使用的坏答案；这里把踩过的题收进考卷，让验收持续贴近实战。
+function RealBadCases() {
+  const { toast } = useStore();
+  const [list, setList] = React.useState(() => loadFeedback());
+  const [checked, setChecked] = React.useState(() => new Set());
+  const [answers, setAnswers] = React.useState({});   // msgId -> 用户补的正确答案
+  const [openId, setOpenId] = React.useState(null);   // 展开看现场（被踩回答+引用）
+  const [converting, setConverting] = React.useState(false);
+  const [showDone, setShowDone] = React.useState(false);
+  const refresh = () => setList(loadFeedback());
+
+  const stats = feedbackStats();
+  const pending = list.filter((x) => x.rating === 'down' && !x.convertedTo);
+  const done = list.filter((x) => x.rating === 'down' && x.convertedTo);
+  const shown = showDone ? done : pending;
+  const toggle = (id) => setChecked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+
+  const convert = () => {
+    const picked = pending.filter((x) => checked.has(x.msgId));
+    if (!picked.length) { toast('请先勾选要转考卷的错题', 'error'); return; }
+    const missing = picked.filter((x) => !String(answers[x.msgId] || '').trim());
+    if (missing.length) {
+      toast(`还有 ${missing.length} 题没填正确答案——坏答案不能当标准答案，请展开补上`, 'error');
+      setOpenId(missing[0].msgId);
+      return;
+    }
+    setConverting(true);
+    try {
+      // 复用出卷规范化：question=原问题；expected_answer=用户修正；evidence=当时命中的首条切片
+      const raw = picked.map((x, i) => {
+        const ref = (x.refs || [])[0] || {};
+        return {
+          id: `R-${String(i + 1).padStart(3, '0')}`,
+          question: x.question,
+          expected_answer: String(answers[x.msgId]).trim(),
+          target_doc: ref.document_name || '',
+          evidence: ref.content || '',
+          type: 'fact',
+          category: '真实错题',
+          badcase: { reason: x.reason, note: x.note || '', badAnswer: String(x.answer || '').slice(0, 400), at: x.msgTs || x.ts },
+        };
+      });
+      const norm = normalizeTestset(raw, '真实错题');
+      if (!norm.ok) { toast(`转考卷失败：${norm.error}`, 'error'); return; }
+      const saved = saveCustomTestset({
+        name: `真实错题·${picked.length}题卷 ${tsName()}`,
+        cat: '真实错题', source: 'upload', items: norm.items, unbound: true,
+      });
+      markConverted(picked.map((x) => x.msgId), saved.id);
+      setChecked(new Set()); setAnswers({});
+      refresh();
+      toast(`已转成考卷「${saved.name}」，新建跑分任务时任何库都可选它`);
+    } finally { setConverting(false); }
+  };
+
+  const del = (msgId) => { removeFeedback(msgId); refresh(); setChecked((p) => { const n = new Set(p); n.delete(msgId); return n; }); };
+
+  if (!stats.up && !stats.down) return null; // 没有任何反馈就不占版面
+  return (
+    <>
+      <div className="section-title" style={{ marginTop: 26, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        真实错题（问答反馈 👍 {stats.up} · 👎 {stats.down} · 已转考卷 {stats.converted}）
+        <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+          <button className={`btn btn-sm ${!showDone ? 'btn-primary' : ''}`} onClick={() => setShowDone(false)}>待转（{pending.length}）</button>
+          <button className={`btn btn-sm ${showDone ? 'btn-primary' : ''}`} onClick={() => setShowDone(true)}>已转（{done.length}）</button>
+          {!showDone && pending.length > 0 && (
+            <button className="btn btn-sm btn-primary" onClick={convert} disabled={converting} title="勾选错题并补上正确答案后，一键生成考卷（不绑库，任何库可选）">
+              <Icon name="bolt" size={13} />转考卷（已勾 {checked.size}）
+            </button>
+          )}
+        </span>
+      </div>
+      {shown.length === 0 ? (
+        <Banner type="blue" icon="info">
+          {showDone ? '还没有转过考卷的错题。' : '暂无待转错题——去智能问答页对不满意的回答点 👎，这里就会出现。'}
+        </Banner>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
+          {shown.map((x) => (
+            <div key={x.msgId} className="card card-pad" style={{ padding: '10px 14px' }}>
+              <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                {!showDone && (
+                  <input type="checkbox" className="checkbox" style={{ marginTop: 3 }} checked={checked.has(x.msgId)} onChange={() => toggle(x.msgId)} aria-label="选择此错题" />
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <b style={{ fontSize: 13.5 }}>{x.question || '（未记录到问题）'}</b>
+                    <span className="badge badge-red">{fbReasonLabel(x.reason)}</span>
+                    {x.convertedTo && <span className="badge badge-green">已转考卷</span>}
+                    <span className="muted" style={{ fontSize: 11.5 }}>{x.sessionName} · {new Date(x.msgTs || x.ts).toLocaleString('zh-CN')}</span>
+                  </div>
+                  {x.note && <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>补充：{x.note}</div>}
+                  <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                    <button className="btn btn-sm" onClick={() => setOpenId(openId === x.msgId ? null : x.msgId)}>
+                      {openId === x.msgId ? '收起现场 ▲' : '看现场 / 补正确答案 ▼'}
+                    </button>
+                    {!showDone && <button className="btn btn-sm btn-danger" onClick={() => del(x.msgId)} title="删除这条反馈记录"><Icon name="trash" size={12} />删除</button>}
+                  </div>
+                  {openId === x.msgId && (
+                    <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ background: 'var(--error-soft)', border: '1px solid #fecaca', borderRadius: 8, padding: '8px 12px', fontSize: 12.5, lineHeight: 1.7, whiteSpace: 'pre-wrap', maxHeight: 180, overflowY: 'auto' }}>
+                        <b style={{ color: '#991b1b' }}>被踩的回答：</b>{x.answer || '（未找到内容·拒答）'}
+                      </div>
+                      {(x.refs || []).length > 0 && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          当时命中切片：{x.refs.map((r, i) => <span key={i} className="badge badge-gray" style={{ marginRight: 4 }}>{r.document_name || '未知文档'}</span>)}
+                        </div>
+                      )}
+                      {!showDone && (
+                        <Field label="正确答案（必填，转考卷时作为标准答案）" hint={x.note ? '你踩时的补充说明可参考' : '按原文写，尽量含关键数字/条件'}>
+                          <textarea
+                            className="input" rows={2} maxLength={500}
+                            value={answers[x.msgId] || ''}
+                            onChange={(e) => setAnswers((p) => ({ ...p, [x.msgId]: e.target.value }))}
+                            placeholder="这道题的正确答案应该是…"
+                          />
+                        </Field>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
 // 服务端已完成但本地没接管的考卷（代理重启/换浏览器场景）：
 // latest 返回 done 且本地没有同名考卷时，给一条「领回考卷」提示，点了才保存（不悄悄写用户数据）。
 function RecoverDoneGen() {
@@ -2271,6 +2412,8 @@ export default function EvalPage() {
           {selected && <TaskReport key={selected.id + selected.status} task={selected} onRerun={(nid) => setSelectedId(nid)} />}
         </>
       )}
+
+      <RealBadCases />
 
       <div className="section-title" style={{ marginTop: 26 }}>历史实测基线（银行基准库 · 100 份文档 · 只读）</div>
       <div className="compare-grid" style={{ marginBottom: 16 }}>
