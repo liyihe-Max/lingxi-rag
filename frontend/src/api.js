@@ -140,6 +140,9 @@ export const genTestsetStatus = (jobId) =>
   request(`/rag/gen-testset-status?job_id=${encodeURIComponent(jobId)}`, { timeout: 10000 });
 export const genTestsetCancel = (jobId) =>
   request('/rag/gen-testset-cancel', { method: 'POST', body: { job_id: jobId }, timeout: 10000 });
+// 服务端当前最新任务（含运行中）：用于代理重启/多标签页后接管在跑任务
+export const genTestsetLatest = () =>
+  request('/rag/gen-testset-latest', { timeout: 10000 });
 
 // ---------- LLM 语义判分（AI 复核） ----------
 // 走薄代理 /rag/llm-grade：一批最多 10 题，服务端调 chat 模型判卷。

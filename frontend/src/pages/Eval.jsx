@@ -2079,6 +2079,55 @@ function GenTestsetModal({ onClose }) {
   );
 }
 
+// 服务端已完成但本地没接管的考卷（代理重启/换浏览器场景）：
+// latest 返回 done 且本地没有同名考卷时，给一条「领回考卷」提示，点了才保存（不悄悄写用户数据）。
+function RecoverDoneGen() {
+  const { toast } = useStore();
+  const [cand, setCand] = React.useState(null);
+  React.useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const r = await api.genTestsetLatest();
+        if (!alive || !r?.ok || r.status !== 'done' || !r.job_id) return;
+        const st = await api.genTestsetStatus(r.job_id);
+        if (!alive || st.status !== 'done' || !(st.items || []).length) return;
+        // 已领过（同名考卷存在）则不再提示
+        const name = `${st.category || r.category || '上传文档'}·`;
+        const dup = loadCustomTestsets().some((c) => (c.name || '').startsWith(name) && c.items?.length === st.items.length);
+        if (!dup) setCand({ job: r, items: st.items, errors: st.errors || [] });
+      } catch { /* 服务端不可达则跳过 */ }
+    })();
+    return () => { alive = false; };
+  }, []);
+  if (!cand) return null;
+  const claim = () => {
+    const j = cand.job;
+    const norm = normalizeTestset(cand.items, j.category || '上传文档');
+    if (!norm.ok) { toast(`考卷领回失败：${norm.error}`, 'error'); setCand(null); return; }
+    const qtypes = (j.qtypes || []).filter((k) => QTYPES[k]);
+    const typeTag = (qtypes.length ? qtypes : ['fact']).map((k) => QTYPES[k]?.short || k).join('+');
+    saveCustomTestset({
+      name: `${j.category || '上传文档'}·${typeTag}卷 ${new Date().toLocaleDateString('zh-CN')}`,
+      cat: j.category || '', source: 'generated', items: norm.items, unbound: !j.datasetId,
+    });
+    toast(`已领回 ${norm.items.length} 道题，考卷已保存`);
+    setCand(null);
+  };
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <Banner type="blue" icon="doc" action={
+        <span style={{ display: 'flex', gap: 8 }}>
+          <button className="btn btn-sm btn-primary" onClick={claim}><Icon name="check" size={13} />领回考卷</button>
+          <button className="btn btn-sm" onClick={() => setCand(null)}>忽略</button>
+        </span>
+      }>
+        服务端有一份已出完的考卷「{cand.job.category}」（{cand.items.length} 题）尚未保存到本机——可能因代理重启错过了自动保存。
+      </Banner>
+    </div>
+  );
+}
+
 // ---------- 页面 ----------
 export default function EvalPage() {
   const { categoryDatasets, evalTasks, deleteEvalTask, genJob, dismissGenJob, cancelGenJob } = useStore();
@@ -2152,6 +2201,7 @@ export default function EvalPage() {
           </Banner>
         </div>
       )}
+      <RecoverDoneGen />
 
       {evalTasks.length === 0 ? (
         <Banner type="blue" icon="info">

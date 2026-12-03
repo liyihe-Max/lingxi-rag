@@ -991,6 +991,24 @@ export function StoreProvider({ children }) {
     if (genJobRef.current?.status === 'running') pollGenJob();
   }, []); // eslint-disable-line
 
+  // 接管服务端在跑但本地没记录的任务（代理重启/多标签页场景）：
+  // 启动时问服务端"当前有没有 running 的出题任务"，有则接管轮询。
+  useEffect(() => {
+    if (genJobRef.current?.status === 'running') return; // 本地已有任务在轮询
+    (async () => {
+      try {
+        const r = await api.genTestsetLatest();
+        if (r?.ok && r.status === 'running' && r.job_id && genJobRef.current?.jobId !== r.job_id) {
+          const j = { jobId: r.job_id, dsId: r.datasetId || '', dsName: r.category || '上传文档',
+            status: 'running', qtypes: r.qtypes || [], doneTypes: r.doneTypes || [],
+            count: r.count || 0, error: null, startedAt: Date.now() };
+          setGenJob(j); persistGenJob(j);
+          pollGenJob();
+        }
+      } catch { /* 服务端不可达则跳过 */ }
+    })();
+  }, []); // eslint-disable-line
+
   // ---------- 连接配置 ----------
   const refreshHealth = useCallback(async () => {
     try {

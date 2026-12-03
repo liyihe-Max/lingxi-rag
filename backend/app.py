@@ -595,7 +595,16 @@ def _load_job(job_id: str):
     p = _job_path(job_id)
     if os.path.exists(p):
         try:
-            return json.load(open(p, encoding="utf-8"))
+            job = json.load(open(p, encoding="utf-8"))
+            # 孤儿任务：磁盘 running 但本进程内存没有 → 代理在任务途中重启过，
+            # 后台协程已死，永远不会再有进度。诚实标 error，别让前端无限轮询。
+            if job.get("status") == "running":
+                job["status"] = "error"
+                job["error"] = "代理服务在出题途中重启，任务已中断（已上传文件保留，可重新发起出卷）"
+                job["finishedAt"] = time.time()
+                _GEN_JOBS[job_id] = job
+                _save_job(job)
+            return job
         except Exception:
             pass
     return None
@@ -762,6 +771,37 @@ async def gen_testset_cancel(request: Request):
     except Exception:
         pass
     return {"ok": True}
+
+
+@app.get("/rag/gen-testset-latest")
+async def gen_testset_latest():
+    """当前最新出题任务（优先返回运行中的）：前端刷新/换标签页后接管在跑任务。
+    只扫本进程内存 + 磁盘最近 20 个 job 文件，按 createdAt 取最新。"""
+    cands = list(_GEN_JOBS.values())
+    try:
+        paths = sorted(
+            (os.path.join(GEN_JOBS_DIR, f) for f in os.listdir(GEN_JOBS_DIR)
+             if f.startswith("gen_") and f.endswith(".json")),
+            key=os.path.getmtime, reverse=True)[:20]
+        for p in paths:
+            try:
+                j = json.load(open(p, encoding="utf-8"))
+                if j.get("id") not in _GEN_JOBS:
+                    cands.append(j)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if not cands:
+        return {"ok": True, "status": "none"}
+    running = [j for j in cands if j.get("status") == "running" and j.get("id") in _GEN_JOBS]
+    pick = max(running or cands, key=lambda j: j.get("createdAt") or 0)
+    return {
+        "ok": True, "job_id": pick["id"], "status": pick["status"],
+        "datasetId": pick.get("datasetId") or "", "category": pick.get("category") or "",
+        "qtypes": pick.get("qtypes") or [], "doneTypes": pick.get("doneTypes") or [],
+        "count": len(pick.get("items") or []),
+    }
 
 
 @app.get("/rag/gen-testset-status")
