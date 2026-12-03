@@ -1,6 +1,9 @@
 # 密钥与本地配置（绝不入库）
 backend/.env
 backend/config.json
+backend/users.json
+backend/ADMIN_PASSWORD.txt
+backend/gen_jobs/
 *.log
 
 # 依赖与构建产物

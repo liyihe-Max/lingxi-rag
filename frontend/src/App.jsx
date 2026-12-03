@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Icon from './icons.jsx';
 import { useStore } from './store.jsx';
-import { Toasts, Banner } from './ui.jsx';
+import * as api from './api.js';
+import { Toasts, Banner, Modal, Field } from './ui.jsx';
+import LoginPage from './pages/Login.jsx';
 import DatasetsPage from './pages/Datasets.jsx';
 import DatasetDetailPage from './pages/DatasetDetail.jsx';
 import ChatPage from './pages/Chat.jsx';
@@ -25,7 +27,7 @@ const BALANCE_LINKS = [
   { name: '硅基流动', desc: '余额充值 · 账户余额', url: 'https://cloud.siliconflow.cn/me/expansebill' },
 ];
 
-function AdminBalanceMenu() {
+function AdminBalanceMenu({ user, onLogout, onChangePw }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   useEffect(() => {
@@ -36,17 +38,29 @@ function AdminBalanceMenu() {
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
   }, [open]);
+  const initial = String(user?.username || '管').slice(0, 1).toUpperCase();
   return (
     <div className="admin-wrap" ref={wrapRef}>
       <button
         className="avatar"
-        title="账户与平台余额"
+        title={`${user?.username || ''} · 账户菜单`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-      >管</button>
+      >{initial}</button>
       {open && (
         <div className="admin-menu" role="menu">
+          <div className="admin-menu-head">
+            {user?.username || '未登录'}
+            <span className={`role-tag ${user?.role === 'admin' ? 'admin' : ''}`}>
+              {user?.role === 'admin' ? '管理员' : '成员'}
+            </span>
+          </div>
+          <button className="admin-menu-item as-btn" role="menuitem" onClick={() => { setOpen(false); onChangePw(); }}>
+            <span className="admin-menu-name">修改密码</span>
+            <span className="admin-menu-desc">改后需重新登录</span>
+          </button>
+          <div className="admin-menu-sep" />
           <div className="admin-menu-head">平台余额 · 新标签页打开</div>
           {BALANCE_LINKS.map((l) => (
             <a
@@ -63,14 +77,82 @@ function AdminBalanceMenu() {
               <Icon name="link" size={13} />
             </a>
           ))}
+          <div className="admin-menu-sep" />
+          <button className="admin-menu-item as-btn danger" role="menuitem" onClick={() => { setOpen(false); onLogout(); }}>
+            <span className="admin-menu-name">退出登录</span>
+          </button>
         </div>
       )}
     </div>
   );
 }
 
+// 修改密码弹窗：改成功后所有端 token 失效，回登录页
+function ChangePwModal({ onClose, toast }) {
+  const [oldPw, setOldPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [newPw2, setNewPw2] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (busy) return;
+    if (!oldPw || !newPw) { toast('请填写完整', 'error'); return; }
+    if (newPw.length < 6) { toast('新密码至少 6 位', 'error'); return; }
+    if (newPw !== newPw2) { toast('两次输入的新密码不一致', 'error'); return; }
+    setBusy(true);
+    try {
+      await api.changePassword(oldPw, newPw);
+      toast('密码已修改，请重新登录');
+      api.clearAuth();
+      window.dispatchEvent(new Event('lingxi-auth-expired'));
+    } catch (e) {
+      toast(`修改失败：${e.message}`, 'error');
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="修改密码" onClose={onClose} footer={
+      <>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" onClick={submit} disabled={busy}>{busy ? '提交中…' : '确认修改'}</button>
+      </>
+    }>
+      <Field label="旧密码" required><input className="input" type="password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} autoComplete="current-password" /></Field>
+      <Field label="新密码" required hint="至少 6 位；修改后所有设备需重新登录">
+        <input className="input" type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
+      </Field>
+      <Field label="确认新密码" required><input className="input" type="password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" /></Field>
+    </Modal>
+  );
+}
+
 export default function App() {
-  const { route, navigate, toasts, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
+  // P2-8 登录门禁：无 token 一律先见登录页；401（过期/改密/被删）广播后回登录页
+  const [authUser, setAuthUser] = useState(() => (api.getToken() ? api.getSavedUser() : null));
+  const [pwModal, setPwModal] = useState(false);
+  useEffect(() => {
+    const onExpired = () => setAuthUser(null);
+    window.addEventListener('lingxi-auth-expired', onExpired);
+    return () => window.removeEventListener('lingxi-auth-expired', onExpired);
+  }, []);
+  // 有 token 但本地没用户缓存（旧版本升级）：拉一次 /rag/me 补齐
+  useEffect(() => {
+    if (api.getToken() && !authUser) {
+      api.me().then((r) => { if (r?.user) { api.setAuth(api.getToken(), r.user); setAuthUser(r.user); } }).catch(() => {});
+    }
+  }, []); // eslint-disable-line
+
+  if (!authUser) {
+    return <LoginPage onLogin={(u) => { setAuthUser(u); window.location.reload(); }} />;
+  }
+  return <AppShell authUser={authUser} onLogout={async () => {
+    try { await api.logout(); } catch { /* 网络失败也照样清本地 */ }
+    api.clearAuth();
+    setAuthUser(null);
+  }} onChangePw={() => setPwModal(true)} pwModal={pwModal} closePw={() => setPwModal(false)} />;
+}
+
+function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
+  const { route, navigate, toasts, toast, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
   const evalQueueLeft = (evalTasks || []).filter((t) => t.status === 'queued').length;
   const [sideOpen, setSideOpen] = useState(false);
   const activeNav = route.page === 'detail' ? 'datasets' : route.page;
@@ -173,7 +255,7 @@ export default function App() {
               <span className="dot" />
               {pill.text}
             </span>
-            <AdminBalanceMenu />
+            <AdminBalanceMenu user={authUser} onLogout={onLogout} onChangePw={onChangePw} />
           </div>
         </header>
 
@@ -205,6 +287,7 @@ export default function App() {
       </div>
 
       <Toasts toasts={toasts} />
+      {pwModal && <ChangePwModal onClose={closePw} toast={toast} />}
     </div>
   );
 }

@@ -1,0 +1,380 @@
+# -*- coding: utf-8 -*-
+"""灵犀 RAG 代理层：多用户 + 知识库级权限（P2-8）。
+
+设计（2026-12-03 拍板）：
+- 用户体系自建在代理层（不动 RAGFlow team API——那套要动引擎租户，薄代理原则不碰）。
+- 存储 proxy/users.json（.gitignore，绝不入库）：pbkdf2-sha256 加盐哈希，明文密码不落盘。
+- 登录发随机 token（内存 + 落盘 sessions 字段，代理重启不掉线），有效期 7 天。
+- 权限过滤在【检索层】（企业 RAG 铁律）：
+  * member 只能看到/检索/问答/出题于被授权的知识库（datasets 白名单）
+  * 会话按创建者隔离（creator 字段存 users.json 的 chat_owners 映射）
+  * admin 全量可见；新建的库/会话自动归创建者
+- 首启无用户文件时初始化 admin：密码取 .env ADMIN_INIT_PASSWORD，
+  未配置则随机生成并写入 proxy/ADMIN_PASSWORD.txt（仅本机可读，登录后请改密）。
+"""
+import os
+import re
+import json
+import time
+import uuid
+import hashlib
+import secrets
+from urllib.parse import parse_qs, unquote
+
+_DIR = os.path.dirname(os.path.abspath(__file__))
+USERS_PATH = os.path.join(_DIR, "users.json")
+TOKEN_TTL = 7 * 24 * 3600  # 7 天
+_PBKDF2_ROUNDS = 120_000
+
+_DB = {"users": [], "chat_owners": {}}
+_TOKENS = {}  # token -> {"uid", "exp"}
+
+
+# ---------- 密码 ----------
+def _hash_pw(password: str, salt: str | None = None) -> tuple[str, str]:
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                             bytes.fromhex(salt), _PBKDF2_ROUNDS)
+    return salt, dk.hex()
+
+
+def _verify_pw(password: str, salt: str, digest: str) -> bool:
+    _, d = _hash_pw(password, salt)
+    return secrets.compare_digest(d, digest)
+
+
+# ---------- 存储 ----------
+def _save():
+    tmp = USERS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_DB, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, USERS_PATH)
+
+
+def _load():
+    global _DB
+    if os.path.exists(USERS_PATH):
+        try:
+            d = json.load(open(USERS_PATH, encoding="utf-8"))
+            _DB = {"users": d.get("users") or [], "chat_owners": d.get("chat_owners") or {}}
+        except Exception:
+            pass
+    # 恢复未过期 token（代理重启不掉线）
+    now = time.time()
+    for u in _DB["users"]:
+        for tok, exp in (u.get("sessions") or {}).items():
+            if exp > now:
+                _TOKENS[tok] = {"uid": u["id"], "exp": exp}
+
+
+def init_admin() -> str | None:
+    """首启初始化 admin。返回初始密码（仅随机生成时），已有用户则返回 None。"""
+    _load()
+    if _DB["users"]:
+        return None
+    pw = os.environ.get("ADMIN_INIT_PASSWORD", "").strip()
+    generated = None
+    if len(pw) < 6:
+        pw = "lx-" + secrets.token_urlsafe(9)
+        generated = pw
+    salt, digest = _hash_pw(pw)
+    _DB["users"].append({
+        "id": "u_admin", "username": "admin", "role": "admin",
+        "salt": salt, "pw": digest, "datasets": [], "sessions": {},
+        "createdAt": time.time(),
+    })
+    _save()
+    if generated:
+        p = os.path.join(_DIR, "ADMIN_PASSWORD.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("灵犀 RAG 初始管理员账号\n用户名: admin\n密码: " + generated +
+                    "\n（首次登录后请在 设置→用户与权限 修改密码，然后删除本文件）\n")
+    return generated
+
+
+# ---------- 用户查询 ----------
+def _user(uid: str) -> dict | None:
+    return next((u for u in _DB["users"] if u["id"] == uid), None)
+
+
+def _by_name(username: str) -> dict | None:
+    return next((u for u in _DB["users"] if u["username"] == username), None)
+
+
+def user_from_token(token: str) -> dict | None:
+    t = _TOKENS.get(token or "")
+    if not t or t["exp"] < time.time():
+        if t:
+            _TOKENS.pop(token, None)
+        return None
+    return _user(t["uid"])
+
+
+def public_user(u: dict) -> dict:
+    return {"id": u["id"], "username": u["username"], "role": u["role"],
+            "datasets": list(u.get("datasets") or []), "createdAt": u.get("createdAt")}
+
+
+# ---------- 登录 / 登出 / 改密 ----------
+def login(username: str, password: str) -> tuple[str, dict] | None:
+    u = _by_name(str(username or "").strip())
+    if not u or not _verify_pw(str(password or ""), u["salt"], u["pw"]):
+        return None
+    tok = secrets.token_urlsafe(32)
+    exp = time.time() + TOKEN_TTL
+    _TOKENS[tok] = {"uid": u["id"], "exp": exp}
+    u.setdefault("sessions", {})[tok] = exp
+    # 顺手清理该用户过期 token
+    u["sessions"] = {k: v for k, v in u["sessions"].items() if v > time.time()}
+    _save()
+    return tok, public_user(u)
+
+
+def logout(token: str):
+    t = _TOKENS.pop(token or "", None)
+    if t:
+        u = _user(t["uid"])
+        if u:
+            (u.get("sessions") or {}).pop(token, None)
+            _save()
+
+
+def change_password(uid: str, old: str, new: str) -> str | None:
+    """返回错误文案；成功返回 None。改密后其他端 token 全部失效。"""
+    u = _user(uid)
+    if not u:
+        return "用户不存在"
+    if not _verify_pw(str(old or ""), u["salt"], u["pw"]):
+        return "旧密码不正确"
+    if len(str(new or "")) < 6:
+        return "新密码至少 6 位"
+    u["salt"], u["pw"] = _hash_pw(new)
+    for tok in list(u.get("sessions") or {}):
+        _TOKENS.pop(tok, None)
+    u["sessions"] = {}
+    _save()
+    return None
+
+
+# ---------- 用户管理（admin） ----------
+_NAME_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]{2,32}$")
+
+
+def create_user(username: str, password: str, role: str, datasets: list) -> tuple[dict | None, str | None]:
+    username = str(username or "").strip()
+    if not _NAME_RE.match(username):
+        return None, "用户名 2~32 位，仅限中英文/数字/_-"
+    if _by_name(username):
+        return None, "用户名已存在"
+    if len(str(password or "")) < 6:
+        return None, "密码至少 6 位"
+    if role not in ("admin", "member"):
+        return None, "role 只能是 admin / member"
+    salt, digest = _hash_pw(password)
+    u = {"id": "u_" + uuid.uuid4().hex[:10], "username": username, "role": role,
+         "salt": salt, "pw": digest,
+         "datasets": [str(x) for x in (datasets or []) if str(x).strip()],
+         "sessions": {}, "createdAt": time.time()}
+    _DB["users"].append(u)
+    _save()
+    return public_user(u), None
+
+
+def update_user(uid: str, *, role=None, datasets=None, password=None) -> tuple[dict | None, str | None]:
+    u = _user(uid)
+    if not u:
+        return None, "用户不存在"
+    if role is not None:
+        if role not in ("admin", "member"):
+            return None, "role 只能是 admin / member"
+        if u["role"] == "admin" and role == "member" and \
+                sum(1 for x in _DB["users"] if x["role"] == "admin") <= 1:
+            return None, "至少保留一个管理员"
+        u["role"] = role
+    if datasets is not None:
+        u["datasets"] = [str(x) for x in datasets if str(x).strip()]
+    if password is not None:
+        if len(str(password)) < 6:
+            return None, "密码至少 6 位"
+        u["salt"], u["pw"] = _hash_pw(password)
+        for tok in list(u.get("sessions") or {}):
+            _TOKENS.pop(tok, None)
+        u["sessions"] = {}
+    _save()
+    return public_user(u), None
+
+
+def delete_user(uid: str) -> str | None:
+    u = _user(uid)
+    if not u:
+        return "用户不存在"
+    if u["role"] == "admin" and sum(1 for x in _DB["users"] if x["role"] == "admin") <= 1:
+        return "至少保留一个管理员"
+    for tok in list(u.get("sessions") or {}):
+        _TOKENS.pop(tok, None)
+    _DB["users"] = [x for x in _DB["users"] if x["id"] != uid]
+    # 该用户的会话归属映射一并清掉（会话本体仍在 RAGFlow，admin 可见）
+    _DB["chat_owners"] = {k: v for k, v in _DB["chat_owners"].items() if v != uid}
+    _save()
+    return None
+
+
+def list_users() -> list:
+    return [public_user(u) for u in _DB["users"]]
+
+
+# ---------- 权限判定 ----------
+def allowed_datasets(u: dict) -> set | None:
+    """admin → None（不限）；member → 白名单 set。"""
+    if u["role"] == "admin":
+        return None
+    return set(u.get("datasets") or [])
+
+
+def can_ds(u: dict, ds_id: str) -> bool:
+    allow = allowed_datasets(u)
+    return allow is None or str(ds_id) in allow
+
+
+def own_chat(u: dict, chat_id: str) -> bool:
+    if u["role"] == "admin":
+        return True
+    owner = _DB["chat_owners"].get(str(chat_id))
+    # 无主会话（功能上线前建的）：仅 admin 可见，member 不可见
+    return owner == u["id"]
+
+
+def bind_chat(chat_id: str, uid: str):
+    _DB["chat_owners"][str(chat_id)] = uid
+    _save()
+
+
+def bind_dataset(ds_id: str, u: dict):
+    """member 建库自动加入自己的白名单；admin 不用记。"""
+    if u["role"] == "member" and str(ds_id) not in (u.get("datasets") or []):
+        u.setdefault("datasets", []).append(str(ds_id))
+        _save()
+
+
+def filter_datasets_payload(u: dict, data) -> None:
+    """就地过滤 RAGFlow datasets 列表响应（data 可能是 list 或 {datasets,total}）。"""
+    allow = allowed_datasets(u)
+    if allow is None or not isinstance(data, (list, dict)):
+        return
+    if isinstance(data, list):
+        data[:] = [d for d in data if isinstance(d, dict) and d.get("id") in allow]
+    elif isinstance(data.get("datasets"), list):
+        kept = [d for d in data["datasets"] if isinstance(d, dict) and d.get("id") in allow]
+        data["datasets"] = kept
+        if "total" in data:
+            data["total"] = len(kept)
+
+
+def filter_chats_payload(u: dict, data) -> None:
+    """就地过滤会话列表（data.chats），无主/他人会话对 member 隐藏。"""
+    if u["role"] == "admin" or not isinstance(data, dict):
+        return
+    chats = data.get("chats")
+    if isinstance(chats, list):
+        kept = [c for c in chats if isinstance(c, dict) and own_chat(u, c.get("id"))]
+        data["chats"] = kept
+        if "total" in data:
+            data["total"] = len(kept)
+
+
+# ---------- 请求路径守卫 ----------
+# id 形态放宽到通用 token（RAGFlow 实际是 32 位 hex，但守卫宁可多认不可漏认——
+# 认不出的路径会绕过白名单检查，属安全洞）
+_DS_PATH = re.compile(r"^datasets/([0-9a-zA-Z_\-]{6,64})(?:/|$)")
+_CHAT_PATH = re.compile(r"^chats/([0-9a-zA-Z_\-]{6,64})(?:/|$)")
+_OPENAI_CHAT = re.compile(r"^openai/([0-9a-zA-Z_\-]{6,64})(?:/|$)")
+
+
+def guard_api_path(u: dict, method: str, path: str, body_bytes: bytes,
+                   query: str) -> tuple[bool, str | None, bytes]:
+    """透传前的权限检查。返回 (放行?, 新body或None, 错误文案)。
+
+    - datasets/{id}/*：member 必须在白名单
+    - 批量 DELETE datasets / chats：把 ids 收敛到有权的
+    - POST datasets / chats：放行（创建后由响应侧绑定归属）
+    - retrieval：dataset_ids 收敛到白名单；空则 403
+    - chats/{id}/* 与 openai/{id}/*：member 必须是会话主人
+    """
+    allow = allowed_datasets(u)
+    is_admin = allow is None
+    p = path.strip("/")
+
+    m = _DS_PATH.match(p)
+    if m and not is_admin and not can_ds(u, m.group(1)):
+        return False, None, "无权访问该知识库"
+
+    m = _CHAT_PATH.match(p) or _OPENAI_CHAT.match(p)
+    if m and not own_chat(u, m.group(1)):
+        return False, None, "无权访问该会话"
+
+    # 批量删除收敛
+    if method == "DELETE" and p in ("datasets", "chats") and body_bytes:
+        try:
+            j = json.loads(body_bytes)
+            ids = j.get("ids")
+            if isinstance(ids, list):
+                if p == "datasets":
+                    kept = [i for i in ids if is_admin or can_ds(u, i)]
+                else:
+                    kept = [i for i in ids if own_chat(u, i)]
+                if not kept:
+                    return False, None, "没有可删除的项（权限不足）"
+                if len(kept) != len(ids):
+                    j["ids"] = kept
+                    return True, json.dumps(j, ensure_ascii=False).encode("utf-8"), None
+        except Exception:
+            pass
+
+    # 检索层过滤（铁律：权限过滤在检索层，不靠前端藏）
+    if method == "POST" and p == "retrieval" and body_bytes:
+        try:
+            j = json.loads(body_bytes)
+            ids = [str(x) for x in (j.get("dataset_ids") or [])]
+            if not is_admin:
+                kept = [i for i in ids if i in allow]
+                if not kept:
+                    return False, None, "没有可检索的知识库（权限不足）"
+                if len(kept) != len(ids):
+                    j["dataset_ids"] = kept
+                    return True, json.dumps(j, ensure_ascii=False).encode("utf-8"), None
+        except Exception:
+            pass
+
+    # GET 单库详情兜底（datasets?id=xxx 形式）
+    if method == "GET" and p == "datasets" and not is_admin:
+        q = parse_qs(query or "")
+        one = q.get("id")
+        if one and not can_ds(u, unquote(one[0])):
+            return False, None, "无权访问该知识库"
+
+    return True, None, None
+
+
+def guard_rag_body(u: dict, body: dict) -> str | None:
+    """/rag/retrieve、/rag/answer、/rag/gen-testset 的库权限：收敛 dataset_ids。
+    返回错误文案（403）；通过返回 None（body 已就地收敛）。"""
+    allow = allowed_datasets(u)
+    if allow is None:
+        return None
+    if "dataset_ids" in body:
+        ids = [str(x) for x in (body.get("dataset_ids") or [])]
+        kept = [i for i in ids if i in allow]
+        if not kept:
+            return "没有可检索的知识库（权限不足）"
+        body["dataset_ids"] = kept
+    ds = str(body.get("dataset_id") or "").strip()
+    if ds and ds not in allow:
+        return "无权访问该知识库"
+    return None
+
+
+def guard_doc_query(u: dict, dataset_id: str) -> str | None:
+    """/rag/doc-text、/rag/doc-locate 的库权限。"""
+    if dataset_id and not can_ds(u, dataset_id):
+        return "无权访问该知识库"
+    return None

@@ -3,6 +3,8 @@ import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
 import { API_BASE, shortModel, isLocalModel } from '../lib.js';
 import { Field, Banner, Loading } from '../ui.jsx';
+import * as api from '../api.js';
+import UsersAdmin from './UsersAdmin.jsx';
 
 const TYPE_LABEL = { chat: ['Chat', 'badge-blue'], embedding: ['Embedding', 'badge-green'], rerank: ['Rerank', 'badge-amber'] };
 
@@ -200,6 +202,9 @@ export default function SettingsPage() {
           </div>
         </div>
       </div>
+
+      {/* P2-8：用户与权限（仅管理员可见；后端同样强制 admin 校验） */}
+      {api.getSavedUser()?.role === 'admin' && <UsersAdmin />}
     </main>
   );
 }

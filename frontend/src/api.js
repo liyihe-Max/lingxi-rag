@@ -1,12 +1,39 @@
-// 真实后端 API 封装：裸调后端薄代理（默认公网 HTTPS 隧道），业务请求一律不带鉴权头（Key 由代理在服务端注入）。
-// 完整 Key 只存服务端；前端仅通过 /rag/config 拿到掩码。
+// 真实后端 API 封装：调后端薄代理。RAGFlow Key 由代理在服务端注入（前端只拿掩码）。
+// P2-8（2026-12-03）：新增用户登录态——所有请求带 X-Auth-Token（localStorage），
+// 401 时清 token 并广播 lingxi-auth-expired，App 切回登录页。
 
 import { API_BASE } from './lib.js';
+
+const TOKEN_KEY = 'lingxi_auth_token_v1';
+const USER_KEY = 'lingxi_auth_user_v1';
+
+export const getToken = () => localStorage.getItem(TOKEN_KEY) || '';
+export const getSavedUser = () => {
+  try { return JSON.parse(localStorage.getItem(USER_KEY) || 'null'); } catch { return null; }
+};
+export const setAuth = (token, user) => {
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user || null));
+};
+export const clearAuth = () => {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+};
+
+function authHeaders() {
+  const t = getToken();
+  return t ? { 'X-Auth-Token': t } : {};
+}
+
+function onUnauthorized() {
+  clearAuth();
+  window.dispatchEvent(new Event('lingxi-auth-expired'));
+}
 
 async function request(path, { method = 'GET', body, formData, timeout = 15000, base = API_BASE } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
-  const headers = {};
+  const headers = { ...authHeaders() };
   let payload;
   if (formData) {
     payload = formData;
@@ -19,6 +46,10 @@ async function request(path, { method = 'GET', body, formData, timeout = 15000, 
     const text = await res.text();
     let json;
     try { json = JSON.parse(text); } catch { json = { raw: text }; }
+    if (res.status === 401 && path !== '/rag/login') {
+      onUnauthorized();
+      throw new Error('登录已过期，请重新登录');
+    }
     if (!res.ok) throw new Error(json?.message || json?.error || `HTTP ${res.status} ${res.statusText}`);
     if (json && typeof json.code === 'number' && json.code !== 0) {
       throw new Error(json.message || `API code ${json.code}`);
@@ -32,6 +63,18 @@ async function request(path, { method = 'GET', body, formData, timeout = 15000, 
     clearTimeout(timer);
   }
 }
+
+// ---------- 登录 / 用户（P2-8） ----------
+export const login = (username, password) =>
+  request('/rag/login', { method: 'POST', body: { username, password }, timeout: 10000 });
+export const logout = () => request('/rag/logout', { method: 'POST', body: {}, timeout: 8000 });
+export const me = () => request('/rag/me', { timeout: 8000 });
+export const changePassword = (old_password, new_password) =>
+  request('/rag/change-password', { method: 'POST', body: { old_password, new_password }, timeout: 10000 });
+export const listUsers = () => request('/rag/users', { timeout: 10000 });
+export const createUser = (body) => request('/rag/users', { method: 'POST', body, timeout: 10000 });
+export const updateUser = (body) => request('/rag/users-update', { method: 'POST', body, timeout: 10000 });
+export const deleteUser = (id) => request('/rag/users-delete', { method: 'POST', body: { id }, timeout: 10000 });
 
 // ---------- 代理管理接口 ----------
 export const health = () => request('/rag/health', { timeout: 8000 });
@@ -168,9 +211,10 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
   signal?.addEventListener('abort', onAbort);
   try {
     const res = await fetch(`${API_BASE}/rag/answer`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify(body), signal: ctrl.signal,
     });
+    if (res.status === 401) { onUnauthorized(); throw new Error('登录已过期，请重新登录'); }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       let msg = `HTTP ${res.status}`;
@@ -232,7 +276,7 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
   try {
     const res = await fetch(`${API_BASE}/api/v1/openai/${chatId}/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({
         model: 'model',
         messages: [{ role: 'user', content: question }], // 多轮上下文由后端会话托管，只发本轮问题
@@ -241,6 +285,7 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
       }),
       signal: ctrl.signal,
     });
+    if (res.status === 401) { onUnauthorized(); throw new Error('登录已过期，请重新登录'); }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       let msg = `HTTP ${res.status}`;

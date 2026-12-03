@@ -1032,14 +1032,15 @@ export function StoreProvider({ children }) {
     toast('出题已停止，本次记录已清空');
   }, [persistGenJob, toast]);
 
-  // 刷新恢复：localStorage 里有 running 任务 → 继续轮询
+  // 刷新恢复：localStorage 里有 running 任务 → 继续轮询（P2-8：未登录不轮询）
   useEffect(() => {
-    if (genJobRef.current?.status === 'running') pollGenJob();
+    if (api.getToken() && genJobRef.current?.status === 'running') pollGenJob();
   }, []); // eslint-disable-line
 
   // 接管服务端在跑但本地没记录的任务（代理重启/多标签页场景）：
   // 启动时问服务端"当前有没有 running 的出题任务"，有则接管轮询。
   useEffect(() => {
+    if (!api.getToken()) return; // P2-8：未登录不接管
     if (genJobRef.current?.status === 'running') return; // 本地已有任务在轮询
     (async () => {
       try {
@@ -1114,6 +1115,8 @@ export function StoreProvider({ children }) {
     setConn({ status: 'checking', error: '' });
     const ok = await refreshHealth();
     if (!ok) return;
+    // P2-8：未登录不拉业务数据（登录页由 App 门禁渲染，Store 静默等待）
+    if (!api.getToken()) return;
     await Promise.all([loadDatasets(), loadChats(), loadConfig(), loadModels()]);
   }, [refreshHealth, loadDatasets, loadChats, loadConfig, loadModels]);
 

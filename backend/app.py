@@ -127,6 +127,142 @@ HOP_HEADERS = {
 
 app = FastAPI(title="lingxi-rag-proxy", version="0.1.0")
 
+# ---- P2-8 多用户 + 知识库级权限（2026-12-03）----
+# 用户体系自建在代理层（auth.py），不动 RAGFlow 租户。权限过滤在检索层：
+# member 只见被授权的库与自己的会话；admin 全量。首启初始化 admin（见 auth.init_admin）。
+import auth as AUTH
+
+_ADMIN_INIT_PW = AUTH.init_admin()
+if _ADMIN_INIT_PW:
+    print("[lingxi] 已初始化管理员 admin，初始密码见 proxy/ADMIN_PASSWORD.txt（登录后请改密并删除该文件）")
+
+# 无需登录的路径（探活给登录页显示后端状态用；login 本身）
+_AUTH_OPEN = {"/rag/health", "/rag/login"}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    p = request.url.path
+    if request.method == "OPTIONS" or p in _AUTH_OPEN or not (
+        p.startswith("/rag/") or p.startswith("/api/")
+    ):
+        return await call_next(request)
+    tok = request.headers.get("x-auth-token", "")
+    if not tok:
+        h = request.headers.get("authorization", "")
+        if h.lower().startswith("bearer "):
+            tok = h[7:].strip()
+    u = AUTH.user_from_token(tok)
+    if not u:
+        return JSONResponse({"code": 401, "error": "未登录或登录已过期"}, status_code=401)
+    request.state.user = u
+    request.state.token = tok
+    return await call_next(request)
+
+
+@app.post("/rag/login")
+async def rag_login(request: Request):
+    """登录：{username, password} → {ok, token, user}。密码错误统一 401 不区分原因。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    r = AUTH.login(body.get("username"), body.get("password"))
+    if not r:
+        return JSONResponse({"ok": False, "error": "用户名或密码错误"}, status_code=401)
+    tok, user = r
+    return {"ok": True, "token": tok, "user": user}
+
+
+@app.post("/rag/logout")
+async def rag_logout(request: Request):
+    AUTH.logout(getattr(request.state, "token", ""))
+    return {"ok": True}
+
+
+@app.get("/rag/me")
+async def rag_me(request: Request):
+    return {"ok": True, "user": AUTH.public_user(request.state.user)}
+
+
+@app.post("/rag/change-password")
+async def rag_change_password(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    err = AUTH.change_password(request.state.user["id"],
+                               body.get("old_password"), body.get("new_password"))
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return {"ok": True, "relogin": True}  # 改密后所有 token 失效，前端应跳登录
+
+
+def _need_admin(request: Request):
+    if request.state.user["role"] != "admin":
+        return JSONResponse({"ok": False, "error": "需要管理员权限"}, status_code=403)
+    return None
+
+
+@app.get("/rag/users")
+async def rag_users_list(request: Request):
+    denied = _need_admin(request)
+    if denied:
+        return denied
+    return {"ok": True, "users": AUTH.list_users()}
+
+
+@app.post("/rag/users")
+async def rag_users_create(request: Request):
+    denied = _need_admin(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    u, err = AUTH.create_user(body.get("username"), body.get("password"),
+                              body.get("role") or "member", body.get("datasets") or [])
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return {"ok": True, "user": u}
+
+
+@app.post("/rag/users-update")
+async def rag_users_update(request: Request):
+    """改角色/授权库/重置密码。body: {id, role?, datasets?, password?}"""
+    denied = _need_admin(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    u, err = AUTH.update_user(str(body.get("id") or ""),
+                              role=body.get("role"), datasets=body.get("datasets"),
+                              password=body.get("password"))
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return {"ok": True, "user": u}
+
+
+@app.post("/rag/users-delete")
+async def rag_users_delete(request: Request):
+    denied = _need_admin(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    uid = str(body.get("id") or "")
+    if uid == request.state.user["id"]:
+        return JSONResponse({"ok": False, "error": "不能删除自己"}, status_code=400)
+    err = AUTH.delete_user(uid)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return {"ok": True}
+
 # 统一处理 CORS + Private Network Access。
 #
 # 背景：bolt 预览跑在 https://*.webcontainer.io 这类公网安全上下文里，访问 127.0.0.1 属于
@@ -708,6 +844,9 @@ async def gen_testset(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    err = AUTH.guard_rag_body(request.state.user, body)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
     ds_id = str(body.get("dataset_id") or "").strip()
     seed = str(body.get("seed_text") or "").strip()
     if not ds_id and not seed:
@@ -722,6 +861,7 @@ async def gen_testset(request: Request):
         "datasetId": ds_id, "category": str(body.get("category") or ""),
         "qtypes": qtypes, "doneTypes": [], "items": [], "errors": [],
         "error": None, "finishedAt": None,
+        "owner": request.state.user["id"],  # P2-8：任务按创建者隔离
     }
     _GEN_JOBS[job_id] = job
     _save_job(job)
@@ -795,6 +935,7 @@ async def gen_testset_upload(request: Request):
         "qtypes": qtypes, "doneTypes": [], "items": [], "errors": [],
         "error": None, "finishedAt": None,
         "source": "upload", "uploadNames": [os.path.basename(p) for p in saved],
+        "owner": request.state.user["id"],  # P2-8：任务按创建者隔离
     }
     _GEN_JOBS[job_id] = job
     _save_job(job)
@@ -802,6 +943,12 @@ async def gen_testset_upload(request: Request):
             "upload_files": saved}
     asyncio.get_event_loop().create_task(_run_gen_job(job_id, body))
     return {"ok": True, "job_id": job_id}
+
+
+def _job_visible(u: dict, job: dict) -> bool:
+    """P2-8：出题任务归属。无 owner 的历史任务仅 admin 可见。"""
+    owner = job.get("owner")
+    return u["role"] == "admin" or (owner and owner == u["id"])
 
 
 @app.post("/rag/gen-testset-cancel")
@@ -816,6 +963,8 @@ async def gen_testset_cancel(request: Request):
     job = _GEN_JOBS.get(job_id) or _load_job(job_id)
     if not job:
         return {"ok": True, "already": True}  # 任务本就不存在，视为已清
+    if not _job_visible(request.state.user, job):
+        return JSONResponse({"ok": False, "error": "无权操作该任务"}, status_code=403)
     job["status"] = "cancelled"
     job["items"] = []
     job["error"] = "已取消"
@@ -842,6 +991,8 @@ async def gen_testset_delete(request: Request):
     if not re.fullmatch(r"gen_[0-9a-f]{6,32}", job_id):
         return JSONResponse({"ok": False, "error": "job_id 不合法"}, status_code=400)
     job = _GEN_JOBS.get(job_id) or _load_job(job_id)
+    if job and not _job_visible(request.state.user, job):
+        return JSONResponse({"ok": False, "error": "无权操作该任务"}, status_code=403)
     if job and job.get("status") == "running" and job_id in _GEN_JOBS:
         return JSONResponse({"ok": False, "error": "任务正在出题中，请先停止出题再删除"}, status_code=409)
     _GEN_JOBS.pop(job_id, None)
@@ -862,10 +1013,12 @@ async def gen_testset_delete(request: Request):
 
 
 @app.get("/rag/gen-testset-latest")
-async def gen_testset_latest():
+async def gen_testset_latest(request: Request):
     """当前最新出题任务（优先返回运行中的）：前端刷新/换标签页后接管在跑任务。
-    只扫本进程内存 + 磁盘最近 20 个 job 文件，按 createdAt 取最新。"""
-    cands = list(_GEN_JOBS.values())
+    只扫本进程内存 + 磁盘最近 20 个 job 文件，按 createdAt 取最新。
+    P2-8：只返回当前用户自己的任务（admin 全量）。"""
+    u = request.state.user
+    cands = [j for j in _GEN_JOBS.values() if _job_visible(u, j)]
     try:
         paths = sorted(
             (os.path.join(GEN_JOBS_DIR, f) for f in os.listdir(GEN_JOBS_DIR)
@@ -874,7 +1027,7 @@ async def gen_testset_latest():
         for p in paths:
             try:
                 j = json.load(open(p, encoding="utf-8"))
-                if j.get("id") not in _GEN_JOBS:
+                if j.get("id") not in _GEN_JOBS and _job_visible(u, j):
                     cands.append(j)
             except Exception:
                 pass
@@ -893,11 +1046,13 @@ async def gen_testset_latest():
 
 
 @app.get("/rag/gen-testset-status")
-async def gen_testset_status(job_id: str = ""):
+async def gen_testset_status(request: Request, job_id: str = ""):
     """查询出题任务进度/结果。running 时返回已完成题型与已生成题目（增量）。"""
     job = _load_job(str(job_id).strip())
     if not job:
         return JSONResponse({"ok": False, "error": "任务不存在或已过期"}, status_code=404)
+    if not _job_visible(request.state.user, job):
+        return JSONResponse({"ok": False, "error": "无权查看该任务"}, status_code=403)
     return {
         "ok": True, "job_id": job["id"], "status": job["status"],
         "qtypes": job.get("qtypes") or [], "doneTypes": job.get("doneTypes") or [],
@@ -1413,6 +1568,9 @@ async def doc_text(dataset_id: str = "", document_id: str = "", filename: str = 
     filename 可选：不传则从下载响应头/文档列表推断后缀。
     locate 可选：要在源文件里定位的原文片段（体检发现解析丢内容时传入），
     PDF 返回 locate={page, context}——直接指出丢在第几页（pdfplumber 逐页比对）。"""
+    err = AUTH.guard_doc_query(request.state.user, dataset_id.strip())
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
     ds_id, doc_id = dataset_id.strip(), document_id.strip()
     if not ds_id or not doc_id:
         return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id"}, status_code=400)
@@ -1739,6 +1897,9 @@ def _locate_md_txt(data: bytes, ev: str, is_md: bool):
 async def doc_locate(dataset_id: str = "", document_id: str = "", filename: str = "", q: str = ""):
     """定位解析丢失的原文在源文件中的位置，返回小窗口 + 溯源路径。
     q=依据原文（evidence）。格式分发见上方各 _locate_*。"""
+    err = AUTH.guard_doc_query(request.state.user, dataset_id.strip())
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
     ds_id, doc_id, q = dataset_id.strip(), document_id.strip(), q.strip()
     if not ds_id or not doc_id or not q:
         return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id / q"}, status_code=400)
@@ -2143,6 +2304,9 @@ async def rag_retrieve(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    err = AUTH.guard_rag_body(request.state.user, body)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
     return await _retrieve_impl(body)
 
 
@@ -2301,6 +2465,9 @@ async def rag_answer(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    err = AUTH.guard_rag_body(request.state.user, body)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
     question = str(body.get("question") or "").strip()
     ds_ids = [str(x) for x in (body.get("dataset_ids") or []) if str(x).strip()]
     if not question or not ds_ids:
@@ -2378,13 +2545,22 @@ async def proxy(path: str, request: Request):
     if not CFG["api_key"]:
         return JSONResponse({"error": "API Key 未配置，请先在设置页填写"}, status_code=500)
 
+    # P2-8：透传前权限守卫（库白名单 / 会话归属 / 检索层收敛）
+    u = request.state.user
+    body = await request.body()
+    ok, new_body, err = AUTH.guard_api_path(u, request.method, path, body, request.url.query)
+    if not ok:
+        return JSONResponse({"code": 403, "message": err}, status_code=403)
+    if new_body is not None:
+        body = new_body
+
     fwd_headers = {
         k: v for k, v in request.headers.items()
         if k.lower() not in HOP_HEADERS and k.lower() != "authorization"
+        and k.lower() != "x-auth-token"
     }
     fwd_headers["Authorization"] = f"Bearer {CFG['api_key']}"
 
-    body = await request.body()
     url = f"/api/v1/{path}"
     if request.url.query:
         url += f"?{request.url.query}"
@@ -2419,6 +2595,27 @@ async def proxy(path: str, request: Request):
     content = await upstream.aread()
     await upstream.aclose()
     await client.aclose()
+
+    # P2-8：响应侧——列表过滤（member 只见授权库/自己的会话）+ 新建归属绑定
+    p = path.strip("/")
+    if "application/json" in ctype and upstream.status_code == 200 and content:
+        try:
+            j = json.loads(content)
+            data = j.get("data") if isinstance(j, dict) else None
+            if request.method == "GET" and p == "datasets":
+                AUTH.filter_datasets_payload(u, data)
+                content = json.dumps(j, ensure_ascii=False).encode("utf-8")
+            elif request.method == "GET" and p == "chats":
+                AUTH.filter_chats_payload(u, data)
+                content = json.dumps(j, ensure_ascii=False).encode("utf-8")
+            elif request.method == "POST" and p == "datasets" and isinstance(data, dict) and data.get("id"):
+                AUTH.bind_dataset(data["id"], u)
+            elif request.method == "POST" and p == "chats" and isinstance(data, dict) and data.get("id"):
+                AUTH.bind_chat(data["id"], u["id"])
+            resp_headers.pop("content-length", None)
+        except Exception:
+            pass  # 过滤失败宁可原样返回也不吞响应（守卫已在请求侧兜底）
+
     return Response(
         content=content,
         status_code=upstream.status_code,
