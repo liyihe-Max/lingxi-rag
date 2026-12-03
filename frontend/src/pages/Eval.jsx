@@ -124,6 +124,12 @@ function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
                 {it.target_doc && <span className="muted" style={{ fontSize: 11.5, marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '50%' }}>{it.target_doc}</span>}
               </div>
               <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.6 }}>{it.question}</div>
+              {qt === 'paraphrase' && it.original_question && (
+                <div style={{ fontSize: 12, color: 'var(--text-3)', lineHeight: 1.7, marginTop: 4, borderLeft: '3px solid var(--border)', paddingLeft: 8 }}>
+                  改写前：{it.original_question}
+                  <span className="muted" style={{ marginLeft: 8, fontSize: 11 }}>（上方问题为改写后问法）</span>
+                </div>
+              )}
               <div style={{ fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.7, marginTop: 4 }}>
                 <b>标准答案：</b>{it.expected_answer}
               </div>

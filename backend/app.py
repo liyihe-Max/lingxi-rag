@@ -325,6 +325,9 @@ _QTYPE_PROMPTS = {
         "   - 调整语序、用同义词替换，让问题与原文措辞重合度尽量低；\n"
         "2. 问题不得直接照抄原文句子，不得出现原文中的关键术语原词（答案里可以有）；\n"
         "3. 换说法后语义必须仍唯一指向原文那个答案，不得产生歧义；\n"
+        "4. 每题额外输出 original_question 字段：改写前用文档规范术语的直白问法"
+        "（如改写后是'毁约要赔多少钱'，改写前就是'违约金的比例是多少'），"
+        "供人工对比查看改写了什么；question 字段仍是改写后的问法；\n"
     ),
     "reasoning": (
         "请严格依据文档原文出 {n} 道中文【单文档推理类】问答题。\n"
@@ -587,7 +590,7 @@ async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix
         a = str(it.get("expected_answer") or "").strip()
         if not q or not a:
             continue
-        items.append({
+        item = {
             "id": f"{id_prefix}-{i + 1:03d}",
             "question": q,
             "expected_answer": a,
@@ -595,7 +598,13 @@ async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix
             "doc_index": it.get("doc_index"),
             "evidence": str(it.get("evidence") or "").strip(),
             "type": qtype,
-        })
+        }
+        # 改写题带"改写前"直白问法，前端对比展示（2026-12-03 用户要求）
+        if qtype == "paraphrase":
+            oq = str(it.get("original_question") or "").strip()
+            if oq:
+                item["original_question"] = oq
+        items.append(item)
     if not items:
         return [], f"{qtype} 模型返回的题目均不合法"
     return items, None

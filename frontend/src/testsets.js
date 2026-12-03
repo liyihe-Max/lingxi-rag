@@ -102,6 +102,11 @@ export function normalizeTestset(arr, fallbackCat = '') {
     if (it.review && typeof it.review === 'object') {
       row.review = { status: String(it.review.status || ''), reason: it.review.reason || undefined };
     }
+    // 同义改写题的「改写前」直白问法（2026-12-04）：question 为改写后问法，随卷保留供预览对比
+    if (it.original_question) {
+      const oq = String(it.original_question).trim();
+      if (oq) row.original_question = oq;
+    }
     items.push(row);
   });
   if (!items.length) return { ok: false, error: '没有一道题包含 question 与 expected_answer' };
