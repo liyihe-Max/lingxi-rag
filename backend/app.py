@@ -401,6 +401,37 @@ def _verify_item(it: dict, passages: list) -> dict:
     hits = sum(1 for x in parts if _ev_norm(x) and _ev_norm(x) in src_n)
     it["evidence_verified"] = bool(parts) and hits == len(parts)
     it["evidence_hit_ratio"] = round(hits / len(parts), 2) if parts else 0
+    # 推理题纯度硬校验（2026-12-03 用户抓出 R-006 伪推理后加）：
+    # 出题模型会把一句长句拆成两半冒充"多处综合"。程序定位各段依据在原文的位置：
+    #   ① 只有一段依据 → 不是推理；② 各段紧挨（间隔<30字，即同句/相邻分句）→ 伪推理；
+    #   ③ 标准答案能在原文单句里完整找到 → 事实题冒充。命中任一 → reasoning_pseudo 标记，
+    # 主循环据此剔除重出（不靠模型自觉，双盲复核只管答案一致性拦不住这类）。
+    if it.get("type") == "reasoning":
+        pseudo = None
+        if len(parts) < 2:
+            pseudo = "依据只有一段，不构成多处综合"
+        else:
+            spans = []
+            for x in parts:
+                xn = _ev_norm(x)
+                pos = src_n.find(xn) if xn else -1
+                if pos >= 0:
+                    spans.append((pos, pos + len(xn)))
+            if len(spans) == len(parts):
+                spans.sort()
+                gap = min(b[0] - a[1] for a, b in zip(spans, spans[1:]))
+                if gap < 30:
+                    pseudo = f"各段依据在原文中紧挨（间隔{gap}字），实为同一句/相邻分句"
+        if not pseudo:
+            ans_n = _ev_norm(it.get("expected_answer"))
+            if ans_n and len(ans_n) >= 8:
+                # 单句粒度找答案：按句号/分号/换行切原文，答案完整落在某一句内 → 伪推理
+                for sent in _re.split(r"[。；;\n]", src):
+                    if ans_n in _ev_norm(sent):
+                        pseudo = "标准答案可在原文单句内完整找到，属事实题"
+                        break
+        if pseudo:
+            it["reasoning_pseudo"] = pseudo
     return it
 
 
@@ -1012,8 +1043,12 @@ async def _gen_testset_core(body: dict, job: dict):
                 if err:
                     errors.append(err)
                 batch = []
+                n_pseudo = 0
                 for it in got:
                     it = _verify_item(it, passages)
+                    if it.get("reasoning_pseudo"):
+                        n_pseudo += 1   # 伪推理：进双盲前就拦下（省复核额度）
+                        continue
                     td = it["target_doc"]
                     batch.append({
                         **it,
@@ -1021,6 +1056,9 @@ async def _gen_testset_core(body: dict, job: dict):
                         "target_doc_ids": [td] if td else [],
                         "category": str(body.get("category") or ""),
                     })
+                if n_pseudo:
+                    errors.append(f"{qt} 第{rnd + 1}轮：{n_pseudo} 题伪推理被剔除（依据同段/紧挨或答案单句可抄）"
+                                  + ("并重出" if rnd + 1 < rounds else ""))
                 n_drop = 0
                 if do_blind and batch:
                     job["reviewing"] = qt
