@@ -86,6 +86,23 @@ function TestsetPreviewModal({ name, items, onClose, testsetId, onDeleted }) {
           </button>
         ))}
       </div>
+      {(() => {
+        // 文档覆盖统计：考卷代表性一眼可见（每份来源文档出了几题）
+        const byDoc = {};
+        items.forEach((it) => { const d = it.target_doc || '（未标注）'; byDoc[d] = (byDoc[d] || 0) + 1; });
+        const docs = Object.entries(byDoc).sort((a, b) => b[1] - a[1]);
+        if (docs.length <= 1) return null;
+        return (
+          <div style={{ fontSize: 12, color: 'var(--text-2)', marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <b style={{ color: 'var(--text-1)' }}>覆盖 {docs.length} 份文档：</b>
+            {docs.map(([d, n]) => (
+              <span key={d} className="badge badge-blue" title={`${d}：${n} 题`} style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {d} ×{n}
+              </span>
+            ))}
+          </div>
+        );
+      })()}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '55vh', overflowY: 'auto', paddingRight: 4 }}>
         {shown.map((it, i) => {
           const qt = qtypeOf(it);

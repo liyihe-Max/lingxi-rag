@@ -516,9 +516,10 @@ async def _blind_review(items: list, passages: list, job: dict) -> tuple[list, l
     return kept, dropped
 
 
-async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix: str):
-    """单题型出题：调 chat 模型 → 容错解析 JSON 数组。返回 (items, error)。"""
-    prompt = _QTYPE_PROMPTS[qtype].format(n=n) + _QTYPE_COMMON + f"文档原文：\n{material}"
+async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix: str, extra: str = ""):
+    """单题型出题：调 chat 模型 → 容错解析 JSON 数组。返回 (items, error)。
+    extra：附加约束（如按文档配额），拼在通用要求之后。"""
+    prompt = _QTYPE_PROMPTS[qtype].format(n=n) + _QTYPE_COMMON + (extra or "") + f"文档原文：\n{material}"
     try:
         r = await c.post(
             "/api/v1/chat/completions",
@@ -945,12 +946,33 @@ async def _gen_testset_core(body: dict, job: dict):
     if not passages:
         raise RuntimeError("未取到任何文档内容（可能尚未解析完成）")
 
-    # 2) 分题型交给 chat 模型出题。推理题给更长的单文档素材（上限 60000），
-    #    事实/改写题沿用 24000 上限。每题型独立调用，一类失败不影响其他类。
-    # 素材带编号：LLM 只报 doc_index，文件名由程序回填（出卷质检第一道闸）
-    material_std = "\n\n".join(f"【文档#{i + 1}：{p['doc']}】\n{p['text']}" for i, p in enumerate(passages))[:24000]
-    material_long = "\n\n".join(f"【文档#{i + 1}：{p['doc']}】\n{p['text']}" for i, p in enumerate(passages))[:60000]
+    # 2) 分题型交给 chat 模型出题。素材带编号：LLM 只报 doc_index，文件名由程序回填。
+    # 覆盖性（2026-12-03 用户拍板）：多文档时按文档均分名额、分批喂料——
+    # 旧版整拼后一刀切前 24000 字，排前的大文档吃光额度，后面的文档进不了考卷。
+    # 现在每批最多 3 个文档，每文档素材额度批内均分（大小文档同权），
+    # 出题指令写明每文档保底题数；某文档出不够时缺额匀给其它文档并记录。
     prefix = {"fact": "F", "paraphrase": "P", "reasoning": "R"}
+    multi_doc = len(passages) > 1
+
+    def _doc_batches(qt: str, order=None):
+        """把文档切批：每批≤3个，批内每文档字数均分（推理题批上限 60000，其余 24000）。
+        order：文档下标的出题顺序（默认原序；缺额补题时按已收题数升序，弱文档优先）。"""
+        cap = 60000 if qt == "reasoning" else 24000
+        idxs = order if order is not None else list(range(len(passages)))
+        size = 3 if multi_doc else len(idxs)
+        out = []
+        for s in range(0, len(idxs), size):
+            grp_idx = idxs[s:s + size]
+            grp = [passages[i] for i in grp_idx]
+            per = max(1500, cap // len(grp))
+            mat = "\n\n".join(f"【文档#{i + 1}：{p['doc']}】\n{p['text'][:per]}" for i, p in zip(grp_idx, grp))
+            out.append((grp_idx, grp, mat))
+        return out
+
+    def _spread(n: int, k: int):
+        """n 题尽量均分到 k 个文档：返回长度 k 的配额列表（前 n%k 个多 1）。"""
+        b, e = divmod(max(0, n), k)
+        return [b + (1 if i < e else 0) for i in range(k)]
     items, errors = [], []
     # 双盲复核可关（body.blind_review=false，兼容旧测试脚本）；默认开。
     do_blind = body.get("blind_review", True) is not False and bool(BAILIAN["key"])
@@ -958,15 +980,35 @@ async def _gen_testset_core(body: dict, job: dict):
         for qt in qtypes:
             if job.get("status") == "cancelled":
                 break  # 用户已取消：不再出后续题型
-            mat = material_long if qt == "reasoning" else material_std
-            need = quota[qt]
             accepted = []
             seq = 0
-            dropped_total = 0
-            for rnd in range(_BLIND_ROUNDS if do_blind else 1):
-                if job.get("status") == "cancelled":
-                    break
-                got, err = await _gen_one_type(c, headers, qt, need, mat, prefix[qt])
+            rounds = _BLIND_ROUNDS if do_blind else 1
+            batches = _doc_batches(qt)
+            # 每文档保底配额：总配额均分到所有文档（跨批累计）。
+            # 配额 < 文档数时（如 7 题 10 文档）不能 spread 出 0——0 配额文档会被整批跳过。
+            # 改为每文档先保 1（超出总配额的部分靠收题时总额控制），保证每份都进素材。
+            if multi_doc:
+                doc_quota = [max(1, q) for q in _spread(quota[qt], len(passages))]
+            else:
+                doc_quota = [quota[qt]]
+            doc_taken = [0] * len(passages)
+
+            async def _one_call(grp_idx, grp, mat, need_map, rnd):
+                """对一批文档出 need_map 指定的题；质检+双盲后按文档配额收题。
+                grp_idx：本批文档在 passages 里的真实下标（素材编号=下标+1）。"""
+                nonlocal seq
+                total_need = sum(need_map)
+                if total_need <= 0:
+                    return 0, 0
+                extra = ""
+                if multi_doc and len(grp) > 1:
+                    lines = "、".join(f"文档#{idx + 1}（{p['doc']}）恰好 {need_map[i]} 题"
+                                     for i, (idx, p) in enumerate(zip(grp_idx, grp)) if need_map[i] > 0)
+                    extra = (f"e. 【覆盖硬约束】本批共 {len(grp)} 份文档，题目必须按此配额分布：{lines}。"
+                             f"禁止把名额挪给别的文档——每份文档的题数必须达到指定值；"
+                             f"英文文档同样必须出中文题（题干与答案用中文，术语可保留英文原词）。"
+                             f"只有某份文档内容确实无法支撑任何问题时才允许少出。\n\n")
+                got, err = await _gen_one_type(c, headers, qt, total_need, mat, prefix[qt], extra)
                 if err:
                     errors.append(err)
                 batch = []
@@ -979,25 +1021,116 @@ async def _gen_testset_core(body: dict, job: dict):
                         "target_doc_ids": [td] if td else [],
                         "category": str(body.get("category") or ""),
                     })
+                n_drop = 0
                 if do_blind and batch:
-                    job["reviewing"] = qt   # 前端进度可见"复核中"
+                    job["reviewing"] = qt
                     _save_job(job)
                     kept, dropped = await _blind_review(batch, passages, job)
                     job["reviewing"] = None
-                    dropped_total += len(dropped)
+                    n_drop = len(dropped)
                     if dropped:
                         errors.append(f"{qt} 第{rnd + 1}轮：{len(dropped)} 题双盲复核不一致，已剔除"
-                                      + ("并重出" if rnd + 1 < _BLIND_ROUNDS and len(accepted) + len(kept) < quota[qt] else ""))
+                                      + ("并重出" if rnd + 1 < rounds else ""))
                     batch = kept
-                # 编号在收题时统一重排（重出轮次接续，不留空洞）
+                # 收题：先按各文档剩余配额收，超额的暂存（其它文档缺额时可补）。
+                # 总额闸门：len(accepted) 达到题型配额即停（每文档保 1 时配额和可能超总额）
+                overflow = []
+                taken = 0
                 for it in batch:
+                    if len(accepted) >= quota[qt]:
+                        break
+                    idx = next((idx for idx, p in zip(grp_idx, grp) if p["doc"] == it["target_doc"]), None)
+                    if idx is not None and doc_taken[idx] < doc_quota[idx]:
+                        doc_taken[idx] += 1
+                        seq += 1
+                        it["id"] = f"{prefix[qt]}-{seq:03d}"
+                        accepted.append(it)
+                        taken += 1
+                    else:
+                        overflow.append(it)
+                # 本批内互补：批总额未满时，超额题照收（记在其真实来源文档名下，
+                # 该文档超出保底配额没关系——批内其它文档缺额由后续轮次/兜底补）
+                for it in overflow:
+                    if len(accepted) >= quota[qt]:
+                        break
+                    if sum(doc_taken[i] for i in grp_idx) >= sum(doc_quota[i] for i in grp_idx):
+                        break
+                    idx = next((idx for idx, p in zip(grp_idx, grp) if p["doc"] == it["target_doc"]), None)
+                    if idx is None:
+                        continue
+                    doc_taken[idx] += 1
                     seq += 1
                     it["id"] = f"{prefix[qt]}-{seq:03d}"
                     accepted.append(it)
-                need = quota[qt] - len(accepted)
-                if need <= 0 or not got:
-                    break   # 配额已满 / 出题模型这轮没产出（再重试大概率同样失败）
-            items.extend(accepted[:quota[qt]])
+                    taken += 1
+                return taken, n_drop
+
+            for rnd in range(rounds):
+                if job.get("status") == "cancelled":
+                    break
+                progress = 0
+                for grp_idx, grp, mat in batches:
+                    need_map = [max(0, doc_quota[i] - doc_taken[i]) for i in grp_idx]
+                    if sum(need_map) <= 0:
+                        continue
+                    t, _ = await _one_call(grp_idx, grp, mat, need_map, rnd)
+                    progress += t
+                if progress == 0:
+                    break   # 这轮一题都没收到（模型没产出/全被剔除），再重试大概率同样
+            # 覆盖兜底①：零覆盖文档【单独成批】补题——混批时模型总偏向内容更实的文档，
+            # 单独喂它没有别的可挑。每文档最多试 2 次，仍不出就如实记录。
+            if multi_doc and not job.get("status") == "cancelled":
+                for idx in range(len(passages)):
+                    if doc_taken[idx] > 0 or job.get("status") == "cancelled":
+                        continue
+                    p = passages[idx]
+                    per = 60000 if qt == "reasoning" else 24000
+                    mat = f"【文档#{idx + 1}：{p['doc']}】\n{p['text'][:per]}"
+                    want = max(1, doc_quota[idx])
+                    old = doc_quota[idx]
+                    doc_quota[idx] = doc_taken[idx] + want
+                    for attempt in range(2):
+                        t, _ = await _one_call([idx], [p], mat, [want], rounds - 1)
+                        if t > 0:
+                            break
+                    doc_quota[idx] = old
+            # 覆盖兜底②：总额仍缺时，按「已收题数升序」重排分批放开配额补题
+            shortfall = quota[qt] - len(accepted)
+            if shortfall > 0 and not job.get("status") == "cancelled":
+                order = sorted(range(len(passages)), key=lambda i: doc_taken[i])
+                for grp_idx, grp, mat in _doc_batches(qt, order):
+                    if shortfall <= 0:
+                        break
+                    olds = [doc_quota[i] for i in grp_idx]
+                    for i in grp_idx:
+                        doc_quota[i] = doc_taken[i] + shortfall
+                    t, _ = await _one_call(grp_idx, grp, mat,
+                                           [max(0, doc_quota[i] - doc_taken[i]) for i in grp_idx], rounds - 1)
+                    for i, o in zip(grp_idx, olds):
+                        doc_quota[i] = o
+                    shortfall = quota[qt] - len(accepted)
+            # 截断保覆盖：兜底轮可能多收（配额临时抬高），直接切前 N 会把弱文档的题切掉。
+            # 先每文档保 1 题，再按原序补足配额。
+            if len(accepted) > quota[qt]:
+                keep, seen = [], set()
+                for it in accepted:
+                    d = it.get("target_doc")
+                    if d not in seen:
+                        seen.add(d); keep.append(it)
+                for it in accepted:
+                    if len(keep) >= quota[qt]:
+                        break
+                    if it not in keep:
+                        keep.append(it)
+                accepted = keep[:quota[qt]]
+            items.extend(accepted)
+            # 覆盖统计按【最终收进考卷的题】算（doc_taken 含被截断的，不作数）
+            if multi_doc:
+                final_docs = {it.get("target_doc") for it in accepted}
+                uncovered = [p["doc"] for p in passages if p["doc"] not in final_docs]
+                if uncovered:
+                    errors.append(f"{qt}：{len(uncovered)} 份文档未能出题（{'、'.join(uncovered[:3])}"
+                                  + ("等" if len(uncovered) > 3 else "") + "），可能内容过短或不适合该题型")
             if do_blind and len(accepted) < quota[qt]:
                 errors.append(f"{qt}：双盲复核后仅收 {len(accepted)}/{quota[qt]} 题（重出 {_BLIND_ROUNDS} 轮仍未满额）")
             n_bad = sum(1 for x in accepted if not x.get("evidence_verified"))
@@ -1084,6 +1217,22 @@ def _extract_text(data: bytes, filename: str) -> dict:
         return {"text": text}
     if ext in (".xlsx", ".xls"):
         return {"text": _extract_xlsx_text(data)}
+    if ext in (".html", ".htm"):
+        # HTML 优先 bs4 剥标签取正文（markitdown 对政府网等重导航页面会把正文丢了，
+        # 实测 29_十四五规划.html：markitdown 只出 520 字导航，bs4 出 12905 字正文）。
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(data.decode("utf-8", errors="replace"), "html.parser")
+            for t in soup(["script", "style", "nav", "header", "footer", "noscript"]):
+                t.decompose()
+            main = (soup.find(id="UCAP-CONTENT") or soup.find("article")
+                    or soup.find("main") or soup.body or soup)
+            text = main.get_text("\n", strip=True)
+            if len(text) >= 200:
+                return {"text": text}
+        except Exception:
+            pass
+        # bs4 没提出足够内容再退回 markitdown
     if ext in _MD_EXT:
         from markitdown import MarkItDown
         import io as _io
