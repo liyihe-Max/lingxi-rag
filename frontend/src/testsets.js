@@ -21,6 +21,24 @@ export const QTYPES = {
 export const tsName = (d = new Date()) =>
   `${d.toLocaleDateString('zh-CN')} ${d.toTimeString().slice(0, 5)}`;
 
+// 一次性补名（2026-12-03）：时间戳功能上线前保存的自动出卷只有日期没有时分，
+// 用考卷自身的 createdAt（保存时刻≈出题完成时刻）把 HH:MM 补回卷名末尾。
+// 只动 source=generated、名字以「…YYYY/M/D」结尾且无时分的卷；上传/内置卷不碰。幂等。
+export function backfillTsNames() {
+  const list = loadCustomTestsets();
+  let changed = false;
+  const next = list.map((c) => {
+    if (c.source !== 'generated' || !c.createdAt) return c;
+    const m = /^(.*\d{4}\/\d{1,2}\/\d{1,2})$/.exec(String(c.name || '').trim());
+    if (!m) return c;
+    changed = true;
+    const d = new Date(c.createdAt);
+    return { ...c, name: `${m[1]} ${d.toTimeString().slice(0, 5)}` };
+  });
+  if (changed) persist(next);
+  return changed;
+}
+
 export const qtypeOf = (item) => {
   const t = String(item?.type || '');
   return QTYPES[t] ? t : 'fact';

@@ -6,8 +6,11 @@ import { Modal, Banner, Confirm, Loading, Toggle, useClickOutside } from '../ui.
 import * as api from '../api.js';
 import {
   BUILTIN_CATS, loadCustomTestsets, saveCustomTestset,
-  deleteCustomTestset, normalizeTestset, resolveTestset, QTYPES, qtypeOf, qtypeStats, tsName,
+  deleteCustomTestset, normalizeTestset, resolveTestset, QTYPES, qtypeOf, qtypeStats, tsName, backfillTsNames,
 } from '../testsets.js';
+
+// 时间戳功能上线前保存的旧自动出卷：进评测页时把 HH:MM 补回卷名（幂等，见 testsets.js）
+backfillTsNames();
 // 解析质量四指标（照 OmniDocBench 口径拆分：字覆盖 / 编辑距离 / 阅读顺序 / 表格结构）
 import { normText, parseMetrics, classify as classifyParse, looksLikeTable, TH as PM_TH } from '../parseMetrics.js';
 
