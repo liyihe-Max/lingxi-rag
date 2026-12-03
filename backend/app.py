@@ -139,6 +139,15 @@ if _ADMIN_INIT_PW:
 # 无需登录的路径（探活给登录页显示后端状态用；login 本身）
 _AUTH_OPEN = {"/rag/health", "/rag/login"}
 
+# 仅管理员可用的接口（用户拍板 2026-12-03：质量评测 + 检索调试台仅管理员可见可用）。
+# 前端已藏菜单/拦路由，这里同款兜底——权限不靠前端藏。
+# 出题/判分链路只有评测页在用；增强检索 /rag/retrieve 是问答页共用的，不锁（库权限仍生效）。
+_ADMIN_PREFIXES = ("/rag/gen-testset", "/rag/llm-grade")
+
+
+def _admin_only_path(p: str) -> bool:
+    return any(p.startswith(x) for x in _ADMIN_PREFIXES)
+
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
@@ -155,6 +164,8 @@ async def require_login(request: Request, call_next):
     u = AUTH.user_from_token(tok)
     if not u:
         return JSONResponse({"code": 401, "error": "未登录或登录已过期"}, status_code=401)
+    if _admin_only_path(p) and u["role"] != "admin":
+        return JSONResponse({"code": 403, "error": "该功能仅管理员可用"}, status_code=403)
     request.state.user = u
     request.state.token = tok
     return await call_next(request)
