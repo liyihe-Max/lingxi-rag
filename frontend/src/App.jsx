@@ -86,18 +86,15 @@ export default function App() {
                 出题中 {genJob.doneTypes?.length || 0}/{genJob.qtypes?.length || 1} 类 · {genJob.count || 0} 题
               </button>
             )}
-            {evalJob && route.page !== 'eval' && (
+            {/* 顶栏胶囊只显进行中任务的进度（用户约定 2026-12-03）：完成/失败即消失，结果去评测页看 */}
+            {evalJob?.phase === 'running' && route.page !== 'eval' && (
               <button
-                className={`demo-pill${evalJob.phase === 'done' ? ' live' : ''}`}
+                className="demo-pill"
                 style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
                 onClick={() => navigate('eval')}
-                title="点击查看跑分任务"
+                title="点击查看跑分进度"
               >
-                {evalJob.phase === 'running'
-                  ? <><span className="dot" />跑分 {evalJob.rows.length}/{evalJob.total || evalJob.testsetItems?.length || 20}{evalQueueLeft > 0 ? ` · 排队${evalQueueLeft}` : ''}</>
-                  : evalJob.phase === 'done'
-                    ? <><span className="dot" />跑分完成 {Math.round((evalJob.summary?.acc || 0) * 100)}%</>
-                    : <><span className="dot" />跑分失败</>}
+                <span className="dot" />跑分 {evalJob.rows.length}/{evalJob.total || evalJob.testsetItems?.length || 20}{evalQueueLeft > 0 ? ` · 排队${evalQueueLeft}` : ''}
               </button>
             )}
             {labRunningBatch && route.page !== 'retrieval' && (
