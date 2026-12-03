@@ -20,8 +20,15 @@
 // ---------- 归一化 ----------
 // 去 HTML 标签：laws/manual 等结构模板把表格存成 <table><tr><td>，标签字母不是标点，
 // 不去掉会「内容明明在库却判缺失」（艾艾精工持股表实测踩到）。
+// NFKC 拆连体字（2026-12-03 与后端 _ev_norm 同口径）：英文学术 PDF 的 fi/fl 印成
+// 单字符 ﬁ/ﬂ，引文写正常字母，不拆平会"内容明明在库却判缺失"。
 export const normText = (s) => String(s || '')
   .replace(/<[^>]+>/g, ' ')
+  .normalize('NFKC')
+  // 断行连字符还原（与后端 _ev_norm 同口径）：双栏 PDF 把 objective 断成 ob-\njective
+  .replace(/([A-Za-z])-\s*\n\s*([A-Za-z])/g, '$1$2')
+  // 脚注编号剔除（与后端同口径）：公报"人口[5]140828"的 [5] 是上标脚注
+  .replace(/\[\d{1,3}\]/g, '')
   .replace(/[，。？！；：、（）()\[\]【】《》〈〉「」『』"'""''·…—\-\s]/g, '')
   .replace(/,/g, '')
   .toLowerCase();

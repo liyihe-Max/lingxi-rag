@@ -351,8 +351,12 @@ _QTYPE_COMMON = (
     "通用要求：\n"
     "a. 每题用 doc_index 字段标注答案出自哪份文档：填文档段落的编号数字（素材里【文档#N：文件名】的 N），"
     "不要自己写文件名——文件名由程序按编号回填，杜绝标错；\n"
-    "b. evidence 字段【逐字照抄】原文中包含答案依据的句子（事实/改写类不超过80字）："
-    "不得改写、不得增删任何字（包括'累计''应当'这类修饰词）、不得省略号截断后用改写衔接；\n"
+    "b. evidence 字段【逐字照抄】原文中包含答案依据的【连续片段】（事实/改写类不超过80字）："
+    "不得改写、不得增删任何字（包括'累计''应当'这类修饰词）、不得省略号截断后用改写衔接、"
+    "不得跳过中间从句把两头拼起来（要引用就整段连续照抄，宁可多抄几个字）；"
+    "答案在表格里时，照抄该表格【整行】原文（含行内全部数字与分隔符），不得只挑某一列、"
+    "不得把表头的单位/百分号补进数字旁；"
+    "引文会被程序逐字核对，对不上的题直接作废重出；\n"
     "c. expected_answer 写完整、自包含的标准答案（含数字与单位）；\n"
     "d. 只输出 JSON 数组，不要任何解释文字、不要 markdown 代码块。\n"
     "数组每项字段：id（如 Q-001）、question、expected_answer、doc_index、evidence。\n\n"
@@ -362,9 +366,19 @@ _QTYPE_COMMON = (
 import re as _re
 _EV_STRIP = _re.compile(r"[\s，。？！；：、（）()\[\]【】《》〈〉「」『』\"'“”‘’·…—\-,.?!;:]")
 _EV_HTML = _re.compile(r"<[^>]+>")
+# 连体字拆平（2026-12-03 依据待核误判根因①）：英文学术 PDF 排版把 fi/fl 印成单字符
+# ﬁ/ﬂ，模型引文写正常字母，逐字比对必假错。NFKC 把 ﬁ→fi、全角→半角统一拆平。
+import unicodedata as _unicodedata
 def _ev_norm(s: str) -> str:
     # 先去 HTML 标签（与前端 evNorm 同口径）：laws/manual 模板把表格存成 <table> HTML
     s = _EV_HTML.sub(" ", str(s or ""))
+    s = _unicodedata.normalize("NFKC", s)
+    # 断行连字符还原（根因⑤）：双栏窄行排版把 objective 断成 "ob-\njective"，
+    # 模型引文写完整词，比对前把「字母-换行字母」还原成整词（仅换行场景，不动真连字符）
+    s = _re.sub(r"([A-Za-z])-\s*\n\s*([A-Za-z])", r"\1\2", s)
+    # 脚注编号剔除（根因⑥配套）：素材提取已删上标脚注，但模型引文可能带 [5] 字样
+    # （旧卷/模型自己补的），比对前把 [数字] 统一去掉，两边口径一致
+    s = _re.sub(r"\[\d{1,3}\]", "", s)
     return _EV_STRIP.sub("", s).lower()
 
 def _verify_item(it: dict, passages: list) -> dict:
@@ -1086,10 +1100,17 @@ async def _gen_testset_core(body: dict, job: dict):
                     errors.append(err)
                 batch = []
                 n_pseudo = 0
+                n_evfail = 0
                 for it in got:
                     it = _verify_item(it, passages)
                     if it.get("reasoning_pseudo"):
                         n_pseudo += 1   # 伪推理：进双盲前就拦下（省复核额度）
+                        continue
+                    # 依据逐字核不上 → 剔除重出（2026-12-03 用户拍板：不再挂黄牌放行）。
+                    # 提取器已修连体字/双栏/表格三类假错，剩下的核不上就是模型转述/拼接
+                    # 引文，重出比标记更可信。重出仍不过由轮次上限兜住，如实记缺额。
+                    if not it.get("evidence_verified"):
+                        n_evfail += 1
                         continue
                     td = it["target_doc"]
                     batch.append({
@@ -1100,6 +1121,9 @@ async def _gen_testset_core(body: dict, job: dict):
                     })
                 if n_pseudo:
                     errors.append(f"{qt} 第{rnd + 1}轮：{n_pseudo} 题伪推理被剔除（依据同段/紧挨或答案单句可抄）"
+                                  + ("并重出" if rnd + 1 < rounds else ""))
+                if n_evfail:
+                    errors.append(f"{qt} 第{rnd + 1}轮：{n_evfail} 题引文未能逐字命中原文被剔除（模型转述/拼接引文）"
                                   + ("并重出" if rnd + 1 < rounds else ""))
                 n_drop = 0
                 if do_blind and batch:
@@ -1211,11 +1235,8 @@ async def _gen_testset_core(body: dict, job: dict):
                 if uncovered:
                     errors.append(f"{qt}：{len(uncovered)} 份文档未能出题（{'、'.join(uncovered[:3])}"
                                   + ("等" if len(uncovered) > 3 else "") + "），可能内容过短或不适合该题型")
-            if do_blind and len(accepted) < quota[qt]:
-                errors.append(f"{qt}：双盲复核后仅收 {len(accepted)}/{quota[qt]} 题（重出 {_BLIND_ROUNDS} 轮仍未满额）")
-            n_bad = sum(1 for x in accepted if not x.get("evidence_verified"))
-            if n_bad:
-                errors.append(f"{qt}：{n_bad} 题的 evidence 未能逐字命中出题素材（已标记，建议人工复核或重出）")
+            if len(accepted) < quota[qt]:
+                errors.append(f"{qt}：质检+双盲后仅收 {len(accepted)}/{quota[qt]} 题（重出 {rounds} 轮仍未满额，宁缺毋滥）")
             n_rev_err = sum(1 for x in accepted if x.get("review", {}).get("status") == "error")
             if n_rev_err:
                 errors.append(f"{qt}：{n_rev_err} 题未能完成双盲复核（百炼调用失败，已保留并标记，建议人工抽查）")
@@ -1238,12 +1259,58 @@ async def _gen_testset_core(body: dict, job: dict):
 DOC_TEXT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doc_texts")
 os.makedirs(DOC_TEXT_DIR, exist_ok=True)
 
+def _pdf_col_split(pg) -> float | None:
+    """检测双栏排版的分栏 x 坐标（2026-12-03 依据待核误判根因②）。
+    BERT 等双栏论文，pdfplumber 默认把左右栏同一水平行的字串成一行，句子被拦腰
+    打断，模型引文永远对不上。判据=「行首 x 聚类」：聚行后统计长行（≥15字符，
+    滤掉表格/标题）的行首 x0，左簇在页面左侧 35% 内、右簇在 40%~75% 且各 ≥8 行
+    才算双栏（表格列起点也会聚簇，但行数阈值+区间约束可排除）。中缝空白带法
+    会被跨栏公式/表格踩掉，弃用。单栏返回 None。"""
+    chars = [c for c in pg.chars if str(c.get("text") or "").strip()
+             and c.get("upright") is not False]
+    if len(chars) < 200:
+        return None
+    from collections import Counter
+    chars = sorted(chars, key=lambda c: (c["top"], c["x0"]))
+    lines, cur = [], [chars[0]]
+    for c in chars[1:]:
+        if abs(c["top"] - cur[-1]["top"]) <= 2.5:
+            cur.append(c)
+        else:
+            lines.append(cur); cur = [c]
+    lines.append(cur)
+    starts = Counter(int(min(c["x0"] for c in ln) / 4) for ln in lines if len(ln) >= 15)
+    w = pg.width
+    left = [(b, n) for b, n in starts.items() if b * 4 < w * 0.35]
+    right = [(b, n) for b, n in starts.items() if w * 0.4 < b * 4 < w * 0.75]
+    if not left or not right:
+        return None
+    lb = max(left, key=lambda x: x[1])
+    rb = max(right, key=lambda x: x[1])
+    if lb[1] < 8 or rb[1] < 8:
+        return None
+    return rb[0] * 4 - 4  # 右栏行首即右栏左边界，往左让 4pt 容差
+
+
+def _pdf_page_text(pg) -> str:
+    """单页提取：先滤掉非正立字符（arXiv 侧边竖排水印，upright=False，2026-12-03
+    依据待核误判根因④：水印串进正文句子中间），再双栏分栏逐栏读、单栏整页读。"""
+    if any(c.get("upright") is False for c in pg.chars):
+        pg = pg.filter(lambda obj: not (obj.get("object_type") == "char" and obj.get("upright") is False))
+    mid = _pdf_col_split(pg)
+    if mid is None:
+        return pg.extract_text() or ""
+    left = pg.crop((0, 0, mid, pg.height)).extract_text() or ""
+    right = pg.crop((mid, 0, pg.width, pg.height)).extract_text() or ""
+    return left + "\n" + right
+
+
 def _extract_pdf_text(data: bytes) -> str:
-    """PDF 提取主路：pdfplumber（MIT，可随项目商用分发）。"""
+    """PDF 提取主路：pdfplumber（MIT，可随项目商用分发）。双栏自动分栏。"""
     import io as _io
     import pdfplumber
     with pdfplumber.open(_io.BytesIO(data)) as pdf:
-        return "\n".join(page.extract_text() or "" for page in pdf.pages)
+        return "\n".join(_pdf_page_text(page) for page in pdf.pages)
 
 def _pdf_pages_text(data: bytes) -> list:
     """逐页文本（丢失定位用）：返回每页字符串列表。pdfplumber 优先，异常页回退 PyMuPDF。"""
@@ -1305,8 +1372,27 @@ def _extract_text(data: bytes, filename: str) -> dict:
             soup = BeautifulSoup(data.decode("utf-8", errors="replace"), "html.parser")
             for t in soup(["script", "style", "nav", "header", "footer", "noscript"]):
                 t.decompose()
+            # 上标脚注剔除（2026-12-03 依据待核误判根因⑥）：政府公报"人口[5]140828"
+            # 的 [5] 是上标 span，拍平后混进数字（"人口5140828"），引文永远对不上。
+            for t in soup.find_all("sup"):
+                t.decompose()
+            for t in soup.find_all("span"):
+                if "vertical-align:super" in (t.get("style") or "").replace(" ", ""):
+                    t.decompose()
             main = (soup.find(id="UCAP-CONTENT") or soup.find("article")
                     or soup.find("main") or soup.body or soup)
+            # 表格转 Markdown（2026-12-03 依据待核误判根因③）：get_text 把表格拍平后
+            # "万人/%"在表头、数字在表体，相距几百字，模型引用时把表头单位补进数字旁
+            # （如"31031万人，22.0%"）是合理转述，却永远逐字对不上。转 Markdown 行
+            # 让每行数字自带语义近邻，同时表格结构对出题模型也更可读。
+            for tbl in main.find_all("table"):
+                rows = []
+                for tr in tbl.find_all("tr"):
+                    cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+                    if cells:
+                        rows.append("| " + " | ".join(cells) + " |")
+                if rows:
+                    tbl.replace_with("\n" + "\n".join(rows) + "\n")
             text = main.get_text("\n", strip=True)
             if len(text) >= 200:
                 return {"text": text}
