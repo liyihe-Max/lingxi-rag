@@ -474,6 +474,13 @@ export default function ChatPage() {
   const [activeQ, setActiveQ] = useState(null);
   const [outlineLeft, setOutlineLeft] = useState(null);
   const [outlineHidden, setOutlineHidden] = useState(false);
+  const [panelRight, setPanelRight] = useState(null);
+  const lockRef = useRef(null);
+  const jumpTo = (id) => {
+    lockRef.current = { id, until: Date.now() + 1200 };
+    setActiveQ(id);
+    jumpRef.current?.querySelector(`[data-mid="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
   const outlinePanelRef = useRef(null);
   const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
@@ -541,6 +548,8 @@ export default function ChatPage() {
       // 刻度列宽约20px；左缘与头像右缘间隙<8px 即隐藏
       setOutlineLeft(left);
       setOutlineHidden(avatarRight > 0 && left < avatarRight + 8);
+      // 面板右缘锚定刻度列右缘（向左展开），不随内容宽度漂移、不超出聊天区
+      setPanelRight(Math.max(8, main.clientWidth - left - 20));
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -568,11 +577,24 @@ export default function ChatPage() {
         setActiveQ(nodes[nodes.length - 1].getAttribute('data-mid'));
         return;
       }
-      const mid = el.getBoundingClientRect().top + el.clientHeight * 0.4;
+      // 点击跳转锁定（2026-12-04 修：点倒数第二项后页面不动却加粗倒数第三——
+      // 滚动判定覆盖了用户显式选择）。点击后 1.2s 内以点击项为准。
+      if (lockRef.current && Date.now() < lockRef.current.until) {
+        setActiveQ(lockRef.current.id);
+        return;
+      }
+      // 视口内可见的问句中取最后一条（中心线判定在跳转后易错选上一条）
+      const top = el.getBoundingClientRect().top;
+      const bottom = top + el.clientHeight * 0.8;
       let cur = null;
       nodes.forEach((n) => {
-        if (n.getBoundingClientRect().top <= mid) cur = n.getAttribute('data-mid');
+        const r = n.getBoundingClientRect();
+        if (r.top <= bottom && r.bottom >= top) cur = n.getAttribute('data-mid');
       });
+      if (!cur) {
+        const mid = top + el.clientHeight * 0.4;
+        nodes.forEach((n) => { if (n.getBoundingClientRect().top <= mid) cur = n.getAttribute('data-mid'); });
+      }
       setActiveQ(cur || nodes[0].getAttribute('data-mid'));
     };
     onScroll();
@@ -686,14 +708,15 @@ export default function ChatPage() {
             <div className="q-outline-ticks">
               {list.map((m) => m.role === 'user' ? (
                 <button key={m.id} className={`q-tick${activeQ === m.id ? ' active' : ''}`} title={m.content}
-                  onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }} />
+                  onClick={() => jumpTo(m.id)} />
               ) : null)}
             </div>
-            <div className="q-outline-panel" ref={outlinePanelRef}>
+            <div className="q-outline-panel" ref={outlinePanelRef}
+              style={panelRight != null ? { position: 'absolute', right: panelRight, top: '50%', transform: 'translateY(-50%)' } : undefined}>
               <div className="q-outline-head">本会话问题 · {list.filter((m) => m.role === 'user').length}</div>
               {list.map((m) => m.role === 'user' ? (
                 <button key={m.id} className={`q-outline-item${activeQ === m.id ? ' active' : ''}`}
-                  onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}>
+                  onClick={() => jumpTo(m.id)}>
                   {m.content}
                 </button>
               ) : null)}
