@@ -248,6 +248,8 @@ a { color: var(--primary); text-decoration: none; }
 /* 问题大纲浮层（右侧刻度+悬停展开；离开立即收起；当前问题加粗加深） */
 .chat-main { position: relative; }
 .q-outline { position: absolute; right: 6px; top: 60px; bottom: 110px; display: flex; align-items: center; gap: 6px; z-index: 30; }
+/* 刻度让位：正文右侧留出刻度通道，进度条/气泡不贴刻度 */
+.chat-scroll .chat-inner { padding-right: 34px; }
 .q-outline-ticks { display: flex; flex-direction: column; gap: 11px; align-items: flex-end; padding: 8px 4px; }
 .q-tick { width: 12px; height: 2px; border-radius: 1px; border: none; background: #d3d1c7; cursor: pointer; padding: 0; transition: background 0.12s, width 0.12s; }
 .q-tick:hover { background: #888780; }
@@ -274,16 +276,17 @@ a { color: var(--primary); text-decoration: none; }
 .ans-stages { display: flex; gap: 14px; font-size: 12px; color: var(--text-3); margin-bottom: 7px; flex-wrap: wrap; }
 .ans-stage.done { color: #15803d; }
 .ans-stage.on { color: var(--primary); font-weight: 600; }
-.ans-track { height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.ans-track { height: 6px; border-radius: 999px; background: #e8e6df; overflow: hidden; }
 .ans-fill {
-  height: 100%; border-radius: 999px; background: var(--primary);
+  height: 100%; border-radius: 999px; background: #85b7eb;
   position: relative; overflow: hidden; transition: width 0.25s ease;
 }
 .ans-shine {
   position: absolute; inset: 0;
-  background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,0.75) 50%, transparent 80%);
+  background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,0.9) 50%, transparent 80%);
   background-size: 200% 100%; animation: ans-shine 1.6s linear infinite;
 }
+.ans-stage.on { color: #378add; }
 @keyframes ans-shine { to { background-position: -200% 0; } }
 
 /* 历史记录弹窗 */
