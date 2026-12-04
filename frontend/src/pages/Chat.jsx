@@ -74,70 +74,60 @@ function NewSessionModal({ onClose }) {
   );
 }
 
-function SessionSettings({ session, onClose }) {
-  const { categoryDatasets, updateSession, toast } = useStore();
-  const [ids, setIds] = useState(session.dataset_ids || []);
-  const [topN, setTopN] = useState(session.top_n ?? 20);
-  const [threshold, setThreshold] = useState(session.similarity_threshold ?? 0);
-  const [saving, setSaving] = useState(false);
-  const toggleDs = (id) => setIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
-  const submit = async () => {
-    setSaving(true);
-    try {
-      await updateSession(session.id, { dataset_ids: ids, top_n: topN, similarity_threshold: threshold });
-      onClose();
-    } catch (e) { toast(`保存失败：${e.message}`, 'error'); setSaving(false); }
-  };
+// 历史记录（2026-12-04 用户拍板，参考 open-webui「列表轻、详情重」+ LibreChat 懒加载口径）：
+// 打开弹窗才拉当前会话消息（详情重），按时间正序渲染，只读可复制；不预拉全部会话。
+function HistoryModal({ session, onClose }) {
+  const { messages } = useStore();
+  const list = messages[session.id] || [];
   return (
-    <Modal
-      title="会话设置"
-      onClose={onClose}
-      footer={
-        <>
-          <button className="btn" onClick={onClose}>取消</button>
-          <button className="btn btn-primary" disabled={!ids.length || saving} onClick={submit}>保存</button>
-        </>
-      }
-    >
-      <Field label="检索知识库（可多选）" required hint={!ids.length ? '至少选择一个知识库' : `已选 ${ids.length} 个库，回答将跨库检索`}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
-          {categoryDatasets.map((d) => (
-            <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', border: `1px solid ${ids.includes(d.id) ? 'var(--primary-border)' : 'var(--border)'}`, background: ids.includes(d.id) ? 'var(--primary-soft)' : 'var(--bg)', borderRadius: 10, cursor: 'pointer', fontSize: 13 }}>
-              <input type="checkbox" className="checkbox" checked={ids.includes(d.id)} onChange={() => toggleDs(d.id)} />
-              <span>{catInfo(d.name)?.icon || '📚'}</span>
-              <span style={{ flex: 1, fontWeight: 600 }}>{displayName(d.name)}</span>
-              <span className="muted" style={{ fontSize: 12 }}>{d.chunk_count ?? 0} 切片</span>
-            </label>
+    <Modal title={`历史记录 · ${displayName(String(session.name || '').replace(/-chat$/, ''))}`} onClose={onClose} wide footer={
+      <button className="btn" onClick={onClose}>关闭</button>
+    }>
+      {list.length === 0 ? (
+        <p className="muted" style={{ fontSize: 13, textAlign: 'center', padding: 20 }}>
+          本会话暂无历史消息（消息存于当前浏览器，退出登录或换浏览器后不保留）
+        </p>
+      ) : (
+        <div className="hist-list">
+          {list.map((m) => (
+            <div key={m.id} className={`hist-item ${m.role === 'user' ? 'user' : 'ai'}`}>
+              <div className="hist-role">{m.role === 'user' ? '问' : '答'}</div>
+              <div className="hist-body">
+                <div className="hist-text">{m.content || (m.streaming ? '（生成中…）' : m.error ? `（失败：${m.error}）` : '（空）')}</div>
+                {m.ts && <div className="hist-ts">{new Date(m.ts).toLocaleString('zh-CN', { hour12: false })}</div>}
+              </div>
+            </div>
           ))}
         </div>
-      </Field>
-      <div className="field-row">
-        <Field label="top_n" hint="实测推荐 20">
-          <input className="input" type="number" min={1} max={100} value={topN} onChange={(e) => setTopN(Math.max(1, Math.min(100, Number(e.target.value) || 20)))} />
-        </Field>
-        <Field label={`相似度阈值：${Number(threshold).toFixed(2)}`} hint="实测推荐 0，表示不过滤">
-          <input type="range" min={0} max={1} step={0.05} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} style={{ width: '100%', accentColor: 'var(--primary)' }} aria-label="相似度阈值" />
-        </Field>
-      </div>
+      )}
     </Modal>
   );
 }
 
 // P1-7 👎 原因选择弹窗：必选原因才算反馈成立；存完整现场供"真实错题"转考卷
-// 会话编辑（2026-12-04 用户拍板：重命名按钮升级为编辑，支持改所用知识库）
+// 会话编辑（2026-12-04 用户拍板）：改名+换知识库+检索参数。
+// 知识库/参数仅管理员与可编辑可见可改；只读账号只能改名。
 function RenameSessionModal({ session, onClose }) {
   const { updateSession, toast, categoryDatasets } = useStore();
+  const role = api.getSavedUser()?.role;
+  const canEditParams = role === 'admin' || role === 'developer' || role === 'editor';
   const [name, setName] = useState(String(session.name || '').replace(/-chat$/, ''));
   const [ids, setIds] = useState(session.dataset_ids || []);
+  const [topN, setTopN] = useState(session.top_n ?? 20);
+  const [threshold, setThreshold] = useState(session.similarity_threshold ?? 0);
   const [busy, setBusy] = useState(false);
   const toggleDs = (id) => setIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   const submit = async () => {
-    if (busy || !name.trim() || !ids.length) return;
+    if (busy || !name.trim() || (canEditParams && !ids.length)) return;
     setBusy(true);
     try {
       const patch = { name: name.trim() };
-      const old = [...(session.dataset_ids || [])].sort().join(',');
-      if ([...ids].sort().join(',') !== old) patch.dataset_ids = ids;
+      if (canEditParams) {
+        const old = [...(session.dataset_ids || [])].sort().join(',');
+        if ([...ids].sort().join(',') !== old) patch.dataset_ids = ids;
+        if (topN !== (session.top_n ?? 20)) patch.top_n = topN;
+        if (threshold !== (session.similarity_threshold ?? 0)) patch.similarity_threshold = threshold;
+      }
       await updateSession(session.id, patch);
       onClose();
     } catch (e) {
@@ -149,23 +139,35 @@ function RenameSessionModal({ session, onClose }) {
     <Modal title="编辑会话" onClose={onClose} footer={
       <>
         <button className="btn" onClick={onClose}>取消</button>
-        <button className="btn btn-primary" disabled={!name.trim() || !ids.length || busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
+        <button className="btn btn-primary" disabled={!name.trim() || (canEditParams && !ids.length) || busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
       </>
     }>
       <Field label="会话名称" required>
         <input className="input" value={name} maxLength={40} onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
       </Field>
-      <Field label="检索知识库（可多选）" required hint="改绑后下一轮问答即按新知识库检索；历史回答不变">
-        <div className="ds-picker">
-          {categoryDatasets.map((d) => (
-            <label key={d.id} className={`ds-pick${ids.includes(d.id) ? ' on' : ''}`}>
-              <input type="checkbox" checked={ids.includes(d.id)} onChange={() => toggleDs(d.id)} />
-              <span>{displayName(d.name)}</span>
-            </label>
-          ))}
-        </div>
-      </Field>
+      {canEditParams && (
+        <>
+          <Field label="检索知识库（可多选）" required hint="改绑后下一轮问答即按新知识库检索；历史回答不变">
+            <div className="ds-picker">
+              {categoryDatasets.map((d) => (
+                <label key={d.id} className={`ds-pick${ids.includes(d.id) ? ' on' : ''}`}>
+                  <input type="checkbox" checked={ids.includes(d.id)} onChange={() => toggleDs(d.id)} />
+                  <span>{displayName(d.name)}</span>
+                </label>
+              ))}
+            </div>
+          </Field>
+          <div className="field-row">
+            <Field label="top_n" hint="实测推荐 20">
+              <input className="input" type="number" min={1} max={100} value={topN} onChange={(e) => setTopN(Math.max(1, Math.min(100, Number(e.target.value) || 20)))} />
+            </Field>
+            <Field label={`相似度阈值：${Number(threshold).toFixed(2)}`} hint="实测推荐 0，表示不过滤">
+              <input type="range" min={0} max={1} step={0.05} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} style={{ width: '100%', accentColor: 'var(--primary)' }} aria-label="相似度阈值" />
+            </Field>
+          </div>
+        </>
+      )}
     </Modal>
   );
 }
@@ -514,8 +516,8 @@ export default function ChatPage() {
             {list.some((m) => m.role === 'user') && !generating && (
               <button className="btn btn-sm" onClick={() => regenerate(session.id)}><Icon name="refresh" size={13} />重新生成</button>
             )}
-            {session && isAdmin && (
-              <button className="btn btn-sm" onClick={() => setShowSettings(true)}><Icon name="settings" size={13} />会话设置</button>
+            {session && (
+              <button className="btn btn-sm" onClick={() => setShowSettings(true)}><Icon name="clock" size={13} />历史记录</button>
             )}
           </div>
         </div>
@@ -627,7 +629,7 @@ export default function ChatPage() {
       </div>
 
       {cite && <CiteModal cite={cite.ref} idx={cite.idx} onClose={() => setCite(null)} />}
-      {showSettings && session && isAdmin && <SessionSettings session={session} onClose={() => setShowSettings(false)} />}
+      {showSettings && session && <HistoryModal session={session} onClose={() => setShowSettings(false)} />}
       {renameSession && <RenameSessionModal session={renameSession} onClose={() => setRenameSession(null)} />}
       {newSession && <NewSessionModal onClose={() => setNewSession(false)} />}
       {delSession && (
