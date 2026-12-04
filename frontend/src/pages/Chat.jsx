@@ -6,11 +6,7 @@ import { catInfo, displayName, refPage, CHAT_DEFAULTS } from '../lib.js';
 import { Modal, Confirm, Field, Markdown, Loading, Toggle } from '../ui.jsx';
 import { FB_REASONS, saveFeedback, removeFeedback, getFeedbackByMsg, fbReasonLabel } from '../feedback.js';
 
-const SUGGESTIONS = [
-  '劳动合同期限一年以上不满三年的，试用期最长多久？',
-  '一家公司能在不同网点各开一个基本户吗？',
-  '个人信息处理者处理个人信息需要满足什么条件？',
-];
+
 
 // 源文件预览（2026-12-04 用户拍板：溯源弹窗点文件名预览源文件）
 function SourcePreviewModal({ cite, onClose }) {
@@ -144,35 +140,6 @@ function NewSessionModal({ onClose }) {
   );
 }
 
-// 历史记录（2026-12-04 用户拍板，参考 open-webui「列表轻、详情重」+ LibreChat 懒加载口径）：
-// 打开弹窗才拉当前会话消息（详情重），按时间正序渲染，只读可复制；不预拉全部会话。
-function HistoryModal({ session, onClose }) {
-  const { messages } = useStore();
-  const list = messages[session.id] || [];
-  return (
-    <Modal title={`历史记录 · ${displayName(String(session.name || '').replace(/-chat$/, ''))}`} onClose={onClose} wide footer={
-      <button className="btn" onClick={onClose}>关闭</button>
-    }>
-      {list.length === 0 ? (
-        <p className="muted" style={{ fontSize: 13, textAlign: 'center', padding: 20 }}>
-          本会话暂无历史消息（消息保存在本浏览器，换浏览器/换设备不保留）
-        </p>
-      ) : (
-        <div className="hist-list">
-          {list.map((m) => (
-            <div key={m.id} className={`hist-item ${m.role === 'user' ? 'user' : 'ai'}`}>
-              <div className="hist-role">{m.role === 'user' ? '问' : '答'}</div>
-              <div className="hist-body">
-                <div className="hist-text">{m.content || (m.streaming ? '（生成中…）' : m.error ? `（失败：${m.error}）` : '（空）')}</div>
-                {m.ts && <div className="hist-ts">{new Date(m.ts).toLocaleString('zh-CN', { hour12: false })}</div>}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </Modal>
-  );
-}
 
 // P1-7 👎 原因选择弹窗：必选原因才算反馈成立；存完整现场供"真实错题"转考卷
 // 会话编辑（2026-12-04 用户拍板）：改名+换知识库+检索参数。
@@ -494,14 +461,17 @@ export default function ChatPage() {
   const {
     conn, sessions, activeSessionId, setActiveSessionId, messages, deleteSession,
     sendMessage, stopGeneration, regenerate, retryMessage, generating, navigate, loadChats,
-    chatEnh, setSessionEnh,
+    chatEnh, setSessionEnh, datasets,
   } = useStore();
   const [input, setInput] = useState('');
   const [cite, setCite] = useState(null);
   const [delSession, setDelSession] = useState(null);
   const [renameSession, setRenameSession] = useState(null);
-  const [showSettings, setShowSettings] = useState(false);
-  const isAdmin = ['admin','developer'].includes(api.getSavedUser()?.role);
+  const role = api.getSavedUser()?.role;
+  const isAdmin = ['admin', 'developer'].includes(role);
+  const canEnh = ['admin', 'developer', 'editor'].includes(role); // 只读不给检索增强（2026-12-04 拍板）
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
   const [sideMobile, setSideMobile] = useState(false);
   const scrollRef = useRef(null);
@@ -622,31 +592,60 @@ export default function ChatPage() {
             {list.some((m) => m.role === 'user') && !generating && (
               <button className="btn btn-sm" onClick={() => regenerate(session.id)}><Icon name="refresh" size={13} />重新生成</button>
             )}
-            {session && (
-              <button className="btn btn-sm" onClick={() => setShowSettings(true)}><Icon name="clock" size={13} />历史记录</button>
-            )}
           </div>
         </div>
 
-        <div className="chat-scroll" ref={scrollRef}>
+        {/* 问题大纲浮层（2026-12-04 用户拍板：替代历史记录按钮，参考 WorkBuddy 的
+            右侧悬停刻度+悬停展开问题列表交互思路，自绘实现不抄代码/素材） */}
+        {list.some((m) => m.role === 'user') && (
+          <div className={`q-outline${outlineOpen ? ' open' : ''}`}
+            onMouseEnter={() => setOutlineOpen(true)} onMouseLeave={() => setOutlineOpen(false)}>
+            <div className="q-outline-ticks">
+              {list.map((m, i) => m.role === 'user' ? (
+                <button key={m.id} className="q-tick" title={m.content}
+                  onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }} />
+              ) : null)}
+            </div>
+            <div className="q-outline-panel">
+              <div className="q-outline-head">本会话问题 · {list.filter((m) => m.role === 'user').length}</div>
+              {list.map((m) => m.role === 'user' ? (
+                <button key={m.id} className="q-outline-item"
+                  onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}>
+                  {m.content}
+                </button>
+              ) : null)}
+            </div>
+          </div>
+        )}
+
+        <div className="chat-scroll" ref={(el) => { scrollRef.current = el; jumpRef.current = el; }}>
           {list.length === 0 ? (
             <div className="chat-inner">
               <div className="chat-hero">
                 <div className="hero-logo"><Icon name="logo" size={30} /></div>
                 <h2>基于您的知识库，有据可查地回答</h2>
                 <p>每个论述都带 [ID:n] 引用角标，点击即可溯源到切片原文 · 检索不到时明确告知，绝不编造</p>
-              </div>
-              <div className="suggest-row" style={{ justifyContent: 'center' }}>
-                {SUGGESTIONS.map((s) => (
-                  <button key={s} className="suggest-chip" onClick={() => send(s)} disabled={!session || generating}>{s}</button>
-                ))}
+                {session && (
+                  <div className="hero-ds">
+                    <Icon name="database" size={13} />
+                    {(session.dataset_ids || []).map((id) => {
+                      const d = datasets.find((x) => x.id === id);
+                      return d ? <span key={id} className="hero-ds-chip">{displayName(d.name)}</span> : null;
+                    })}
+                  </div>
+                )}
+                <div className="hero-caps">
+                  <span className="hero-cap"><Icon name="link" size={13} />引用可溯源</span>
+                  <span className="hero-cap"><Icon name="shield" size={13} />检索不到拒答</span>
+                  <span className="hero-cap"><Icon name="layers" size={13} />本地推理不出内网</span>
+                </div>
               </div>
             </div>
           ) : (
             <div className="chat-inner">
               {list.map((m, i) =>
                 m.role === 'user' ? (
-                  <UserMessage key={m.id} msg={m} />
+                  <div key={m.id} data-mid={m.id}><UserMessage msg={m} /></div>
                 ) : (
                   <AiMessage
                     key={m.id}
@@ -663,7 +662,7 @@ export default function ChatPage() {
         </div>
 
         <div className="chat-input-wrap">
-          {session && (
+          {session && canEnh && (
             <div className="chat-enh-bar">
               <span className="rl-label">检索增强</span>
               <label className="chat-enh-item" title="让大模型把问题改写成 3 个检索版本（术语还原/换句式/关键词），分别检索后融合重排。主攻同义改写类，每题约多花 10-20 秒">
@@ -687,13 +686,6 @@ export default function ChatPage() {
               <span className="muted" style={{ fontSize: 11.5 }}>
                 {enhOn ? '增强问答：检索更准但每题略慢' : '默认关闭＝与基线同链路'}
               </span>
-            </div>
-          )}
-          {list.length > 0 && !generating && (
-            <div className="suggest-row">
-              {SUGGESTIONS.slice(0, 2).map((s) => (
-                <button key={s} className="suggest-chip" onClick={() => send(s)}>{s}</button>
-              ))}
             </div>
           )}
           <div className="chat-input-box">
@@ -735,7 +727,6 @@ export default function ChatPage() {
       </div>
 
       {cite && <CiteModal cite={cite.ref} idx={cite.idx} onClose={() => setCite(null)} />}
-      {showSettings && session && <HistoryModal session={session} onClose={() => setShowSettings(false)} />}
       {renameSession && <RenameSessionModal session={renameSession} onClose={() => setRenameSession(null)} />}
       {newSession && <NewSessionModal onClose={() => setNewSession(false)} />}
       {delSession && (
