@@ -226,7 +226,7 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
           ) : msg.queueAhead > 0 ? (
             <span className="queue-box">
               <Icon name="clock" size={14} style={{ verticalAlign: -2 }} />
-              正在排队中，前方有 <b>{msg.queueAhead}</b> 人 · 同一知识库多人提问时按顺序回答，轮到后自动开始
+              正在排队中，前方有 <b>{msg.queueAhead}</b> 人 · 多人提问时全局按顺序回答，轮到后自动开始
             </span>
           ) : (
             <span className="muted" style={{ fontSize: 13 }}>

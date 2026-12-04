@@ -319,42 +319,32 @@ async def rag_users_kick(request: Request):
         return JSONResponse({"ok": False, "error": err}, status_code=400)
     return {"ok": True, "kicked": n}
 
-# ---- 同库问答排队（2026-12-03 用户拍板：多人用同一知识库要串行，显示前方 n 人） ----
-# 按知识库加锁：一次问答锁住它涉及的所有库（排序后依次拿锁，防死锁）。
+# ---- 问答全局串行排队（2026-12-04 用户拍板：所有库也排一队） ----
+# 背景：回答模型以后要换本地单模型，并发会多份权重挤爆显存——所有问答链路
+# （增强 /rag/answer + 原生会话 completions）统一进一把全局锁，严格 FIFO 串行。
 # 排队中的请求每 0.5s 发一帧 queue 状态（前方人数），轮到后发 queue:0 再开始生成。
-_DS_LOCKS: dict[str, asyncio.Lock] = {}
-_DS_WAITERS: dict[str, int] = {}  # ds_id -> 排队中（含正在拿锁）的人数
-
-
-def _ds_lock(ds: str) -> asyncio.Lock:
-    lk = _DS_LOCKS.get(ds)
-    if lk is None:
-        lk = _DS_LOCKS[ds] = asyncio.Lock()
-    return lk
+# 历史：最初按知识库粒度加锁（同库串行、异库并行），现升级为全局一把锁。
+_GLOBAL_LOCK = asyncio.Lock()
+_QUEUE_WAITERS = 0  # 排队中（含正在拿锁）的总人数
 
 
 async def _acquire_ds_locks(ds_ids: list[str]):
-    """按序拿全部库锁；yield (前方人数, 是否已全部拿到)。退出时自动释放。"""
-    ids = sorted(set(ds_ids))
-    for ds in ids:
-        _DS_WAITERS[ds] = _DS_WAITERS.get(ds, 0) + 1
-    held = []
+    """全局串行：yield (前方人数, 是否已拿到)。退出时自动释放。
+    参数 ds_ids 保留签名兼容（不再按库区分）。FIFO 由 asyncio.Lock 唤醒顺序保证。"""
+    global _QUEUE_WAITERS
+    _QUEUE_WAITERS += 1
+    held = False
     try:
-        for i, ds in enumerate(ids):
-            lk = _ds_lock(ds)
-            while lk.locked():
-                # 前方人数 ≈ 剩余库中排队最多的那个（含占用者），减去自己
-                ahead = max(_DS_WAITERS.get(d, 0) for d in ids[i:]) - 1
-                yield max(0, ahead), False
-                await asyncio.sleep(0.5)
-            await lk.acquire()
-            held.append(ds)
+        while _GLOBAL_LOCK.locked():
+            yield max(0, _QUEUE_WAITERS - 1), False
+            await asyncio.sleep(0.5)
+        await _GLOBAL_LOCK.acquire()
+        held = True
         yield 0, True
     finally:
-        for ds in ids:
-            _DS_WAITERS[ds] = max(0, _DS_WAITERS.get(ds, 0) - 1)
-        for ds in held:
-            _DS_LOCKS[ds].release()
+        _QUEUE_WAITERS = max(0, _QUEUE_WAITERS - 1)
+        if held:
+            _GLOBAL_LOCK.release()
 
 
 # 会话 → 知识库映射缓存（原生会话问答排队用：completions 请求体里没有库信息，
