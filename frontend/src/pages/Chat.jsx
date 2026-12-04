@@ -311,11 +311,11 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
               <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s</span>
-              {msg.content && <CopyBtn text={msg.content} toast={toast} />}
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
               {canFeedback && (
                 <span className="fb-btns">
+                  {msg.content && <CopyBtn text={msg.content} toast={toast} />}
                   <button
                     className={`fb-btn${fb?.rating === 'up' ? ' on-up' : ''}`}
                     onClick={thumbUp}
