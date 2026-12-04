@@ -160,6 +160,9 @@ def _load():
         if "download" not in u:
             u["download"] = True
             dirty = True
+        if u.get("role") == "viewer" and u.get("download") is not False:
+            u["download"] = False  # 只读恒禁下载（含旧数据迁移）
+            dirty = True
     if dirty:
         _save()
     # 恢复未过期 token（代理重启不掉线）
@@ -279,6 +282,8 @@ def create_user(username: str, password: str, role: str, datasets: list,
     role = _norm_role(role)
     if not role:
         return None, "role 只能是 viewer / editor / admin"
+    if role == "viewer":
+        download = False  # 只读恒禁下载
     salt, digest = _hash_pw(password)
     u = {"id": "u_" + uuid.uuid4().hex[:10], "username": username, "role": role,
          "salt": salt, "pw": digest, "pw_enc": _enc_pw(password),
@@ -307,6 +312,8 @@ def update_user(uid: str, *, role=None, datasets=None, password=None,
         u["datasets"] = [str(x) for x in datasets if str(x).strip()]
     if download is not None:
         u["download"] = bool(download)
+    if u["role"] == "viewer":
+        u["download"] = False  # 只读恒禁下载（改角色/改开关都兜底）
     if password is not None:
         if len(str(password)) < 6:
             return None, "密码至少 6 位"
@@ -372,8 +379,13 @@ def bind_dataset(ds_id: str, u: dict):
 
 
 def can_download(u: dict) -> bool:
-    """下载权限（源文件下载/导出）。admin 恒可下载。"""
-    return u["role"] == "admin" or bool(u.get("download", True))
+    """下载权限（源文件下载/导出）。admin 恒可；viewer 恒禁（2026-12-04 用户拍板：
+    只读=仅浏览与问答，下载开关只对 editor 可配）。"""
+    if u["role"] == "admin":
+        return True
+    if u["role"] == "viewer":
+        return False
+    return bool(u.get("download", True))
 
 
 def filter_datasets_payload(u: dict, data) -> None:

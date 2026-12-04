@@ -12,7 +12,7 @@ export default function DocsTab({ ds }) {
   const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
   const me = api.getSavedUser();
   const isViewer = me?.role === 'viewer';
-  const canDownload = me?.role === 'admin' || me?.download !== false;
+  const canDownload = me?.role === 'admin' || (me?.role !== 'viewer' && me?.download !== false);
   const [downloading, setDownloading] = useState(false);
   const [docs, setDocs] = useState([]);
   const [total, setTotal] = useState(0);

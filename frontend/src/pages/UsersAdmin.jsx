@@ -70,8 +70,10 @@ function UserFormModal({ user, datasets, onClose, onSaved, toast }) {
           <option value="admin">管理员</option>
         </select>
       </Field>
-      <Field label="下载权限" hint="禁止后该账号不能下载知识库源文件（管理员不受限）">
-        <select className="select" value={download ? 'allow' : 'deny'} onChange={(e) => setDownload(e.target.value === 'allow')}>
+      <Field label="下载权限" hint="只读恒禁下载；管理员恒可下载；可编辑账号可自由设置">
+        <select className="select" value={role === 'viewer' || !download ? 'deny' : 'allow'}
+          disabled={role === 'viewer' || role === 'admin'}
+          onChange={(e) => setDownload(e.target.value === 'allow')}>
           <option value="allow">允许</option>
           <option value="deny">禁止</option>
         </select>
@@ -300,9 +302,9 @@ export default function UsersAdmin() {
                   <td>
                     <select
                       className="select select-sm"
-                      value={u.download === false ? 'deny' : 'allow'}
-                      disabled={savingId === u.id || u.role === 'admin'}
-                      title={u.role === 'admin' ? '管理员恒可下载' : undefined}
+                      value={u.role === 'viewer' || u.download === false ? 'deny' : 'allow'}
+                      disabled={savingId === u.id || u.role === 'admin' || u.role === 'viewer'}
+                      title={u.role === 'admin' ? '管理员恒可下载' : u.role === 'viewer' ? '只读恒禁下载' : undefined}
                       onChange={(e) => patchUser(u, { download: e.target.value === 'allow' }, `${u.username} 下载权限已${e.target.value === 'allow' ? '允许' : '禁止'}`)}
                     >
                       <option value="allow">允许</option>
