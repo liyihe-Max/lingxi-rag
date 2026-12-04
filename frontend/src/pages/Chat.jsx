@@ -473,6 +473,7 @@ export default function ChatPage() {
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [activeQ, setActiveQ] = useState(null);
   const [outlineLeft, setOutlineLeft] = useState(null);
+  const [outlineHidden, setOutlineHidden] = useState(false);
   const outlinePanelRef = useRef(null);
   const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
@@ -524,14 +525,22 @@ export default function ChatPage() {
     const measure = () => {
       const main = el.parentElement;
       if (!main) return;
-      // 锚定【实际内容右缘】而非限宽容器右缘：气泡/进度条只占容器 78%，
-      // 锚容器会让刻度离进度条近 200px。取所有消息块的最大右缘 + 14px。
+      // 锚定【实际内容右缘】+145px（2026-12-04 用户拍板间距）。
+      // 窗口缩小时刻度左缘若即将碰到用户头像（「我」）右缘则隐藏刻度列。
       const blocks = el.querySelectorAll('.msg-bubble, .ans-progress, .cite-panel');
       let maxRight = 0;
       blocks.forEach((b) => { maxRight = Math.max(maxRight, b.getBoundingClientRect().right); });
       const inner = el.querySelector('.chat-inner');
       if (!maxRight && inner) maxRight = inner.getBoundingClientRect().right;
-      setOutlineLeft(maxRight - main.getBoundingClientRect().left + 14);
+      const mainLeft = main.getBoundingClientRect().left;
+      const left = maxRight - mainLeft + 145;
+      let avatarRight = 0;
+      el.querySelectorAll('.msg.user .msg-avatar').forEach((a) => {
+        avatarRight = Math.max(avatarRight, a.getBoundingClientRect().right - mainLeft);
+      });
+      // 刻度列宽约20px；左缘与头像右缘间隙<8px 即隐藏
+      setOutlineLeft(left);
+      setOutlineHidden(avatarRight > 0 && left < avatarRight + 8);
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -662,7 +671,7 @@ export default function ChatPage() {
 
         {/* 问题大纲浮层（2026-12-04 用户拍板：替代历史记录按钮，参考 WorkBuddy 的
             右侧悬停刻度+悬停展开问题列表交互思路，自绘实现不抄代码/素材） */}
-        {list.some((m) => m.role === 'user') && (
+        {list.some((m) => m.role === 'user') && !outlineHidden && (
           <div className={`q-outline${outlineOpen ? ' open' : ''}`}
             style={outlineLeft != null ? { left: outlineLeft, right: 'auto' } : undefined}
             onMouseEnter={() => setOutlineOpen(true)}>
