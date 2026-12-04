@@ -260,6 +260,7 @@ a { color: var(--primary); text-decoration: none; }
 .q-outline-ticks { display: flex; flex-direction: column; gap: 11px; align-items: flex-end; padding: 8px 4px; }
 .q-tick { width: 12px; height: 2px; border-radius: 1px; border: none; background: #d3d1c7; cursor: pointer; padding: 0; transition: background 0.12s, width 0.12s; }
 .q-tick:hover { background: #888780; }
+.q-tick.reading { width: 15px; background: #888780; }
 .q-tick.active { width: 18px; height: 3px; background: #2c2c2a; }
 /* 面板在刻度列原位置打开（2026-12-04 学 WorkBuddy）：右缘对齐刻度列右缘，
    向左展开覆盖正文右侧，垂直居中；刻度列保持可见不隐藏 */
@@ -278,6 +279,7 @@ a { color: var(--primary); text-decoration: none; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: inherit;
 }
 .q-outline-item:hover { background: var(--surface); color: var(--text-2); }
+.q-outline-item.reading { color: var(--text-2); font-weight: 600; }
 .q-outline-item.active { color: var(--text); font-weight: 700; }
 
 /* 回答过程进度条（排队独立/首字收满淡出） */

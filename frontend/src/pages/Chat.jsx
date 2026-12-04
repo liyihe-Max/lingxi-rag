@@ -471,15 +471,22 @@ export default function ChatPage() {
   const isAdmin = ['admin', 'developer'].includes(role);
   const canEnh = ['admin', 'developer', 'editor'].includes(role); // 只读不给检索增强（2026-12-04 拍板）
   const [outlineOpen, setOutlineOpen] = useState(false);
-  const [activeQ, setActiveQ] = useState(null);
+  // 双标记语义（2026-12-04 用户拍板 B 方案）：
+  // selectedQ=深黑加粗（点击/默认最新，稳定不随滚动变）；readingQ=中灰微加粗（视口阅读位置）
+  const [selectedQ, setSelectedQ] = useState(null);
+  const [readingQ, setReadingQ] = useState(null);
   const [outlineLeft, setOutlineLeft] = useState(null);
   const [outlineHidden, setOutlineHidden] = useState(false);
-  const lockRef = useRef(null);
   const jumpTo = (id) => {
-    lockRef.current = { id, until: Date.now() + 2500 };
-    setActiveQ(id);
+    setSelectedQ(id);
     jumpRef.current?.querySelector(`[data-mid="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
+  // 选中态默认最新一条；会话切换/新问句时同步（不随滚动变）
+  useEffect(() => {
+    const users = list.filter((m) => m.role === 'user');
+    if (!users.length) { setSelectedQ(null); return; }
+    setSelectedQ((prev) => (prev && users.some((u) => u.id === prev) ? prev : users[users.length - 1].id));
+  }, [list.length, session?.id]);
   const outlinePanelRef = useRef(null);
   const outlineRef = useRef(null);
   const jumpRef = useRef(null);
@@ -572,23 +579,15 @@ export default function ChatPage() {
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // 阅读位置只写 readingQ（中灰微加粗），不碰 selectedQ（深黑加粗）——双标记互不抢
     const onScroll = () => {
       const nodes = el.querySelectorAll('[data-mid]');
       if (!nodes.length) return;
-      // 滚到底时加粗最后一条（2026-12-04 用户拍板：页面底部是最后对话时，
-      // 中心线判定会错加粗倒数第二条）
-      // 点击跳转锁定优先（2026-12-04 修：点倒数第二项跳到最后——目标居中需滚到底，
-      // atBottom 特判抢在锁定前把加粗改成最后一条）。锁定 2.5s 覆盖平滑滚动全程。
-      if (lockRef.current && Date.now() < lockRef.current.until) {
-        setActiveQ(lockRef.current.id);
-        return;
-      }
       const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
       if (atBottom) {
-        setActiveQ(nodes[nodes.length - 1].getAttribute('data-mid'));
+        setReadingQ(nodes[nodes.length - 1].getAttribute('data-mid'));
         return;
       }
-      // 视口内可见的问句中取最后一条（中心线判定在跳转后易错选上一条）
       const top = el.getBoundingClientRect().top;
       const bottom = top + el.clientHeight * 0.8;
       let cur = null;
@@ -600,7 +599,7 @@ export default function ChatPage() {
         const mid = top + el.clientHeight * 0.4;
         nodes.forEach((n) => { if (n.getBoundingClientRect().top <= mid) cur = n.getAttribute('data-mid'); });
       }
-      setActiveQ(cur || nodes[0].getAttribute('data-mid'));
+      setReadingQ(cur || nodes[0].getAttribute('data-mid'));
     };
     onScroll();
     el.addEventListener('scroll', onScroll, { passive: true });
@@ -712,14 +711,14 @@ export default function ChatPage() {
             onMouseEnter={() => setOutlineOpen(true)}>
             <div className="q-outline-ticks">
               {list.map((m) => m.role === 'user' ? (
-                <button key={m.id} className={`q-tick${activeQ === m.id ? ' active' : ''}`} title={m.content}
+                <button key={m.id} className={`q-tick${selectedQ === m.id ? ' active' : readingQ === m.id ? ' reading' : ''}`} title={m.content}
                   onClick={() => jumpTo(m.id)} />
               ) : null)}
             </div>
             <div className="q-outline-panel" ref={outlinePanelRef}>
               <div className="q-outline-head">本会话问题 · {list.filter((m) => m.role === 'user').length}</div>
               {list.map((m) => m.role === 'user' ? (
-                <button key={m.id} className={`q-outline-item${activeQ === m.id ? ' active' : ''}`}
+                <button key={m.id} className={`q-outline-item${selectedQ === m.id ? ' active' : readingQ === m.id ? ' reading' : ''}`}
                   onClick={() => jumpTo(m.id)}>
                   {m.content}
                 </button>
