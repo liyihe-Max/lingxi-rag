@@ -482,6 +482,7 @@ export default function ChatPage() {
     jumpRef.current?.querySelector(`[data-mid="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
   const outlinePanelRef = useRef(null);
+  const outlineRef = useRef(null);
   const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
   const [sideMobile, setSideMobile] = useState(false);
@@ -509,19 +510,28 @@ export default function ChatPage() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [list, generating]);
 
-  // 大纲浮层：鼠标离开【面板本体】立即收起。
-  // 之前判的是外层容器——容器占满整个右缘高度，鼠标在面板上下的容器空白里也算"在内"，
-  // 导致移出面板不消失。现改判面板矩形，且用坐标判定（不依赖事件 target）。
+  // 大纲浮层收起判定：鼠标离开【面板或刻度列】才收。
+  // 2026-12-04 修闪烁：面板打开时刻度列 display:none，鼠标在刻度列上移动时
+  // 面板矩形判定认为"在外"→收起→刻度重现→mouseenter 又打开→循环闪烁。
+  // 现把刻度列矩形并入保留区，并加 120ms 宽限防边界抖动。
   useEffect(() => {
     if (!outlineOpen) return;
+    let closeTimer = 0;
     const onMove = (e) => {
-      const r = outlinePanelRef.current?.getBoundingClientRect();
-      if (!r || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
-        setOutlineOpen(false);
+      const inRect = (r) => r && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      const panel = outlinePanelRef.current?.getBoundingClientRect();
+      // 刻度列打开时 display:none，用容器矩形+left 推算刻度列保留区（宽24px）
+      const outer = outlineRef.current?.getBoundingClientRect();
+      const ticks = outer ? { left: outer.left, right: outer.left + 24, top: outer.top, bottom: outer.bottom } : null;
+      if (inRect(panel) || inRect(ticks)) {
+        clearTimeout(closeTimer);
+        return;
       }
+      clearTimeout(closeTimer);
+      closeTimer = setTimeout(() => setOutlineOpen(false), 120);
     };
     document.addEventListener('mousemove', onMove);
-    return () => document.removeEventListener('mousemove', onMove);
+    return () => { clearTimeout(closeTimer); document.removeEventListener('mousemove', onMove); };
   }, [outlineOpen]);
 
   // 刻度列锚定正文列右缘+14px（2026-12-04 自省修正：原先钉在容器右缘，
@@ -702,7 +712,7 @@ export default function ChatPage() {
         {/* 问题大纲浮层（2026-12-04 用户拍板：替代历史记录按钮，参考 WorkBuddy 的
             右侧悬停刻度+悬停展开问题列表交互思路，自绘实现不抄代码/素材） */}
         {list.some((m) => m.role === 'user') && !outlineHidden && (
-          <div className={`q-outline${outlineOpen ? ' open' : ''}`}
+          <div className={`q-outline${outlineOpen ? ' open' : ''}`} ref={outlineRef}
             style={outlineLeft != null ? { left: outlineLeft, right: 'auto' } : undefined}
             onMouseEnter={() => setOutlineOpen(true)}>
             <div className="q-outline-ticks">
