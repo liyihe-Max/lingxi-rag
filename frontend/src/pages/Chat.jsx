@@ -386,6 +386,14 @@ export default function ChatPage() {
 
   const session = sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
   const list = session ? messages[session.id] || [] : [];
+  // 排队态判定（2026-12-04 用户拍板）：全局串行下，本浏览器正在生成的回答若不在
+  // 当前会话（切去别的会话看），或当前会话末条正在排队 → 输入区显示「正在排队中」
+  // 而非「停止生成」。N 来自后端全局队列前方人数。
+  const lastAi = [...list].reverse().find((m) => m.role !== 'user');
+  const queueingHere = !!lastAi?.streaming && (lastAi?.queueAhead || 0) > 0;
+  const busyElsewhere = generating && !list.some((m) => m.role !== 'user' && m.streaming);
+  // 全局找正在排队的消息（切会话后也能显示前方 N 人）
+  const queuedMsg = Object.values(messages).flat().find((m) => m.role !== 'user' && m.streaming && (m.queueAhead || 0) > 0);
   // 会话级检索增强开关（P1-4 改写 / P1-5 扩窗）：两项全关＝原生会话链路
   const enh = (session && chatEnh[session.id]) || {};
   const enhOn = !!enh.rewrite || (enh.window > 0);
@@ -584,7 +592,14 @@ export default function ChatPage() {
               <span className="hint">
                 <Icon name="shield" size={12} style={{ verticalAlign: -2 }} /> 回答仅基于所选知识库生成，支持引用溯源
               </span>
-              {generating ? (
+              {queueingHere ? (
+                <span className="queue-pill"><Icon name="clock" size={13} />正在排队中，前方有 {lastAi.queueAhead} 人</span>
+              ) : busyElsewhere ? (
+                <span className="queue-pill">
+                  <Icon name="clock" size={13} />
+                  {queuedMsg ? <>正在排队中，前方有 {queuedMsg.queueAhead} 人</> : '正在排队中 · 其他会话回答占用中'}
+                </span>
+              ) : generating ? (
                 <button className="btn btn-danger" onClick={stopGeneration}><Icon name="stop" size={14} />停止生成</button>
               ) : (
                 <button className="btn btn-primary" onClick={() => send()} disabled={!input.trim() || !session}>
