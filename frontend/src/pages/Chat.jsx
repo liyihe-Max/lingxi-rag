@@ -476,7 +476,7 @@ export default function ChatPage() {
   const [outlineHidden, setOutlineHidden] = useState(false);
   const lockRef = useRef(null);
   const jumpTo = (id) => {
-    lockRef.current = { id, until: Date.now() + 1200 };
+    lockRef.current = { id, until: Date.now() + 2500 };
     setActiveQ(id);
     jumpRef.current?.querySelector(`[data-mid="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
@@ -577,15 +577,15 @@ export default function ChatPage() {
       if (!nodes.length) return;
       // 滚到底时加粗最后一条（2026-12-04 用户拍板：页面底部是最后对话时，
       // 中心线判定会错加粗倒数第二条）
+      // 点击跳转锁定优先（2026-12-04 修：点倒数第二项跳到最后——目标居中需滚到底，
+      // atBottom 特判抢在锁定前把加粗改成最后一条）。锁定 2.5s 覆盖平滑滚动全程。
+      if (lockRef.current && Date.now() < lockRef.current.until) {
+        setActiveQ(lockRef.current.id);
+        return;
+      }
       const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
       if (atBottom) {
         setActiveQ(nodes[nodes.length - 1].getAttribute('data-mid'));
-        return;
-      }
-      // 点击跳转锁定（2026-12-04 修：点倒数第二项后页面不动却加粗倒数第三——
-      // 滚动判定覆盖了用户显式选择）。点击后 1.2s 内以点击项为准。
-      if (lockRef.current && Date.now() < lockRef.current.until) {
-        setActiveQ(lockRef.current.id);
         return;
       }
       // 视口内可见的问句中取最后一条（中心线判定在跳转后易错选上一条）
