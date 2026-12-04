@@ -142,7 +142,17 @@ _AUTH_OPEN = {"/rag/health", "/rag/login"}
 # 仅管理员可用的接口（用户拍板 2026-12-03：质量评测 + 检索调试台仅管理员可见可用）。
 # 前端已藏菜单/拦路由，这里同款兜底——权限不靠前端藏。
 # 出题/判分链路只有评测页在用；增强检索 /rag/retrieve 是问答页共用的，不锁（库权限仍生效）。
-_ADMIN_PREFIXES = ("/rag/gen-testset", "/rag/llm-grade")
+_ADMIN_PREFIXES = ("/rag/gen-testset", "/rag/llm-grade", "/rag/users")
+
+# viewer（只读）禁用的 /rag 写口（透传层已拦 /api/v1 写操作，这里兜底代理自有接口）。
+# /rag/answer、/rag/retrieve、/rag/doc-text、/rag/doc-locate 属读操作，放行。
+_VIEWER_DENY = {"/rag/config", "/rag/test"}
+
+
+def _viewer_denied(u, p: str, method: str) -> bool:
+    if u["role"] != "viewer" or method not in ("POST", "PUT", "DELETE", "PATCH"):
+        return False
+    return p in _VIEWER_DENY or p.startswith("/rag/gen-testset")
 
 
 def _admin_only_path(p: str) -> bool:
@@ -166,6 +176,8 @@ async def require_login(request: Request, call_next):
         return JSONResponse({"code": 401, "error": "未登录或登录已过期"}, status_code=401)
     if _admin_only_path(p) and u["role"] != "admin":
         return JSONResponse({"code": 403, "error": "该功能仅管理员可用"}, status_code=403)
+    if _viewer_denied(u, p, request.method):
+        return JSONResponse({"code": 403, "error": "当前账号为只读，不能执行修改操作"}, status_code=403)
     request.state.user = u
     request.state.token = tok
     return await call_next(request)
@@ -233,7 +245,8 @@ async def rag_users_create(request: Request):
     except Exception:
         body = {}
     u, err = AUTH.create_user(body.get("username"), body.get("password"),
-                              body.get("role") or "member", body.get("datasets") or [])
+                              body.get("role") or "editor", body.get("datasets") or [],
+                              download=body.get("download", True))
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
     return {"ok": True, "user": u}
@@ -241,7 +254,7 @@ async def rag_users_create(request: Request):
 
 @app.post("/rag/users-update")
 async def rag_users_update(request: Request):
-    """改角色/授权库/重置密码。body: {id, role?, datasets?, password?}"""
+    """改角色/授权库/下载权限/重置密码。body: {id, role?, datasets?, password?, download?}"""
     denied = _need_admin(request)
     if denied:
         return denied
@@ -251,7 +264,7 @@ async def rag_users_update(request: Request):
         body = {}
     u, err = AUTH.update_user(str(body.get("id") or ""),
                               role=body.get("role"), datasets=body.get("datasets"),
-                              password=body.get("password"))
+                              password=body.get("password"), download=body.get("download"))
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
     return {"ok": True, "user": u}
@@ -273,6 +286,76 @@ async def rag_users_delete(request: Request):
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
     return {"ok": True}
+
+
+@app.post("/rag/users-reveal-password")
+async def rag_users_reveal(request: Request):
+    """管理员查看某用户明文密码（眼睛按钮）。body: {id}"""
+    denied = _need_admin(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    pw, err = AUTH.reveal_password(str(body.get("id") or ""))
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return {"ok": True, "password": pw}
+
+
+@app.post("/rag/users-kick")
+async def rag_users_kick(request: Request):
+    """踢出某用户全部登录态。body: {id}"""
+    denied = _need_admin(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    n, err = AUTH.kick_user(str(body.get("id") or ""))
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return {"ok": True, "kicked": n}
+
+# ---- 同库问答排队（2026-12-03 用户拍板：多人用同一知识库要串行，显示前方 n 人） ----
+# 按知识库加锁：一次问答锁住它涉及的所有库（排序后依次拿锁，防死锁）。
+# 排队中的请求每 0.5s 发一帧 queue 状态（前方人数），轮到后发 queue:0 再开始生成。
+_DS_LOCKS: dict[str, asyncio.Lock] = {}
+_DS_WAITERS: dict[str, int] = {}  # ds_id -> 排队中（含正在拿锁）的人数
+
+
+def _ds_lock(ds: str) -> asyncio.Lock:
+    lk = _DS_LOCKS.get(ds)
+    if lk is None:
+        lk = _DS_LOCKS[ds] = asyncio.Lock()
+    return lk
+
+
+async def _acquire_ds_locks(ds_ids: list[str]):
+    """按序拿全部库锁；yield (前方人数, 是否已全部拿到)。退出时自动释放。"""
+    ids = sorted(set(ds_ids))
+    for ds in ids:
+        _DS_WAITERS[ds] = _DS_WAITERS.get(ds, 0) + 1
+    held = []
+    try:
+        for i, ds in enumerate(ids):
+            lk = _ds_lock(ds)
+            while lk.locked():
+                # 前方人数 ≈ 剩余库中排队最多的那个（含占用者），减去自己
+                ahead = max(_DS_WAITERS.get(d, 0) for d in ids[i:]) - 1
+                yield max(0, ahead), False
+                await asyncio.sleep(0.5)
+            await lk.acquire()
+            held.append(ds)
+        yield 0, True
+    finally:
+        for ds in ids:
+            _DS_WAITERS[ds] = max(0, _DS_WAITERS.get(ds, 0) - 1)
+        for ds in held:
+            _DS_LOCKS[ds].release()
+
 
 # 统一处理 CORS + Private Network Access。
 #
@@ -2494,58 +2577,63 @@ async def rag_answer(request: Request):
     if not key:
         return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
 
-    # 复用增强检索核心（内部函数直接调，省一次 HTTP 往返）
     top_n = max(1, min(30, int(body.get("top_n") or 12)))
-    retr = await _retrieve_impl({**body, "page_size": top_n})
-    if isinstance(retr, JSONResponse):
-        return retr
-    chunks = retr.get("chunks") or []
-    # 被合并进别的窗口的切片不重复喂给模型
-    feed = [c for c in chunks if not c.get("merged_into")][:top_n]
-
-    know = "\n\n".join(
-        f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
-        for i, c in enumerate(feed)
-    )
-    reference = {
-        "chunks": [
-            {"id": c.get("id"), "content": str(c.get("content") or "")[:600],
-             "document_id": c.get("document_id"), "document_name": c.get("document_keyword"),
-             "dataset_id": c.get("dataset_id"), "similarity": c.get("similarity"),
-             "positions": c.get("positions")}
-            for c in feed
-        ],
-        "doc_aggs": retr.get("doc_aggs") or [],
-    }
-    meta = {"queries": retr.get("queries"), "fusion": retr.get("fusion"),
-            "expand": retr.get("expand"), "stages": retr.get("stages"), "retrieve_ms": retr.get("ms")}
-    prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{question}"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
     async def gen():
-        # 首帧：引用 + 增强元信息（answer 为空，前端只取 reference）
-        yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
-                                                        "reference": reference, "enh": meta}}, ensure_ascii=False) + "\n\n"
-        if not feed:
-            ans = "知识库中未找到相关内容"
-            yield "data:" + json.dumps({"code": 0, "data": {"answer": ans, "final": True,
-                                                            "reference": reference}}, ensure_ascii=False) + "\n\n"
-            yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
-            return
-        client = _client()
-        try:
-            req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
-                                       json={"model": "model", "stream": True, "temperature": 0.1,
-                                             "messages": [{"role": "user", "content": prompt}]})
-            up = await client.send(req, stream=True)
-            async for ln in up.aiter_lines():
-                if ln:
-                    yield ln + "\n\n"
-            await up.aclose()
-        except Exception as ex:
-            yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
-        finally:
-            await client.aclose()
+        # 同库排队：先拿锁（排队期间每 0.5s 发 queue 帧告知前方人数），拿到才开始检索+生成。
+        # 检索也放进锁内——串行覆盖「检索+生成」全程，而不是只串行生成。
+        async for ahead, got in _acquire_ds_locks(ds_ids):
+            if not got:
+                yield "data:" + json.dumps({"code": 0, "data": {"queue": ahead}}, ensure_ascii=False) + "\n\n"
+                continue
+            retr = await _retrieve_impl({**body, "page_size": top_n})
+            if isinstance(retr, JSONResponse):
+                yield "data:" + json.dumps({"code": 500, "message": "检索失败"}, ensure_ascii=False) + "\n\n"
+                return
+            chunks = retr.get("chunks") or []
+            # 被合并进别的窗口的切片不重复喂给模型
+            feed = [c for c in chunks if not c.get("merged_into")][:top_n]
+            know = "\n\n".join(
+                f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
+                for i, c in enumerate(feed)
+            )
+            reference = {
+                "chunks": [
+                    {"id": c.get("id"), "content": str(c.get("content") or "")[:600],
+                     "document_id": c.get("document_id"), "document_name": c.get("document_keyword"),
+                     "dataset_id": c.get("dataset_id"), "similarity": c.get("similarity"),
+                     "positions": c.get("positions")}
+                    for c in feed
+                ],
+                "doc_aggs": retr.get("doc_aggs") or [],
+            }
+            meta = {"queries": retr.get("queries"), "fusion": retr.get("fusion"),
+                    "expand": retr.get("expand"), "stages": retr.get("stages"), "retrieve_ms": retr.get("ms")}
+            prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{question}"
+            # 首帧：引用 + 增强元信息（answer 为空，前端只取 reference）
+            yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False, "queue": 0,
+                                                            "reference": reference, "enh": meta}}, ensure_ascii=False) + "\n\n"
+            if not feed:
+                ans = "知识库中未找到相关内容"
+                yield "data:" + json.dumps({"code": 0, "data": {"answer": ans, "final": True,
+                                                                "reference": reference}}, ensure_ascii=False) + "\n\n"
+                yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
+                return
+            client = _client()
+            try:
+                req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
+                                           json={"model": "model", "stream": True, "temperature": 0.1,
+                                                 "messages": [{"role": "user", "content": prompt}]})
+                up = await client.send(req, stream=True)
+                async for ln in up.aiter_lines():
+                    if ln:
+                        yield ln + "\n\n"
+                await up.aclose()
+            except Exception as ex:
+                yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
+            finally:
+                await client.aclose()
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 

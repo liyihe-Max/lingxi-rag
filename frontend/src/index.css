@@ -198,6 +198,44 @@ a { color: var(--primary); text-decoration: none; }
 }
 .ds-pick.on { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); font-weight: 600; }
 .ds-pick input { accent-color: var(--primary); }
+
+/* ---------- 账号与权限（表格式，2026-12-04） ---------- */
+.ua-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+.ua-head > div { flex: 1; min-width: 0; }
+.ua-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
+.ua-table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 760px; }
+.ua-table th {
+  text-align: left; font-size: 12px; font-weight: 600; color: var(--text-2);
+  background: var(--surface); padding: 9px 12px; border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.ua-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.ua-table tbody tr:last-child td { border-bottom: none; }
+.ua-table tbody tr:hover { background: var(--surface); }
+.ua-name { font-weight: 600; }
+.ua-self { color: var(--text-3); font-size: 12px; margin-left: 5px; }
+.ua-online { color: #15803d; font-size: 12px; margin-left: 6px; white-space: nowrap; }
+.ua-ds { color: var(--text-2); font-size: 12.5px; }
+.select-sm { padding: 4px 8px; font-size: 12.5px; border-radius: 8px; width: auto; }
+.pw-cell { display: inline-flex; align-items: center; gap: 6px; }
+.pw-text { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; color: var(--text-3); letter-spacing: 1px; }
+.pw-text.shown { color: var(--text); letter-spacing: 0; }
+.pw-eye {
+  position: relative; border: none; background: none; cursor: pointer; padding: 3px;
+  color: var(--text-3); display: inline-grid; place-items: center; border-radius: 6px;
+}
+.pw-eye:hover { color: var(--primary); background: var(--primary-soft); }
+.pw-eye-slash {
+  position: absolute; left: 1px; right: 1px; top: 50%; height: 1.5px;
+  background: currentColor; transform: rotate(-35deg); pointer-events: none;
+}
+
+/* ---------- 同库问答排队提示 ---------- */
+.queue-box {
+  display: inline-flex; align-items: center; gap: 7px; font-size: 13px;
+  color: #92400e; background: #fffbeb; border: 1px solid #fde68a;
+  border-radius: 10px; padding: 9px 13px; line-height: 1.6;
+}
+.queue-box b { color: #b45309; font-size: 15px; }
 .page { padding: 24px; max-width: 1280px; width: 100%; margin: 0 auto; }
 .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
 .page-head h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0.2px; }

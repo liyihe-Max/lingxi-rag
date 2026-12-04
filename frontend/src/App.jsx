@@ -16,12 +16,12 @@ const NAV = [
   { id: 'chat', label: '智能问答', icon: 'chat' },
   { id: 'eval', label: '质量评测', icon: 'chart', badge: 'Pro', adminOnly: true },
   { id: 'retrieval', label: '检索调试台', icon: 'search', adminOnly: true },
-  { id: 'settings', label: '模型设置', icon: 'settings' },
+  { id: 'settings', label: '模型设置', icon: 'settings', adminOnly: true },
 ];
 
 // 仅管理员可用可见的页面（用户拍板 2026-12-03）：质量评测 + 检索调试台。
 // 菜单隐藏 + 路由拦截双保险；后端同款 admin 校验兜底（防绕过页面直发请求）。
-const ADMIN_PAGES = new Set(['eval', 'retrieval']);
+const ADMIN_PAGES = new Set(['eval', 'retrieval', 'settings']);
 
 const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', retrieval: '检索调试台', settings: '模型设置' };
 
@@ -57,7 +57,7 @@ function AdminBalanceMenu({ user, onLogout, onChangePw }) {
           <div className="admin-menu-head">
             {user?.username || '未登录'}
             <span className={`role-tag ${user?.role === 'admin' ? 'admin' : ''}`}>
-              {user?.role === 'admin' ? '管理员' : '成员'}
+              {user?.role === 'admin' ? '管理员' : user?.role === 'viewer' ? '只读' : '可编辑'}
             </span>
           </div>
           <button className="admin-menu-item as-btn" role="menuitem" onClick={() => { setOpen(false); onChangePw(); }}>
@@ -207,7 +207,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
           <div className="upgrade-card">
             <h4><Icon name="spark" size={14} /> 本地推理 · 数据不出内网</h4>
             <p>Embedding 与 Rerank 均在内网本地运行，建库与检索数据不出内网。</p>
-            <button onClick={() => go('settings')}>查看模型与连接</button>
+            {isAdmin && <button onClick={() => go('settings')}>查看模型与连接</button>}
           </div>
         </div>
       </aside>
@@ -279,7 +279,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
               action={
                 <span style={{ display: 'flex', gap: 8 }}>
                   <button className="btn btn-sm" onClick={boot}><Icon name="refresh" size={13} />重新检测</button>
-                  <button className="btn btn-sm btn-primary" onClick={() => navigate('settings')}>去配置连接</button>
+                  {isAdmin && <button className="btn btn-sm btn-primary" onClick={() => navigate('settings')}>去配置连接</button>}
                 </span>
               }
             >
@@ -294,7 +294,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
           {route.page === 'chat' && <ChatPage />}
           {isAdmin && route.page === 'eval' && <EvalPage />}
           {isAdmin && route.page === 'retrieval' && <RetrievalLabPage />}
-          {route.page === 'settings' && <SettingsPage />}
+          {isAdmin && route.page === 'settings' && <SettingsPage />}
         </div>
       </div>
 

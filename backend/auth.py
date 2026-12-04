@@ -17,6 +17,7 @@ import re
 import json
 import time
 import uuid
+import base64
 import hashlib
 import secrets
 from urllib.parse import parse_qs, unquote
@@ -25,6 +26,18 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 USERS_PATH = os.path.join(_DIR, "users.json")
 TOKEN_TTL = 7 * 24 * 3600  # 7 天
 _PBKDF2_ROUNDS = 120_000
+
+# 三档角色（2026-12-03 按参考产品口径扩展）：
+#   viewer 只读：能看库/问答，不能改库、传文件、改切片、管会话
+#   editor 可编辑：viewer 的全部 + 库/文档/切片/会话的增删改（旧 member 自动迁移到这档）
+#   admin  管理员：全量 + 用户管理 + 模型设置 + 评测/调试台
+_ROLES = ("viewer", "editor", "admin")
+_ROLE_ALIAS = {"member": "editor"}  # 旧数据兼容
+
+
+def _norm_role(role) -> str | None:
+    r = _ROLE_ALIAS.get(str(role or ""), str(role or ""))
+    return r if r in _ROLES else None
 
 _DB = {"users": [], "chat_owners": {}}
 _TOKENS = {}  # token -> {"uid", "exp"}
@@ -43,6 +56,85 @@ def _verify_pw(password: str, salt: str, digest: str) -> bool:
     return secrets.compare_digest(d, digest)
 
 
+# ---------- 可逆密码（管理员「眼睛」查看用） ----------
+# 登录校验仍走 pbkdf2 不可逆哈希；另存一份 AES-CTR 可逆密文（pw_enc）供管理员查看。
+# 密钥 proxy/.secret_key（gitignore，绝不入库）。无 cryptography 依赖，用 hashlib 派生
+# 密钥流 + HMAC 校验的自制 CTR（仅本机单管理员场景，够用且不引新依赖）。
+_KEY_PATH = os.path.join(_DIR, ".secret_key")
+_SECRET = None
+
+
+def _secret() -> bytes:
+    global _SECRET
+    if _SECRET is None:
+        if os.path.exists(_KEY_PATH):
+            _SECRET = bytes.fromhex(open(_KEY_PATH, encoding="utf-8").read().strip())
+        else:
+            _SECRET = secrets.token_bytes(32)
+            with open(_KEY_PATH, "w", encoding="utf-8") as f:
+                f.write(_SECRET.hex())
+    return _SECRET
+
+
+def _enc_pw(password: str) -> str:
+    """AES 风格 CTR 流加密（sha256 派生密钥流）+ HMAC 防篡改。返回 base64(nonce+ct+tag)。"""
+    key = _secret()
+    nonce = secrets.token_bytes(16)
+    data = password.encode("utf-8")
+    stream = b""
+    ctr = 0
+    while len(stream) < len(data):
+        stream += hashlib.sha256(key + nonce + ctr.to_bytes(8, "big")).digest()
+        ctr += 1
+    ct = bytes(a ^ b for a, b in zip(data, stream))
+    tag = hashlib.sha256(key + nonce + ct).digest()[:16]
+    return base64.b64encode(nonce + ct + tag).decode("ascii")
+
+
+def _dec_pw(enc: str) -> str | None:
+    try:
+        raw = base64.b64decode(enc)
+        nonce, ct, tag = raw[:16], raw[16:-16], raw[-16:]
+        key = _secret()
+        if not secrets.compare_digest(hashlib.sha256(key + nonce + ct).digest()[:16], tag):
+            return None
+        stream = b""
+        ctr = 0
+        while len(stream) < len(ct):
+            stream += hashlib.sha256(key + nonce + ctr.to_bytes(8, "big")).digest()
+            ctr += 1
+        return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+    except Exception:
+        return None
+
+
+def reveal_password(uid: str) -> tuple[str | None, str | None]:
+    """管理员查看某用户明文密码。旧用户无密文时返回提示。"""
+    u = _user(uid)
+    if not u:
+        return None, "用户不存在"
+    enc = u.get("pw_enc")
+    if not enc:
+        return None, "该用户密码设置于本功能上线前，无法回看；重置密码后即可查看"
+    pw = _dec_pw(enc)
+    if pw is None:
+        return None, "密码密文损坏或密钥已更换，请重置密码"
+    return pw, None
+
+
+def kick_user(uid: str) -> tuple[int, str | None]:
+    """踢出某用户全部登录态。返回 (踢掉数量, 错误)。"""
+    u = _user(uid)
+    if not u:
+        return 0, "用户不存在"
+    toks = list(u.get("sessions") or {})
+    for tok in toks:
+        _TOKENS.pop(tok, None)
+    u["sessions"] = {}
+    _save()
+    return len(toks), None
+
+
 # ---------- 存储 ----------
 def _save():
     tmp = USERS_PATH + ".tmp"
@@ -59,6 +151,17 @@ def _load():
             _DB = {"users": d.get("users") or [], "chat_owners": d.get("chat_owners") or {}}
         except Exception:
             pass
+    # 旧数据迁移：member → editor；补 download 字段（默认允许）
+    dirty = False
+    for u in _DB["users"]:
+        if u.get("role") == "member":
+            u["role"] = "editor"
+            dirty = True
+        if "download" not in u:
+            u["download"] = True
+            dirty = True
+    if dirty:
+        _save()
     # 恢复未过期 token（代理重启不掉线）
     now = time.time()
     for u in _DB["users"]:
@@ -80,7 +183,8 @@ def init_admin() -> str | None:
     salt, digest = _hash_pw(pw)
     _DB["users"].append({
         "id": "u_admin", "username": "admin", "role": "admin",
-        "salt": salt, "pw": digest, "datasets": [], "sessions": {},
+        "salt": salt, "pw": digest, "pw_enc": _enc_pw(pw),
+        "download": True, "datasets": [], "sessions": {},
         "createdAt": time.time(),
     })
     _save()
@@ -112,6 +216,8 @@ def user_from_token(token: str) -> dict | None:
 
 def public_user(u: dict) -> dict:
     return {"id": u["id"], "username": u["username"], "role": u["role"],
+            "download": bool(u.get("download", True)),
+            "online": len(u.get("sessions") or {}),
             "datasets": list(u.get("datasets") or []), "createdAt": u.get("createdAt")}
 
 
@@ -149,6 +255,7 @@ def change_password(uid: str, old: str, new: str) -> str | None:
     if len(str(new or "")) < 6:
         return "新密码至少 6 位"
     u["salt"], u["pw"] = _hash_pw(new)
+    u["pw_enc"] = _enc_pw(new)
     for tok in list(u.get("sessions") or {}):
         _TOKENS.pop(tok, None)
     u["sessions"] = {}
@@ -160,7 +267,8 @@ def change_password(uid: str, old: str, new: str) -> str | None:
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]{2,32}$")
 
 
-def create_user(username: str, password: str, role: str, datasets: list) -> tuple[dict | None, str | None]:
+def create_user(username: str, password: str, role: str, datasets: list,
+                download: bool = True) -> tuple[dict | None, str | None]:
     username = str(username or "").strip()
     if not _NAME_RE.match(username):
         return None, "用户名 2~32 位，仅限中英文/数字/_-"
@@ -168,11 +276,13 @@ def create_user(username: str, password: str, role: str, datasets: list) -> tupl
         return None, "用户名已存在"
     if len(str(password or "")) < 6:
         return None, "密码至少 6 位"
-    if role not in ("admin", "member"):
-        return None, "role 只能是 admin / member"
+    role = _norm_role(role)
+    if not role:
+        return None, "role 只能是 viewer / editor / admin"
     salt, digest = _hash_pw(password)
     u = {"id": "u_" + uuid.uuid4().hex[:10], "username": username, "role": role,
-         "salt": salt, "pw": digest,
+         "salt": salt, "pw": digest, "pw_enc": _enc_pw(password),
+         "download": bool(download),
          "datasets": [str(x) for x in (datasets or []) if str(x).strip()],
          "sessions": {}, "createdAt": time.time()}
     _DB["users"].append(u)
@@ -180,23 +290,28 @@ def create_user(username: str, password: str, role: str, datasets: list) -> tupl
     return public_user(u), None
 
 
-def update_user(uid: str, *, role=None, datasets=None, password=None) -> tuple[dict | None, str | None]:
+def update_user(uid: str, *, role=None, datasets=None, password=None,
+                download=None) -> tuple[dict | None, str | None]:
     u = _user(uid)
     if not u:
         return None, "用户不存在"
     if role is not None:
-        if role not in ("admin", "member"):
-            return None, "role 只能是 admin / member"
-        if u["role"] == "admin" and role == "member" and \
+        role = _norm_role(role)
+        if not role:
+            return None, "role 只能是 viewer / editor / admin"
+        if u["role"] == "admin" and role != "admin" and \
                 sum(1 for x in _DB["users"] if x["role"] == "admin") <= 1:
             return None, "至少保留一个管理员"
         u["role"] = role
     if datasets is not None:
         u["datasets"] = [str(x) for x in datasets if str(x).strip()]
+    if download is not None:
+        u["download"] = bool(download)
     if password is not None:
         if len(str(password)) < 6:
             return None, "密码至少 6 位"
         u["salt"], u["pw"] = _hash_pw(password)
+        u["pw_enc"] = _enc_pw(password)
         for tok in list(u.get("sessions") or {}):
             _TOKENS.pop(tok, None)
         u["sessions"] = {}
@@ -250,10 +365,15 @@ def bind_chat(chat_id: str, uid: str):
 
 
 def bind_dataset(ds_id: str, u: dict):
-    """member 建库自动加入自己的白名单；admin 不用记。"""
-    if u["role"] == "member" and str(ds_id) not in (u.get("datasets") or []):
+    """非 admin 建库自动加入自己的白名单；admin 不用记。"""
+    if u["role"] != "admin" and str(ds_id) not in (u.get("datasets") or []):
         u.setdefault("datasets", []).append(str(ds_id))
         _save()
+
+
+def can_download(u: dict) -> bool:
+    """下载权限（源文件下载/导出）。admin 恒可下载。"""
+    return u["role"] == "admin" or bool(u.get("download", True))
 
 
 def filter_datasets_payload(u: dict, data) -> None:
@@ -311,6 +431,17 @@ def guard_api_path(u: dict, method: str, path: str, body_bytes: bytes,
     m = _CHAT_PATH.match(p) or _OPENAI_CHAT.match(p)
     if m and not own_chat(u, m.group(1)):
         return False, None, "无权访问该会话"
+
+    # 只读（viewer）：禁一切写操作（建/改/删库、传文件、解析、改切片、管会话）。
+    # 问答 completions 与 retrieval 是 POST 但属读操作，放行。
+    if u["role"] == "viewer" and method in ("POST", "PUT", "DELETE", "PATCH"):
+        read_post = p == "retrieval" or (m and p.startswith("openai/") and p.endswith("/chat/completions"))
+        if not read_post:
+            return False, None, "当前账号为只读，不能执行修改操作"
+
+    # 下载权限：源文件下载路径一律拦（download=false 时）。
+    if not can_download(u) and method == "GET" and "/download" in p:
+        return False, None, "当前账号无下载权限，请联系管理员"
 
     # 批量删除收敛
     if method == "DELETE" and p in ("datasets", "chats") and body_bytes:

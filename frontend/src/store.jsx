@@ -264,7 +264,15 @@ export function StoreProvider({ children }) {
     let acc = '';
     let refs = [];
     try {
-      const onEv = ({ delta, cumulative, finalContent, reference, enh: enhMeta }) => {
+      const onEv = ({ delta, cumulative, finalContent, reference, enh: enhMeta, queue }) => {
+        if (queue != null) {
+          // 排队时不累计耗时（否则等待时间全算进回答耗时）；轮到后清零重计
+          if (queue > 0) {
+            patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: queue, queuedAt: performance.now() }));
+            return;
+          }
+          patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: 0, genT0: performance.now() }));
+        }
         if (reference) {
           refs = reference;
           patchMsg(chatId, aiId, (m) => ({ ...m, refs, meta: { ...m.meta, hits: refs.length } }));
@@ -279,7 +287,7 @@ export function StoreProvider({ children }) {
           acc = cumulative ? delta : acc + delta;
         }
         const text = acc;
-        patchMsg(chatId, aiId, (m) => ({ ...m, content: text, meta: { ...m.meta, ms: Math.round(performance.now() - t0) } }));
+        patchMsg(chatId, aiId, (m) => ({ ...m, content: text, meta: { ...m.meta, ms: Math.round(performance.now() - (m.genT0 || t0)) } }));
       };
       if (enh?.datasetIds?.length) {
         await api.streamAnswer({
@@ -295,8 +303,9 @@ export function StoreProvider({ children }) {
       patchMsg(chatId, aiId, (m) => ({
         ...m,
         streaming: false,
+        queueAhead: 0,
         notFound: !m.content.trim() && !(m.refs || []).length,
-        meta: { ...m.meta, ms: Math.round(performance.now() - t0) },
+        meta: { ...m.meta, ms: Math.round(performance.now() - (m.genT0 || t0)) },
       }));
     } catch (e) {
       patchMsg(chatId, aiId, (m) => ({ ...m, streaming: false, error: e.message, retryQuestion: question }));
@@ -502,6 +511,7 @@ export function StoreProvider({ children }) {
                 evidence: rec.item.evidence || '', targetDoc: rec.item.target_doc || '',
                 qtype: rec.item.type || '',
                 answer: rec.answer, grade: rec.grade, refsCount: rec.refsCount, ms: rec.ms, error: rec.error,
+                enhMeta: rec.enhMeta || null,
               }],
             })),
           });

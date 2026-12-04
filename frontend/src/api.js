@@ -75,6 +75,8 @@ export const listUsers = () => request('/rag/users', { timeout: 10000 });
 export const createUser = (body) => request('/rag/users', { method: 'POST', body, timeout: 10000 });
 export const updateUser = (body) => request('/rag/users-update', { method: 'POST', body, timeout: 10000 });
 export const deleteUser = (id) => request('/rag/users-delete', { method: 'POST', body: { id }, timeout: 10000 });
+export const revealPassword = (id) => request('/rag/users-reveal-password', { method: 'POST', body: { id }, timeout: 10000 });
+export const kickUser = (id) => request('/rag/users-kick', { method: 'POST', body: { id }, timeout: 10000 });
 
 // ---------- 代理管理接口 ----------
 export const health = () => request('/rag/health', { timeout: 8000 });
@@ -246,6 +248,7 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
             reference: Array.isArray(ref) ? ref.map((c) => ({ ...c, document_name: c.document_name || c.document_keyword })) : null,
             cumulative: true, // 标记：delta 是累计文本而非增量，调用方应整体替换
             enh: d.enh || null,
+            queue: typeof d.queue === 'number' ? d.queue : null, // 同库排队：前方人数（0=轮到）
           });
         } catch (e) {
           if (e instanceof SyntaxError) continue; // 不完整帧

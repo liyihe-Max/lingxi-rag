@@ -192,11 +192,13 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
       answer = ''; refs = []; error = null;
       const tA = Date.now();
       try {
+        let enhMeta = null; // 2026-12-04：改写版本/RRF/扩窗过程信息只在评测页展示（问答页已移除）
         const onEv = (ev) => {
           // 增强链路 delta 是累计全文（cumulative），原生链路是增量
           if (ev.delta) answer = ev.cumulative ? ev.delta : answer + ev.delta;
           if (ev.finalContent != null) answer = ev.finalContent;
           if (ev.reference) refs = ev.reference;
+          if (ev.enh) enhMeta = ev.enh;
         };
         if (enh?.datasetIds?.length) {
           await api.streamAnswer({
@@ -222,7 +224,7 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
     const grade = error
       ? { correct: false, citeHit: false, coverage: 0, numMissed: [], kwMissed: [], notFound: false }
       : gradeOne(item, answer, refs);
-    const rec = { item, answer, refsCount: refs.length, grade, ms: Date.now() - t0, error };
+    const rec = { item, answer, refsCount: refs.length, grade, ms: Date.now() - t0, error, enhMeta };
     results.push(rec);
     onProgress?.({ index: i, total: items.length, ...rec });
     if (gapMs && i < items.length - 1 && !signal?.aborted) await new Promise((r) => setTimeout(r, gapMs));

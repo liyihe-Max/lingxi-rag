@@ -223,6 +223,11 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
             </div>
           ) : msg.content ? (
             <Markdown text={msg.content} refs={refs} onCite={onCite} streaming={msg.streaming} />
+          ) : msg.queueAhead > 0 ? (
+            <span className="queue-box">
+              <Icon name="clock" size={14} style={{ verticalAlign: -2 }} />
+              正在排队中，前方有 <b>{msg.queueAhead}</b> 人 · 同一知识库多人提问时按顺序回答，轮到后自动开始
+            </span>
           ) : (
             <span className="muted" style={{ fontSize: 13 }}>
               <Icon name="refresh" size={13} className="spin" style={{ verticalAlign: -2 }} /> 正在检索知识库并生成回答（长答案可能需要 30-60 秒）…
@@ -232,11 +237,6 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
               <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s</span>
-              {msg.enhUsed && (
-                <span className="badge badge-blue" title="本回答走了代理增强问答链路">
-                  增强：{[msg.enhUsed.rewrite ? '改写' : null, msg.enhUsed.window > 0 ? `扩窗±${msg.enhUsed.window}` : null].filter(Boolean).join('+')}
-                </span>
-              )}
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
               {canFeedback && (
@@ -265,25 +265,9 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
               onSaved={(saved) => { setFb(saved); toast('已记为真实错题，可在质量评测页转考卷'); }}
             />
           )}
-          {!msg.streaming && !msg.error && msg.enhMeta && (
-            <div className="msg-enh-detail">
-              {msg.enhMeta.queries?.length > 1 && (
-                <div className="rl-enh-row">
-                  <span className="muted" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>改写版本：</span>
-                  <div className="rl-enh-queries">
-                    {msg.enhMeta.queries.map((q, i) => (
-                      <span key={i} className={`rl-qchip${i === 0 ? ' orig' : ''}`} title={q}>{i === 0 ? '原问' : `改写${i}`}：{q}</span>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div className="rl-enh-row muted" style={{ fontSize: 11.5 }}>
-                {msg.enhMeta.fusion?.enabled && <span>{msg.enhMeta.fusion.paths} 路检索 → 融合 {msg.enhMeta.fusion.candidates} 个候选（RRF）</span>}
-                {msg.enhMeta.expand?.expanded > 0 && <span>扩窗 {msg.enhMeta.expand.expanded} 处 · 并入 {msg.enhMeta.expand.merged || 0} · 补 {msg.enhMeta.expand.chars_added || 0} 字</span>}
-                {msg.enhMeta.retrieve_ms != null && <span>检索 {Math.round(msg.enhMeta.retrieve_ms / 100) / 10}s</span>}
-              </div>
-            </div>
-          )}
+          {/* 2026-12-04 用户拍板：问答气泡只留答案+引用（出处藏在角标/引用面板里），
+              改写版本/RRF/扩窗等增强过程信息一律不在问答页出现——那是质量评测页的调试信息。
+              enhMeta 仍随消息保存（feedback 溯源用），只是不渲染。 */}
         </div>
         {refs.length > 0 && !msg.streaming && (
           <div className="cite-panel">

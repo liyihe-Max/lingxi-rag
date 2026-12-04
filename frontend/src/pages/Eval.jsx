@@ -1382,6 +1382,26 @@ function QuestionCard({ row, defaultOpen = false, datasetId, selectable, selecte
             </div>
           )}
           {row.targetDoc && <div className="muted" style={{ fontSize: 11.5 }}>目标文档：{row.targetDoc}</div>}
+          {/* 2026-12-04 用户拍板：改写版本等增强过程信息从问答气泡挪到这里（质量评测才是看调试信息的地方） */}
+          {row.enhMeta && (row.enhMeta.queries?.length > 1 || row.enhMeta.fusion?.enabled || row.enhMeta.expand?.expanded > 0) && (
+            <div className="msg-enh-detail" style={{ marginTop: 6 }} onClick={(e) => e.stopPropagation()}>
+              {row.enhMeta.queries?.length > 1 && (
+                <div className="rl-enh-row">
+                  <span className="muted" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>改写版本：</span>
+                  <div className="rl-enh-queries">
+                    {row.enhMeta.queries.map((q, i) => (
+                      <span key={i} className={`rl-qchip${i === 0 ? ' orig' : ''}`} title={q}>{i === 0 ? '原问' : `改写${i}`}：{q}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="rl-enh-row muted" style={{ fontSize: 11.5 }}>
+                {row.enhMeta.fusion?.enabled && <span>{row.enhMeta.fusion.paths} 路检索 → 融合 {row.enhMeta.fusion.candidates} 个候选（RRF）</span>}
+                {row.enhMeta.expand?.expanded > 0 && <span>扩窗 {row.enhMeta.expand.expanded} 处 · 并入 {row.enhMeta.expand.merged || 0} · 补 {row.enhMeta.expand.chars_added || 0} 字</span>}
+                {row.enhMeta.retrieve_ms != null && <span>检索 {Math.round(row.enhMeta.retrieve_ms / 100) / 10}s</span>}
+              </div>
+            </div>
+          )}
           {/* 按钮顺序 = 归因顺序：先查解析层（证据在库吗），再查检索层（召回了吗） */}
           <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <EvidenceCheck row={row} datasetId={datasetId} />
