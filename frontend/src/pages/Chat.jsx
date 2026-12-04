@@ -268,29 +268,19 @@ function UserMessage({ msg }) {
 // 排队=独立胶囊不进进度；轮到后→首字前=进度条+流光按真实事件推进；
 // 首字到达=收满100%+0.4s淡出，正文接管。不报假百分比。
 function AnswerProgress({ msg }) {
-  const [pct, setPct] = useState(6);
-  const [fading, setFading] = useState(false);
+  // 进度值由 store 后台爬升写入 msg.progress（切页不丢）；本组件只渲染+管淡出
   const [gone, setGone] = useState(false);
   const hasText = !!msg.content;
   const hits = msg.meta?.hits || 0;
-  // 首字到达后组件可能被父级条件卸载，淡出动画靠 CSS 在卸载前播放：
-  // 这里保留挂载直到淡出结束（父级用 msg.streaming && !content 条件时会直接卸载，
-  // 故父级条件改为 streaming && (!content || progressFading) 由本组件自管 gone）
+  const pct = hasText ? 100 : (msg.progress ?? 6);
   useEffect(() => {
     if (hasText) {
-      setPct(100);
-      setFading(true);
       const t = setTimeout(() => setGone(true), 450);
       return () => clearTimeout(t);
     }
-    // 未到首字：缓慢爬升不封顶；检索命中到达跳 88
-    const target = hits > 0 ? 88 : 62;
-    const iv = setInterval(() => {
-      setPct((p) => (p < target ? Math.min(target, p + Math.max(0.4, (target - p) * 0.05)) : p));
-    }, 120);
-    return () => clearInterval(iv);
-  }, [hasText, hits]);
+  }, [hasText]);
   if (gone) return null;
+  const fading = hasText;
   const stage = hasText ? 3 : hits > 0 ? 2 : pct > 25 ? 1 : 0;
   const labels = ['理解问题', '检索知识库', '组装证据'];
   return (

@@ -263,6 +263,15 @@ export function StoreProvider({ children }) {
     const t0 = performance.now();
     let acc = '';
     let refs = [];
+    // 进度上收 store（2026-12-04 修 bug：切页组件卸载导致进度归零重爬）。
+    // 流在后台跑，进度也必须在后台爬；组件只读 msg.progress。
+    let prog = 6;
+    let hitsSeen = 0;
+    const progIv = setInterval(() => {
+      const target = hitsSeen > 0 ? 88 : 62;
+      prog = Math.min(target, prog + Math.max(0.4, (target - prog) * 0.05));
+      patchMsg(chatId, aiId, (m) => (m.streaming && !m.content ? { ...m, progress: prog } : m));
+    }, 120);
     try {
       const onEv = ({ delta, cumulative, finalContent, reference, enh: enhMeta, queue }) => {
         if (queue != null) {
@@ -276,6 +285,7 @@ export function StoreProvider({ children }) {
         }
         if (reference) {
           refs = reference;
+          hitsSeen = refs.length;
           patchMsg(chatId, aiId, (m) => ({ ...m, refs, meta: { ...m.meta, hits: refs.length } }));
         }
         if (enhMeta) {
@@ -288,7 +298,7 @@ export function StoreProvider({ children }) {
           acc = cumulative ? delta : acc + delta;
         }
         const text = acc;
-        patchMsg(chatId, aiId, (m) => ({ ...m, content: text, meta: { ...m.meta, ms: Math.round(performance.now() - (m.genT0 || t0)) } }));
+        patchMsg(chatId, aiId, (m) => ({ ...m, content: text, progress: 100, meta: { ...m.meta, ms: Math.round(performance.now() - (m.genT0 || t0)) } }));
       };
       if (enh?.datasetIds?.length) {
         await api.streamAnswer({
@@ -311,6 +321,7 @@ export function StoreProvider({ children }) {
     } catch (e) {
       patchMsg(chatId, aiId, (m) => ({ ...m, streaming: false, error: e.message, retryQuestion: question }));
     } finally {
+      clearInterval(progIv);
       abortRef.current = null;
       setGenerating(false);
     }
