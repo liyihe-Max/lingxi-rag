@@ -155,7 +155,7 @@ function HistoryModal({ session, onClose }) {
     }>
       {list.length === 0 ? (
         <p className="muted" style={{ fontSize: 13, textAlign: 'center', padding: 20 }}>
-          本会话暂无历史消息（消息存于当前浏览器，退出登录或换浏览器后不保留）
+          本会话暂无历史消息（消息保存在本浏览器，换浏览器/换设备不保留）
         </p>
       ) : (
         <div className="hist-list">

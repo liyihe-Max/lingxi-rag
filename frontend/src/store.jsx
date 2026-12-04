@@ -46,7 +46,38 @@ export function StoreProvider({ children }) {
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const [activeSessionId, setActiveSessionId] = useState(null);
-  const [messages, setMessages] = useState({}); // chatId -> []
+  // 消息持久化（2026-12-04 修"刷新后历史全空"）：按账号隔离存 localStorage，
+  // 刷新/重登恢复；每会话留最近 200 条；流式中的消息落盘时标记为中断态。
+  const MSG_KEY = 'lingxi_msgs_v1';
+  const msgOwner = () => api.getSavedUser()?.id || 'anon';
+  const [messages, setMessages] = useState(() => {
+    try {
+      const all = JSON.parse(localStorage.getItem(MSG_KEY) || '{}');
+      const mine = all[msgOwner()] || {};
+      // 恢复时把上次残留的 streaming 态落定为中断（流不可能跨刷新存活）
+      Object.keys(mine).forEach((sid) => {
+        mine[sid] = (mine[sid] || []).map((m) => (m.streaming ? { ...m, streaming: false, stopped: true } : m));
+      });
+      return mine;
+    } catch { return {}; }
+  }); // chatId -> []
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try {
+        const all = JSON.parse(localStorage.getItem(MSG_KEY) || '{}');
+        const slim = {};
+        Object.keys(messages).forEach((sid) => {
+          slim[sid] = (messages[sid] || []).slice(-200).map((m) => ({
+            ...m, streaming: false,
+            refs: (m.refs || []).slice(0, 30),
+          }));
+        });
+        all[msgOwner()] = slim;
+        localStorage.setItem(MSG_KEY, JSON.stringify(all));
+      } catch { /* 存储满静默降级：不阻断问答 */ }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [messages]);
   const [models, setModels] = useState([]);
   const [toasts, setToasts] = useState([]);
   const [generating, setGenerating] = useState(false);
