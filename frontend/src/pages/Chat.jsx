@@ -522,17 +522,27 @@ export default function ChatPage() {
     const el = scrollRef.current;
     if (!el) return;
     const measure = () => {
-      const inner = el.querySelector('.chat-inner');
       const main = el.parentElement;
-      if (!inner || !main) return;
-      const left = inner.getBoundingClientRect().right - main.getBoundingClientRect().left + 14;
-      setOutlineLeft(left);
+      if (!main) return;
+      // 锚定【实际内容右缘】而非限宽容器右缘：气泡/进度条只占容器 78%，
+      // 锚容器会让刻度离进度条近 200px。取所有消息块的最大右缘 + 14px。
+      const blocks = el.querySelectorAll('.msg-bubble, .ans-progress, .cite-panel');
+      let maxRight = 0;
+      blocks.forEach((b) => { maxRight = Math.max(maxRight, b.getBoundingClientRect().right); });
+      const inner = el.querySelector('.chat-inner');
+      if (!maxRight && inner) maxRight = inner.getBoundingClientRect().right;
+      setOutlineLeft(maxRight - main.getBoundingClientRect().left + 14);
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    // 流式生成时 bubble 宽度随内容长高/长宽变化，逐帧重锚（rAF 节流）
+    let raf = 0;
+    const onMut = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(measure); };
+    const mo = new MutationObserver(onMut);
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
     window.addEventListener('resize', measure);
-    return () => { ro.disconnect(); window.removeEventListener('resize', measure); };
+    return () => { ro.disconnect(); mo.disconnect(); cancelAnimationFrame(raf); window.removeEventListener('resize', measure); };
   }, [list.length, session?.id]);
 
   // 当前问题高亮：滚动时取视口中心线以上最近的一条问句（WorkBuddy 式加粗当前项）
