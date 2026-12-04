@@ -164,6 +164,9 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
   const { route, navigate, toasts, toast, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
   const evalQueueLeft = (evalTasks || []).filter((t) => t.status === 'queued').length;
   const [sideOpen, setSideOpen] = useState(false);
+  const [upgradeDismissed, setUpgradeDismissed] = useState(() => {
+    try { return localStorage.getItem('lingxi_upgrade_dismissed') === '1'; } catch { return false; }
+  });
   const isDev = authUser?.role === 'developer';
   const isAdmin = isDev || authUser?.role === 'admin';
   // 误入受限页（旧路由/顶栏胶囊跳转）：一律弹回知识库页
@@ -212,10 +215,14 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
             </button>
           ))}
         </nav>
-        {/* 本地推理卡片仅开发者/管理员可见（2026-12-04 用户拍板） */}
-        {isAdmin && (
+        {/* 本地推理卡片仅开发者/管理员可见（2026-12-04 用户拍板）；右上角可关闭（本浏览器记住） */}
+        {isAdmin && !upgradeDismissed && (
           <div className="sidebar-foot">
             <div className="upgrade-card">
+              <button className="upgrade-close" aria-label="关闭卡片" title="关闭"
+                onClick={() => { setUpgradeDismissed(true); try { localStorage.setItem('lingxi_upgrade_dismissed', '1'); } catch { /* ignore */ } }}>
+                <Icon name="close" size={13} />
+              </button>
               <h4><Icon name="spark" size={14} /> 本地推理 · 数据不出内网</h4>
               <p>Embedding 与 Rerank 均在内网本地运行，建库与检索数据不出内网。</p>
               <button onClick={() => go('settings')}>查看模型与连接</button>
