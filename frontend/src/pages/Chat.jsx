@@ -124,32 +124,47 @@ function SessionSettings({ session, onClose }) {
 }
 
 // P1-7 👎 原因选择弹窗：必选原因才算反馈成立；存完整现场供"真实错题"转考卷
-// 会话重命名（2026-12-04 用户拍板：每个会话右边都要有重命名按钮）
+// 会话编辑（2026-12-04 用户拍板：重命名按钮升级为编辑，支持改所用知识库）
 function RenameSessionModal({ session, onClose }) {
-  const { updateSession, toast } = useStore();
+  const { updateSession, toast, categoryDatasets } = useStore();
   const [name, setName] = useState(String(session.name || '').replace(/-chat$/, ''));
+  const [ids, setIds] = useState(session.dataset_ids || []);
   const [busy, setBusy] = useState(false);
+  const toggleDs = (id) => setIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   const submit = async () => {
-    if (busy || !name.trim()) return;
+    if (busy || !name.trim() || !ids.length) return;
     setBusy(true);
     try {
-      await updateSession(session.id, { name: name.trim() });
+      const patch = { name: name.trim() };
+      const old = [...(session.dataset_ids || [])].sort().join(',');
+      if ([...ids].sort().join(',') !== old) patch.dataset_ids = ids;
+      await updateSession(session.id, patch);
       onClose();
     } catch (e) {
-      toast(`重命名失败：${e.message}`, 'error');
+      toast(`保存失败：${e.message}`, 'error');
       setBusy(false);
     }
   };
   return (
-    <Modal title="重命名会话" onClose={onClose} footer={
+    <Modal title="编辑会话" onClose={onClose} footer={
       <>
         <button className="btn" onClick={onClose}>取消</button>
-        <button className="btn btn-primary" disabled={!name.trim() || busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
+        <button className="btn btn-primary" disabled={!name.trim() || !ids.length || busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
       </>
     }>
       <Field label="会话名称" required>
         <input className="input" value={name} maxLength={40} onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
+      </Field>
+      <Field label="检索知识库（可多选）" required hint="改绑后下一轮问答即按新知识库检索；历史回答不变">
+        <div className="ds-picker">
+          {categoryDatasets.map((d) => (
+            <label key={d.id} className={`ds-pick${ids.includes(d.id) ? ' on' : ''}`}>
+              <input type="checkbox" checked={ids.includes(d.id)} onChange={() => toggleDs(d.id)} />
+              <span>{displayName(d.name)}</span>
+            </label>
+          ))}
+        </div>
       </Field>
     </Modal>
   );
@@ -464,7 +479,7 @@ export default function ChatPage() {
             >
               <Icon name="chat" size={14} />
               <span className="s-name">{s.name}</span>
-              <button className="s-ren" onClick={(e) => { e.stopPropagation(); setRenameSession(s); }} aria-label={`重命名会话 ${s.name}`} title="重命名">
+              <button className="s-ren" onClick={(e) => { e.stopPropagation(); setRenameSession(s); }} aria-label={`编辑会话 ${s.name}`} title="编辑（改名/换知识库）">
                 <Icon name="edit" size={13} />
               </button>
               <button className="s-del" onClick={(e) => { e.stopPropagation(); setDelSession(s); }} aria-label={`删除会话 ${s.name}`}>

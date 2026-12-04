@@ -383,6 +383,13 @@ export function StoreProvider({ children }) {
     });
   }, []);
 
+  // 退出登录/改密踢线：立即中断进行中的回答（abort 触发代理释放全局队列锁）
+  useEffect(() => {
+    const onStop = () => { abortRef.current?.abort(); abortRef.current = null; };
+    window.addEventListener('lingxi-stop-streams', onStop);
+    return () => window.removeEventListener('lingxi-stop-streams', onStop);
+  }, []);
+
   const regenerate = useCallback((chatId) => {
     const list = messages[chatId] || [];
     const lastUser = [...list].reverse().find((m) => m.role === 'user');

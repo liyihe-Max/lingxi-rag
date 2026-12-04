@@ -150,9 +150,13 @@ export default function App() {
     return <LoginPage onLogin={(u) => { setAuthUser(u); window.location.reload(); }} />;
   }
   return <AppShell authUser={authUser} onLogout={async () => {
+    // 退出登录：正在进行的回答立即中断（abort 会让代理释放全局队列锁，不堵后面的人），
+    // 内存消息随 reload 清空；服务端会话历史仍在 RAGFlow，重新登录可见。
+    window.dispatchEvent(new Event('lingxi-stop-streams'));
     try { await api.logout(); } catch { /* 网络失败也照样清本地 */ }
     api.clearAuth();
     setAuthUser(null);
+    window.location.reload();
   }} onChangePw={() => setPwModal(true)} pwModal={pwModal} closePw={() => setPwModal(false)} />;
 }
 
