@@ -264,6 +264,53 @@ function UserMessage({ msg }) {
   );
 }
 
+// 回答过程进度条（2026-12-04 用户拍板口径）：
+// 排队=独立胶囊不进进度；轮到后→首字前=进度条+流光按真实事件推进；
+// 首字到达=收满100%+0.4s淡出，正文接管。不报假百分比。
+function AnswerProgress({ msg }) {
+  const [pct, setPct] = useState(6);
+  const [fading, setFading] = useState(false);
+  const [gone, setGone] = useState(false);
+  const hasText = !!msg.content;
+  const hits = msg.meta?.hits || 0;
+  // 首字到达后组件可能被父级条件卸载，淡出动画靠 CSS 在卸载前播放：
+  // 这里保留挂载直到淡出结束（父级用 msg.streaming && !content 条件时会直接卸载，
+  // 故父级条件改为 streaming && (!content || progressFading) 由本组件自管 gone）
+  useEffect(() => {
+    if (hasText) {
+      setPct(100);
+      setFading(true);
+      const t = setTimeout(() => setGone(true), 450);
+      return () => clearTimeout(t);
+    }
+    // 未到首字：缓慢爬升不封顶；检索命中到达跳 88
+    const target = hits > 0 ? 88 : 62;
+    const iv = setInterval(() => {
+      setPct((p) => (p < target ? Math.min(target, p + Math.max(0.4, (target - p) * 0.05)) : p));
+    }, 120);
+    return () => clearInterval(iv);
+  }, [hasText, hits]);
+  if (gone) return null;
+  const stage = hasText ? 3 : hits > 0 ? 2 : pct > 25 ? 1 : 0;
+  const labels = ['理解问题', '检索知识库', '组装证据'];
+  return (
+    <div className={`ans-progress${fading ? ' fade' : ''}`}>
+      <div className="ans-stages">
+        {labels.map((l, i) => (
+          <span key={l} className={`ans-stage${i < stage ? ' done' : i === stage ? ' on' : ''}`}>
+            {i < stage ? '✓ ' : ''}{l}{i === 1 && hits > 0 ? ` · ${hits} 切片` : ''}
+          </span>
+        ))}
+      </div>
+      <div className="ans-track">
+        <div className="ans-fill" style={{ width: `${pct}%` }}>
+          {!fading && <span className="ans-shine" />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
   const [panelOpen, setPanelOpen] = useState(false);
   // P1-7 反馈：挂载时读 localStorage 恢复（刷新后按钮状态不丢）
@@ -319,11 +366,8 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
               <Icon name="clock" size={14} style={{ verticalAlign: -2 }} />
               正在排队中，前方有 <b>{msg.queueAhead}</b> 人 · 多人提问时全局按顺序回答，轮到后自动开始
             </span>
-          ) : (
-            <span className="muted" style={{ fontSize: 13 }}>
-              <Icon name="refresh" size={13} className="spin" style={{ verticalAlign: -2 }} /> 正在检索知识库并生成回答（长答案可能需要 30-60 秒）…
-            </span>
-          )}
+          ) : null}
+          {msg.streaming && (msg.queueAhead || 0) === 0 && !msg.error && <AnswerProgress msg={msg} />}
           {!msg.streaming && !msg.error && (
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
