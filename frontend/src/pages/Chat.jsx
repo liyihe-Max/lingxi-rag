@@ -474,7 +474,6 @@ export default function ChatPage() {
   const [activeQ, setActiveQ] = useState(null);
   const [outlineLeft, setOutlineLeft] = useState(null);
   const [outlineHidden, setOutlineHidden] = useState(false);
-  const [panelRight, setPanelRight] = useState(null);
   const lockRef = useRef(null);
   const jumpTo = (id) => {
     lockRef.current = { id, until: Date.now() + 1200 };
@@ -520,9 +519,7 @@ export default function ChatPage() {
     const onMove = (e) => {
       const inRect = (r) => r && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
       const panel = outlinePanelRef.current?.getBoundingClientRect();
-      // 刻度列打开时 display:none，用容器矩形+left 推算刻度列保留区（宽24px）
-      const outer = outlineRef.current?.getBoundingClientRect();
-      const ticks = outer ? { left: outer.left, right: outer.left + 24, top: outer.top, bottom: outer.bottom } : null;
+      const ticks = outlineRef.current?.getBoundingClientRect();
       if (inRect(panel) || inRect(ticks)) {
         clearTimeout(closeTimer);
         return;
@@ -558,8 +555,6 @@ export default function ChatPage() {
       // 刻度列宽约20px；左缘与头像右缘间隙<8px 即隐藏
       setOutlineLeft(left);
       setOutlineHidden(avatarRight > 0 && left < avatarRight + 8);
-      // 面板右缘锚定刻度列右缘（向左展开），不随内容宽度漂移、不超出聊天区
-      setPanelRight(Math.max(8, main.clientWidth - left - 20));
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -721,8 +716,7 @@ export default function ChatPage() {
                   onClick={() => jumpTo(m.id)} />
               ) : null)}
             </div>
-            <div className="q-outline-panel" ref={outlinePanelRef}
-              style={panelRight != null ? { position: 'absolute', right: panelRight, top: '50%', transform: 'translateY(-50%)' } : undefined}>
+            <div className="q-outline-panel" ref={outlinePanelRef}>
               <div className="q-outline-head">本会话问题 · {list.filter((m) => m.role === 'user').length}</div>
               {list.map((m) => m.role === 'user' ? (
                 <button key={m.id} className={`q-outline-item${activeQ === m.id ? ' active' : ''}`}
