@@ -520,9 +520,11 @@ table.data tbody tr:hover { background: #fafcff; }
 .session-item:hover { background: var(--surface); }
 .session-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
 .session-item .s-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-item .s-del { opacity: 0; border: none; background: none; cursor: pointer; color: var(--text-3); padding: 2px; border-radius: 6px; display: grid; place-items: center; }
-.session-item:hover .s-del, .session-item.active .s-del { opacity: 1; }
+.session-item .s-del, .session-item .s-ren { opacity: 0; border: none; background: none; cursor: pointer; color: var(--text-3); padding: 2px; border-radius: 6px; display: grid; place-items: center; }
+.session-item:hover .s-del, .session-item.active .s-del,
+.session-item:hover .s-ren, .session-item.active .s-ren { opacity: 1; }
 .session-item .s-del:hover { color: var(--error); background: var(--error-soft); }
+.session-item .s-ren:hover { color: var(--primary); background: var(--primary-soft); }
 .chat-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 .chat-head { padding: 12px 20px; background: var(--bg); border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .chat-head .ch-title { font-weight: 700; font-size: 14px; }

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Icon from '../icons.jsx';
+import * as api from '../api.js';
 import { useStore } from '../store.jsx';
 import { catInfo, displayName, refPage, CHAT_DEFAULTS } from '../lib.js';
 import { Modal, Confirm, Field, Markdown, Loading, Toggle } from '../ui.jsx';
@@ -123,6 +124,37 @@ function SessionSettings({ session, onClose }) {
 }
 
 // P1-7 👎 原因选择弹窗：必选原因才算反馈成立；存完整现场供"真实错题"转考卷
+// 会话重命名（2026-12-04 用户拍板：每个会话右边都要有重命名按钮）
+function RenameSessionModal({ session, onClose }) {
+  const { updateSession, toast } = useStore();
+  const [name, setName] = useState(String(session.name || '').replace(/-chat$/, ''));
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (busy || !name.trim()) return;
+    setBusy(true);
+    try {
+      await updateSession(session.id, { name: name.trim() });
+      onClose();
+    } catch (e) {
+      toast(`重命名失败：${e.message}`, 'error');
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="重命名会话" onClose={onClose} footer={
+      <>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" disabled={!name.trim() || busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
+      </>
+    }>
+      <Field label="会话名称" required>
+        <input className="input" value={name} maxLength={40} onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
+      </Field>
+    </Modal>
+  );
+}
+
 function DownReasonModal({ msg, question, sessionLabel, onClose, onSaved }) {
   const [reason, setReason] = useState('');
   const [note, setNote] = useState('');
@@ -301,7 +333,9 @@ export default function ChatPage() {
   const [input, setInput] = useState('');
   const [cite, setCite] = useState(null);
   const [delSession, setDelSession] = useState(null);
+  const [renameSession, setRenameSession] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
+  const isAdmin = api.getSavedUser()?.role === 'admin';
   const [newSession, setNewSession] = useState(false);
   const [sideMobile, setSideMobile] = useState(false);
   const scrollRef = useRef(null);
@@ -379,6 +413,9 @@ export default function ChatPage() {
             >
               <Icon name="chat" size={14} />
               <span className="s-name">{s.name}</span>
+              <button className="s-ren" onClick={(e) => { e.stopPropagation(); setRenameSession(s); }} aria-label={`重命名会话 ${s.name}`} title="重命名">
+                <Icon name="edit" size={13} />
+              </button>
               <button className="s-del" onClick={(e) => { e.stopPropagation(); setDelSession(s); }} aria-label={`删除会话 ${s.name}`}>
                 <Icon name="trash" size={13} />
               </button>
@@ -393,9 +430,15 @@ export default function ChatPage() {
             <Icon name="menu" size={17} />
           </button>
           <span className="ch-title">{sessionLabel}</span>
-          {session && (
+          {/* 检索参数（top_n/阈值）仅管理员可见（2026-12-04 用户拍板） */}
+          {session && isAdmin && (
             <span className="muted" style={{ fontSize: 12 }}>
               {(session.dataset_ids || []).length} 个知识库 · top_n {session.top_n ?? 20} · 阈值 {Number(session.similarity_threshold ?? 0).toFixed(2)}
+            </span>
+          )}
+          {session && !isAdmin && (
+            <span className="muted" style={{ fontSize: 12 }}>
+              {(session.dataset_ids || []).length} 个知识库
             </span>
           )}
           {session && enhOn && (
@@ -405,7 +448,7 @@ export default function ChatPage() {
             {list.some((m) => m.role === 'user') && !generating && (
               <button className="btn btn-sm" onClick={() => regenerate(session.id)}><Icon name="refresh" size={13} />重新生成</button>
             )}
-            {session && (
+            {session && isAdmin && (
               <button className="btn btn-sm" onClick={() => setShowSettings(true)}><Icon name="settings" size={13} />会话设置</button>
             )}
           </div>
@@ -514,7 +557,8 @@ export default function ChatPage() {
       </div>
 
       {cite && <CiteModal cite={cite.ref} idx={cite.idx} onClose={() => setCite(null)} />}
-      {showSettings && session && <SessionSettings session={session} onClose={() => setShowSettings(false)} />}
+      {showSettings && session && isAdmin && <SessionSettings session={session} onClose={() => setShowSettings(false)} />}
+      {renameSession && <RenameSessionModal session={renameSession} onClose={() => setRenameSession(null)} />}
       {newSession && <NewSessionModal onClose={() => setNewSession(false)} />}
       {delSession && (
         <Confirm
