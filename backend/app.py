@@ -1695,6 +1695,68 @@ def _extract_text(data: bytes, filename: str) -> dict:
         return {"text": r.text_content or ""}
     raise ValueError(f"暂不支持「{ext or '未知'}」格式的源文件提取，请手动下载核对")
 
+@app.get("/rag/doc-raw")
+async def doc_raw(request: Request, dataset_id: str = "", document_id: str = ""):
+    """源文件原始流（引用溯源弹窗点文件名预览用，2026-12-04）。
+    权限：库白名单 + 下载权限（预览=把源文件给到浏览器，与下载同口径）。
+    HTML 源文件强制 text/plain 回显，防存储型 XSS。"""
+    u = request.state.user
+    ds_id, doc_id = dataset_id.strip(), document_id.strip()
+    err = AUTH.guard_doc_query(u, ds_id)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
+    if not AUTH.can_download(u):
+        return JSONResponse({"ok": False, "error": "当前账号无下载/预览权限，请联系管理员"}, status_code=403)
+    if not ds_id or not doc_id:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id"}, status_code=400)
+    client = _client()
+    try:
+        r = await client.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}",
+                             headers={"Authorization": f"Bearer {CFG['api_key']}"},
+                             timeout=120.0, follow_redirects=True)
+        if r.status_code != 200:
+            return JSONResponse({"ok": False, "error": f"源文件下载 HTTP {r.status_code}"}, status_code=502)
+        ctype = (r.headers.get("content-type") or "application/octet-stream").split(";")[0].strip()
+        # 引擎统一回 octet-stream，浏览器 iframe/img 不认；按文件名后缀补真实 MIME
+        if ctype == "application/octet-stream":
+            fname = ""
+            cd0 = r.headers.get("content-disposition") or ""
+            mfn = re.search(r"filename\*?=(?:UTF-8''|\")?([^\";]+)", cd0, re.I)
+            if mfn:
+                from urllib.parse import unquote
+                fname = unquote(mfn.group(1))
+            if not fname:
+                try:
+                    lst = await client.get(f"/api/v1/datasets/{ds_id}/documents",
+                                           params={"page": 1, "page_size": 100, "id": doc_id},
+                                           headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=30.0)
+                    for d in ((lst.json().get("data") or {}).get("docs") or []):
+                        if d.get("id") == doc_id:
+                            fname = d.get("name") or ""
+                            break
+                except Exception:
+                    pass
+            ext = (fname.rsplit(".", 1)[-1] or "").lower() if "." in fname else ""
+            ctype = {"pdf": "application/pdf", "png": "image/png", "jpg": "image/jpeg",
+                     "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
+                     "bmp": "image/bmp", "txt": "text/plain", "md": "text/markdown",
+                     "html": "text/plain", "htm": "text/plain"}.get(ext, ctype)
+        if ctype in ("text/html", "application/xhtml+xml"):
+            ctype = "text/plain"
+        from urllib.parse import quote
+        cd = r.headers.get("content-disposition") or ""
+        try:
+            cd.encode("latin-1")
+        except UnicodeEncodeError:
+            cd = quote(cd, safe=" =;,\"'/.-_%")
+        headers = {"Content-Type": ctype, "Cache-Control": "private, max-age=300"}
+        if cd:
+            headers["Content-Disposition"] = cd
+        return Response(content=r.content, headers=headers, media_type=ctype)
+    finally:
+        await client.aclose()
+
+
 @app.get("/rag/doc-text")
 async def doc_text(request: Request, dataset_id: str = "", document_id: str = "", filename: str = "", locate: str = ""):
     """下载源文件并提取纯文本（按后缀自动分发提取器）。

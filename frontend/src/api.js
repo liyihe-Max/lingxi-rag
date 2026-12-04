@@ -78,6 +78,24 @@ export const deleteUser = (id) => request('/rag/users-delete', { method: 'POST',
 export const revealPassword = (id) => request('/rag/users-reveal-password', { method: 'POST', body: { id }, timeout: 10000 });
 export const kickUser = (id) => request('/rag/users-kick', { method: 'POST', body: { id }, timeout: 10000 });
 
+// ---------- 源文件预览（引用溯源点文件名，2026-12-04） ----------
+// 返回 blob URL（调用方负责 revoke）；txt/md/html 回 text 供文本渲染。
+export async function fetchDocRaw(dsId, docId) {
+  const res = await fetch(`${API_BASE}/rag/doc-raw?dataset_id=${encodeURIComponent(dsId)}&document_id=${encodeURIComponent(docId)}`, { headers: authHeaders() });
+  if (res.status === 401) { onUnauthorized(); throw new Error('登录已过期，请重新登录'); }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const j = await res.json(); msg = j.error || j.message || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  const ctype = (res.headers.get('content-type') || '').split(';')[0].trim();
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  let text = null;
+  if (/^text\/(plain|markdown)$/.test(ctype)) text = await blob.text();
+  return { url, ctype, text, size: blob.size };
+}
+
 // ---------- 源文件下载（解析前的原始文件，走引擎 GET documents/{id}） ----------
 // download=false 的账号后端会 403；前端也按权限藏按钮。
 export async function downloadDocument(dsId, docId, name) {

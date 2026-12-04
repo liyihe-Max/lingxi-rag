@@ -12,15 +12,85 @@ const SUGGESTIONS = [
   '个人信息处理者处理个人信息需要满足什么条件？',
 ];
 
+// 源文件预览（2026-12-04 用户拍板：溯源弹窗点文件名预览源文件）
+function SourcePreviewModal({ cite, onClose }) {
+  const { toast } = useStore();
+  const [state, setState] = useState({ loading: true });
+  const name = cite.document_name || cite.document_keyword || '未知文档';
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  useEffect(() => {
+    let url = null;
+    let alive = true;
+    (async () => {
+      try {
+        if (!cite.dataset_id || !cite.document_id) throw new Error('该引用缺少源文件定位信息');
+        const r = await api.fetchDocRaw(cite.dataset_id, cite.document_id);
+        url = r.url;
+        if (!alive) { URL.revokeObjectURL(url); return; }
+        setState({ loading: false, ...r });
+      } catch (e) {
+        if (alive) setState({ loading: false, error: e.message });
+      }
+    })();
+    return () => { alive = false; if (url) URL.revokeObjectURL(url); };
+  }, [cite.dataset_id, cite.document_id]);
+  const isImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
+  const isPdf = ext === 'pdf';
+  const isText = state.text != null;
+  const isOffice = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext);
+  return (
+    <Modal title={`源文件预览 · ${name}`} onClose={onClose} wide footer={
+      <>
+        {state.url && (
+          <button className="btn" onClick={() => { const a = document.createElement('a'); a.href = state.url; a.download = name; a.click(); }}>
+            <Icon name="download" size={13} />下载源文件
+          </button>
+        )}
+        <button className="btn" onClick={onClose}>关闭</button>
+      </>
+    }>
+      {state.loading ? (
+        <p className="muted" style={{ fontSize: 13, textAlign: 'center', padding: 24 }}><Icon name="refresh" size={14} className="spin" style={{ verticalAlign: -2 }} /> 正在拉取源文件…</p>
+      ) : state.error ? (
+        <p style={{ fontSize: 13, color: 'var(--error)', textAlign: 'center', padding: 24 }}>{state.error}</p>
+      ) : isImg ? (
+        <img src={state.url} alt={name} style={{ maxWidth: '100%', maxHeight: '62vh', display: 'block', margin: '0 auto', borderRadius: 8 }} />
+      ) : isPdf ? (
+        <iframe src={state.url} title={name} style={{ width: '100%', height: '62vh', border: '1px solid var(--border)', borderRadius: 8 }} />
+      ) : isText ? (
+        <pre style={{ maxHeight: '62vh', overflow: 'auto', fontSize: 12.5, lineHeight: 1.7, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 8, padding: 12, margin: 0 }}>{state.text}</pre>
+      ) : isOffice ? (
+        <div style={{ textAlign: 'center', padding: 24 }}>
+          <p className="muted" style={{ fontSize: 13 }}>Office 格式浏览器无法直接预览，请下载后查看；或关闭本窗查看切片原文。</p>
+        </div>
+      ) : (
+        <div style={{ textAlign: 'center', padding: 24 }}>
+          <p className="muted" style={{ fontSize: 13 }}>该格式暂不支持在线预览，请下载后查看。</p>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 function CiteModal({ cite, idx, onClose }) {
   const page = refPage(cite);
+  const [preview, setPreview] = useState(false);
+  const me = api.getSavedUser();
+  const canPreview = me?.role === 'admin' || me?.role === 'developer' || (me?.role !== 'viewer' && me?.download !== false);
   return (
     <Modal title={`引用 [ID:${idx}] · 切片溯源`} onClose={onClose}>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
-        <span className="badge badge-blue"><Icon name="doc" size={12} />{cite.document_name || cite.document_keyword || '未知文档'}</span>
+        {canPreview ? (
+          <button className="badge badge-blue" style={{ cursor: 'pointer', border: '1px solid var(--primary-border)' }} title="点击预览源文件" onClick={() => setPreview(true)}>
+            <Icon name="doc" size={12} />{cite.document_name || cite.document_keyword || '未知文档'}
+          </button>
+        ) : (
+          <span className="badge badge-blue"><Icon name="doc" size={12} />{cite.document_name || cite.document_keyword || '未知文档'}</span>
+        )}
         {page != null && <span className="badge badge-amber">第 {page} 页</span>}
         {cite.similarity != null && <span className="badge badge-gray">相似度 {Number(cite.similarity).toFixed(4)}</span>}
       </div>
+      {preview && <SourcePreviewModal cite={cite} onClose={() => setPreview(false)} />}
       <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 10, padding: 14, fontSize: 13.5, lineHeight: 1.8, whiteSpace: 'pre-wrap' }}>
         {cite.content}
       </div>
