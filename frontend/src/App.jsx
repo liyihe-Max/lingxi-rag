@@ -212,13 +212,16 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
             </button>
           ))}
         </nav>
-        <div className="sidebar-foot">
-          <div className="upgrade-card">
-            <h4><Icon name="spark" size={14} /> 本地推理 · 数据不出内网</h4>
-            <p>Embedding 与 Rerank 均在内网本地运行，建库与检索数据不出内网。</p>
-            {isAdmin && <button onClick={() => go('settings')}>查看模型与连接</button>}
+        {/* 本地推理卡片仅开发者/管理员可见（2026-12-04 用户拍板） */}
+        {isAdmin && (
+          <div className="sidebar-foot">
+            <div className="upgrade-card">
+              <h4><Icon name="spark" size={14} /> 本地推理 · 数据不出内网</h4>
+              <p>Embedding 与 Rerank 均在内网本地运行，建库与检索数据不出内网。</p>
+              <button onClick={() => go('settings')}>查看模型与连接</button>
+            </div>
           </div>
-        </div>
+        )}
       </aside>
 
       <div className="main">
