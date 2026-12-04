@@ -292,6 +292,10 @@ export function StoreProvider({ children }) {
     abortRef.current = ctrl;
     setGenerating(true);
     const t0 = performance.now();
+    // 计时起点用闭包变量（2026-12-04 二次修耗时 bug：原先存 msg.genT0，
+    // 依赖 patch 时序且重试/恢复场景会残留旧值，导致耗时算成 1-2s）。
+    // 首个 queue:0（轮到）时置一次；无排队帧的链路保持 t0。
+    let genT0 = t0;
     let acc = '';
     let refs = [];
     // 进度上收 store（2026-12-04 修 bug：切页组件卸载导致进度归零重爬）。
@@ -312,7 +316,8 @@ export function StoreProvider({ children }) {
             patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: queue, queuedAt: performance.now() }));
             return;
           }
-          patchMsg(chatId, aiId, (m) => (m.genT0 ? { ...m, queueAhead: 0 } : { ...m, queueAhead: 0, genT0: performance.now() }));
+          if (genT0 === t0) genT0 = performance.now();
+          patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: 0 }));
         }
         if (reference) {
           refs = reference;
@@ -329,7 +334,7 @@ export function StoreProvider({ children }) {
           acc = cumulative ? delta : acc + delta;
         }
         const text = acc;
-        patchMsg(chatId, aiId, (m) => ({ ...m, content: text, progress: 100, meta: { ...m.meta, ms: Math.round(performance.now() - (m.genT0 || t0)) } }));
+        patchMsg(chatId, aiId, (m) => ({ ...m, content: text, progress: 100, meta: { ...m.meta, ms: Math.round(performance.now() - genT0) } }));
       };
       if (enh?.datasetIds?.length) {
         await api.streamAnswer({
@@ -347,7 +352,7 @@ export function StoreProvider({ children }) {
         streaming: false,
         queueAhead: 0,
         notFound: !m.content.trim() && !(m.refs || []).length,
-        meta: { ...m.meta, ms: Math.round(performance.now() - (m.genT0 || t0)) },
+        meta: { ...m.meta, ms: Math.round(performance.now() - genT0) },
       }));
     } catch (e) {
       patchMsg(chatId, aiId, (m) => ({ ...m, streaming: false, error: e.message, retryQuestion: question }));
