@@ -472,7 +472,7 @@ export default function ChatPage() {
   const canEnh = ['admin', 'developer', 'editor'].includes(role); // 只读不给检索增强（2026-12-04 拍板）
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [activeQ, setActiveQ] = useState(null);
-  const outlineRef = useRef(null);
+  const outlinePanelRef = useRef(null);
   const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
   const [sideMobile, setSideMobile] = useState(false);
@@ -500,11 +500,16 @@ export default function ChatPage() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [list, generating]);
 
-  // 大纲浮层：鼠标离开浮层立即收起（document 级判定，比 onMouseLeave 更跟手）
+  // 大纲浮层：鼠标离开【面板本体】立即收起。
+  // 之前判的是外层容器——容器占满整个右缘高度，鼠标在面板上下的容器空白里也算"在内"，
+  // 导致移出面板不消失。现改判面板矩形，且用坐标判定（不依赖事件 target）。
   useEffect(() => {
     if (!outlineOpen) return;
     const onMove = (e) => {
-      if (outlineRef.current && !outlineRef.current.contains(e.target)) setOutlineOpen(false);
+      const r = outlinePanelRef.current?.getBoundingClientRect();
+      if (!r || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+        setOutlineOpen(false);
+      }
     };
     document.addEventListener('mousemove', onMove);
     return () => document.removeEventListener('mousemove', onMove);
@@ -628,7 +633,7 @@ export default function ChatPage() {
         {/* 问题大纲浮层（2026-12-04 用户拍板：替代历史记录按钮，参考 WorkBuddy 的
             右侧悬停刻度+悬停展开问题列表交互思路，自绘实现不抄代码/素材） */}
         {list.some((m) => m.role === 'user') && (
-          <div className={`q-outline${outlineOpen ? ' open' : ''}`} ref={outlineRef}
+          <div className={`q-outline${outlineOpen ? ' open' : ''}`}
             onMouseEnter={() => setOutlineOpen(true)}>
             <div className="q-outline-ticks">
               {list.map((m) => m.role === 'user' ? (
@@ -636,7 +641,7 @@ export default function ChatPage() {
                   onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }} />
               ) : null)}
             </div>
-            <div className="q-outline-panel">
+            <div className="q-outline-panel" ref={outlinePanelRef}>
               <div className="q-outline-head">本会话问题 · {list.filter((m) => m.role === 'user').length}</div>
               {list.map((m) => m.role === 'user' ? (
                 <button key={m.id} className={`q-outline-item${activeQ === m.id ? ' active' : ''}`}
