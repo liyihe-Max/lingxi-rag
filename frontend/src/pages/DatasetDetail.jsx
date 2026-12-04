@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import Icon from '../icons.jsx';
+import * as api from '../api.js';
 import { useStore } from '../store.jsx';
 import { catInfo, displayName, shortModel, chunkerConfig, fmtTs } from '../lib.js';
 import { Empty, Loading } from '../ui.jsx';
@@ -15,7 +16,9 @@ const TABS = [
 
 export default function DatasetDetailPage() {
   const { route, navigate, datasets, datasetsLoading, conn } = useStore();
-  const [tab, setTab] = useState(route.tab || 'docs');
+  // 库设置仅管理员可见（2026-12-04 用户拍板）：非 admin 连 tab 都不显示
+  const isAdmin = api.getSavedUser()?.role === 'admin';
+  const [tab, setTab] = useState(route.tab === 'settings' && !isAdmin ? 'docs' : (route.tab || 'docs'));
   const ds = datasets.find((d) => d.id === route.datasetId);
 
   if (!ds) {
@@ -64,7 +67,7 @@ export default function DatasetDetailPage() {
       </div>
 
       <div className="tabs" role="tablist">
-        {TABS.map((t) => (
+        {TABS.filter((t) => t.id !== 'settings' || isAdmin).map((t) => (
           <button
             key={t.id}
             role="tab"
@@ -81,7 +84,7 @@ export default function DatasetDetailPage() {
 
       {tab === 'docs' && <DocsTab ds={ds} />}
       {tab === 'chunks' && <ChunksTab ds={ds} />}
-      {tab === 'settings' && <SettingsTab ds={ds} key={`${ds.id}_${ds.update_time}`} />}
+      {tab === 'settings' && isAdmin && <SettingsTab ds={ds} key={`${ds.id}_${ds.update_time}`} />}
     </main>
   );
 }
