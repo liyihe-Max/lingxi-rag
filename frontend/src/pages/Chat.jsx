@@ -471,6 +471,8 @@ export default function ChatPage() {
   const isAdmin = ['admin', 'developer'].includes(role);
   const canEnh = ['admin', 'developer', 'editor'].includes(role); // 只读不给检索增强（2026-12-04 拍板）
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [activeQ, setActiveQ] = useState(null);
+  const outlineRef = useRef(null);
   const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
   const [sideMobile, setSideMobile] = useState(false);
@@ -497,6 +499,34 @@ export default function ChatPage() {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [list, generating]);
+
+  // 大纲浮层：鼠标离开浮层立即收起（document 级判定，比 onMouseLeave 更跟手）
+  useEffect(() => {
+    if (!outlineOpen) return;
+    const onMove = (e) => {
+      if (outlineRef.current && !outlineRef.current.contains(e.target)) setOutlineOpen(false);
+    };
+    document.addEventListener('mousemove', onMove);
+    return () => document.removeEventListener('mousemove', onMove);
+  }, [outlineOpen]);
+
+  // 当前问题高亮：滚动时取视口中心线以上最近的一条问句（WorkBuddy 式加粗当前项）
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const nodes = el.querySelectorAll('[data-mid]');
+      const mid = el.getBoundingClientRect().top + el.clientHeight * 0.4;
+      let cur = null;
+      nodes.forEach((n) => {
+        if (n.getBoundingClientRect().top <= mid) cur = n.getAttribute('data-mid');
+      });
+      setActiveQ(cur || (nodes[0]?.getAttribute('data-mid') ?? null));
+    };
+    onScroll();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [list.length, session?.id]);
 
   const send = (text) => {
     const t = (text ?? input).trim();
@@ -598,18 +628,18 @@ export default function ChatPage() {
         {/* 问题大纲浮层（2026-12-04 用户拍板：替代历史记录按钮，参考 WorkBuddy 的
             右侧悬停刻度+悬停展开问题列表交互思路，自绘实现不抄代码/素材） */}
         {list.some((m) => m.role === 'user') && (
-          <div className={`q-outline${outlineOpen ? ' open' : ''}`}
-            onMouseEnter={() => setOutlineOpen(true)} onMouseLeave={() => setOutlineOpen(false)}>
+          <div className={`q-outline${outlineOpen ? ' open' : ''}`} ref={outlineRef}
+            onMouseEnter={() => setOutlineOpen(true)}>
             <div className="q-outline-ticks">
-              {list.map((m, i) => m.role === 'user' ? (
-                <button key={m.id} className="q-tick" title={m.content}
+              {list.map((m) => m.role === 'user' ? (
+                <button key={m.id} className={`q-tick${activeQ === m.id ? ' active' : ''}`} title={m.content}
                   onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }} />
               ) : null)}
             </div>
             <div className="q-outline-panel">
               <div className="q-outline-head">本会话问题 · {list.filter((m) => m.role === 'user').length}</div>
               {list.map((m) => m.role === 'user' ? (
-                <button key={m.id} className="q-outline-item"
+                <button key={m.id} className={`q-outline-item${activeQ === m.id ? ' active' : ''}`}
                   onClick={() => { jumpRef.current?.querySelector(`[data-mid="${m.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}>
                   {m.content}
                 </button>
