@@ -477,16 +477,6 @@ export default function ChatPage() {
   const [readingQ, setReadingQ] = useState(null);
   const [outlineLeft, setOutlineLeft] = useState(null);
   const [outlineHidden, setOutlineHidden] = useState(false);
-  const jumpTo = (id) => {
-    setSelectedQ(id);
-    jumpRef.current?.querySelector(`[data-mid="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  };
-  // 选中态默认最新一条；会话切换/新问句时同步（不随滚动变）
-  useEffect(() => {
-    const users = list.filter((m) => m.role === 'user');
-    if (!users.length) { setSelectedQ(null); return; }
-    setSelectedQ((prev) => (prev && users.some((u) => u.id === prev) ? prev : users[users.length - 1].id));
-  }, [list.length, session?.id]);
   const outlinePanelRef = useRef(null);
   const outlineRef = useRef(null);
   const jumpRef = useRef(null);
@@ -497,6 +487,16 @@ export default function ChatPage() {
 
   const session = sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
   const list = session ? messages[session.id] || [] : [];
+  const jumpTo = (id) => {
+    setSelectedQ(id);
+    jumpRef.current?.querySelector(`[data-mid="${id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+  // 选中态默认最新一条；会话切换/新问句时同步（不随滚动变）
+  useEffect(() => {
+    const users = list.filter((m) => m.role === 'user');
+    if (!users.length) { setSelectedQ(null); return; }
+    setSelectedQ((prev) => (prev && users.some((u) => u.id === prev) ? prev : users[users.length - 1].id));
+  }, [list.length, session?.id]);
   // 排队态判定（2026-12-04 用户拍板）：全局串行下，本浏览器正在生成的回答若不在
   // 当前会话（切去别的会话看），或当前会话末条正在排队 → 输入区显示「正在排队中」
   // 而非「停止生成」。N 来自后端全局队列前方人数。
