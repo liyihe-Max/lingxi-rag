@@ -357,6 +357,40 @@ async def _acquire_ds_locks(ds_ids: list[str]):
             _DS_LOCKS[ds].release()
 
 
+# 会话 → 知识库映射缓存（原生会话问答排队用：completions 请求体里没有库信息，
+# 需要查会话绑定的 dataset_ids 才知道锁哪些库）。会话改绑库时由透传响应侧刷新。
+_CHAT_DS_CACHE: dict[str, list[str]] = {}
+
+
+async def _chat_ds_ids(chat_id: str) -> list[str]:
+    if chat_id in _CHAT_DS_CACHE:
+        return _CHAT_DS_CACHE[chat_id]
+    ids: list[str] = []
+    try:
+        client = _client()
+        try:
+            r = await client.get("/api/v1/chats", params={"page": 1, "page_size": 100, "id": chat_id},
+                                 headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=15.0)
+            if r.status_code == 200:
+                for c in ((r.json().get("data") or {}).get("chats") or []):
+                    if c.get("id") == chat_id:
+                        kb = c.get("kb_ids") or c.get("dataset_ids") or []
+                        ids = [str(x) for x in kb if str(x).strip()]
+                        break
+        finally:
+            await client.aclose()
+    except Exception:
+        pass
+    if ids:
+        _CHAT_DS_CACHE[chat_id] = ids
+    return ids
+
+
+def _sse_queue_frame(ahead: int) -> bytes:
+    """排队帧用 RAGFlow 原生 OpenAI 流格式（delta.queue），streamChat 才解析得到。"""
+    return ("data:" + json.dumps({"choices": [{"delta": {"queue": ahead}}]}, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
 # 统一处理 CORS + Private Network Access。
 #
 # 背景：bolt 预览跑在 https://*.webcontainer.io 这类公网安全上下文里，访问 127.0.0.1 属于
@@ -2671,6 +2705,33 @@ async def proxy(path: str, request: Request):
     if request.url.query:
         url += f"?{request.url.query}"
 
+    # 原生会话问答也走同库串行排队（2026-12-04 用户拍板：以后回答模型换本地，
+    # 并发会多份权重挤爆显存——所有问答链路统一串行）。锁在拿上游连接之前。
+    p0 = path.strip("/")
+    m_chat = re.match(r"^openai/([0-9a-zA-Z_\-]{6,64})/chat/completions$", p0)
+    if request.method == "POST" and m_chat:
+        chat_id = m_chat.group(1)
+        ds_ids = await _chat_ds_ids(chat_id)
+        if ds_ids:
+            async def queued_streamer():
+                client = _client()
+                try:
+                    async for ahead, got in _acquire_ds_locks(ds_ids):
+                        if not got:
+                            yield _sse_queue_frame(ahead)
+                            continue
+                        yield _sse_queue_frame(0)
+                        req = client.build_request(request.method, url, headers=fwd_headers, content=body)
+                        up = await client.send(req, stream=True)
+                        try:
+                            async for chunk in up.aiter_raw():
+                                yield chunk
+                        finally:
+                            await up.aclose()
+                finally:
+                    await client.aclose()
+            return StreamingResponse(queued_streamer(), media_type="text/event-stream")
+
     client = _client()
     req = client.build_request(
         request.method, url, headers=fwd_headers, content=body
@@ -2681,6 +2742,14 @@ async def proxy(path: str, request: Request):
         k: v for k, v in upstream.headers.items()
         if k.lower() not in HOP_HEADERS
     }
+    # 源文件下载的 Content-Disposition 带中文文件名，Starlette 响应头只认 latin-1，
+    # 直接透传会 UnicodeEncodeError 500。非 ASCII 头值改 RFC 5987 percent-encode。
+    for k, v in list(resp_headers.items()):
+        try:
+            v.encode("latin-1")
+        except UnicodeEncodeError:
+            from urllib.parse import quote
+            resp_headers[k] = quote(v, safe=" =;,\"'/.-_%")
     ctype = upstream.headers.get("content-type", "")
 
     if "text/event-stream" in ctype:
@@ -2718,6 +2787,18 @@ async def proxy(path: str, request: Request):
                 AUTH.bind_dataset(data["id"], u)
             elif request.method == "POST" and p == "chats" and isinstance(data, dict) and data.get("id"):
                 AUTH.bind_chat(data["id"], u["id"])
+                kb = data.get("kb_ids") or data.get("dataset_ids") or []
+                if kb:
+                    _CHAT_DS_CACHE[data["id"]] = [str(x) for x in kb]
+            elif request.method == "PUT" and p.startswith("chats/"):
+                cid = p.split("/", 1)[1].strip("/")
+                try:
+                    jb = json.loads(body) if body else {}
+                    kb = jb.get("kb_ids") or jb.get("dataset_ids")
+                    if kb is not None:
+                        _CHAT_DS_CACHE[cid] = [str(x) for x in kb]
+                except Exception:
+                    pass
             resp_headers.pop("content-length", None)
         except Exception:
             pass  # 过滤失败宁可原样返回也不吞响应（守卫已在请求侧兜底）

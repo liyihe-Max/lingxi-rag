@@ -35,6 +35,7 @@ function EditModal({ chunk, onSave, onClose, isNew }) {
 
 export default function ChunksTab({ ds }) {
   const { toast } = useStore();
+  const isViewer = api.getSavedUser()?.role === 'viewer';
   const [docs, setDocs] = useState([]);
   const [docId, setDocId] = useState(null);
   const [chunks, setChunks] = useState([]);
@@ -162,9 +163,11 @@ export default function ChunksTab({ ds }) {
           <span className="muted" style={{ fontSize: 12.5 }}>
             {activeDoc && <>「{activeDoc.name}」共 <b style={{ color: 'var(--text)' }}>{total}</b> 个切片</>}
           </span>
-          <button className="btn btn-sm btn-primary" style={{ marginLeft: 'auto' }} disabled={!docId} onClick={() => setAdding(true)}>
-            <Icon name="plus" size={13} />新增切片
-          </button>
+          {!isViewer && (
+            <button className="btn btn-sm btn-primary" style={{ marginLeft: 'auto' }} disabled={!docId} onClick={() => setAdding(true)}>
+              <Icon name="plus" size={13} />新增切片
+            </button>
+          )}
         </div>
 
         {error && (
@@ -194,8 +197,12 @@ export default function ChunksTab({ ds }) {
                     </span>
                     <span className="right">
                       <Toggle on={enabled} disabled={busyId === ck.id} onChange={() => toggleAvailable(ck)} label={`启用切片 ${(page - 1) * PAGE_SIZE + i + 1}`} />
-                      <button className="btn btn-ghost btn-icon" onClick={() => setEditing(ck)} aria-label="编辑切片"><Icon name="edit" size={14} /></button>
-                      <button className="btn btn-ghost btn-icon" onClick={() => setConfirmDel(ck)} aria-label="删除切片" style={{ color: 'var(--error)' }}><Icon name="trash" size={14} /></button>
+                      {!isViewer && (
+                        <>
+                          <button className="btn btn-ghost btn-icon" onClick={() => setEditing(ck)} aria-label="编辑切片"><Icon name="edit" size={14} /></button>
+                          <button className="btn btn-ghost btn-icon" onClick={() => setConfirmDel(ck)} aria-label="删除切片" style={{ color: 'var(--error)' }}><Icon name="trash" size={14} /></button>
+                        </>
+                      )}
                     </span>
                   </div>
                   <div className="chunk-text">{ck.content}</div>

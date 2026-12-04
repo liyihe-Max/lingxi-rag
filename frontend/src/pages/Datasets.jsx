@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import Icon from '../icons.jsx';
 import { useStore } from '../store.jsx';
+import * as api from '../api.js';
 import { catInfo, displayName, shortModel, chunkerConfig, fmtTs, EMBEDDING_MODEL } from '../lib.js';
 import { Modal, Confirm, Empty, SearchBox, Field, useClickOutside, Loading, Banner } from '../ui.jsx';
 
@@ -104,6 +105,7 @@ function RenameModal({ ds, onClose }) {
 
 function DatasetCard({ ds }) {
   const { navigate, deleteDataset, toast } = useStore();
+  const isViewer = api.getSavedUser()?.role === 'viewer';
   const [menu, setMenu] = useState(false);
   const [rename, setRename] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
@@ -135,17 +137,19 @@ function DatasetCard({ ds }) {
             <div className="ds-name">{displayName(ds.name)}</div>
             <div className="ds-cat">{ds.language === 'Chinese' ? '中文' : ds.language} · {ds.document_count ?? 0} 份文档</div>
           </div>
-          <div className="ds-menu" ref={menuRef} onClick={(e) => e.stopPropagation()}>
-            <button className="btn btn-ghost btn-icon" onClick={() => setMenu((v) => !v)} aria-label="更多操作" aria-expanded={menu}>
-              <Icon name="more" size={16} />
-            </button>
-            {menu && (
-              <div className="menu-pop">
-                <button onClick={() => { setMenu(false); setRename(true); }}><Icon name="edit" size={14} />重命名</button>
-                <button className="danger" onClick={() => { setMenu(false); setConfirmDel(true); }}><Icon name="trash" size={14} />删除</button>
-              </div>
-            )}
-          </div>
+          {!isViewer && (
+            <div className="ds-menu" ref={menuRef} onClick={(e) => e.stopPropagation()}>
+              <button className="btn btn-ghost btn-icon" onClick={() => setMenu((v) => !v)} aria-label="更多操作" aria-expanded={menu}>
+                <Icon name="more" size={16} />
+              </button>
+              {menu && (
+                <div className="menu-pop">
+                  <button onClick={() => { setMenu(false); setRename(true); }}><Icon name="edit" size={14} />重命名</button>
+                  <button className="danger" onClick={() => { setMenu(false); setConfirmDel(true); }}><Icon name="trash" size={14} />删除</button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <div className="ds-stats">
           <div className="ds-stat"><b>{ds.document_count ?? 0}</b><span>文档</span></div>
@@ -177,6 +181,7 @@ export default function DatasetsPage() {
   } = useStore();
   const [q, setQ] = useState('');
   const [create, setCreate] = useState(false);
+  const isViewer = api.getSavedUser()?.role === 'viewer';
 
   const visible = showLegacy ? [...categoryDatasets, ...legacyDatasets] : categoryDatasets;
   const filtered = useMemo(() => {
@@ -222,9 +227,11 @@ export default function DatasetsPage() {
           <button className="btn" onClick={loadDatasets} disabled={datasetsLoading}>
             <Icon name="refresh" size={15} className={datasetsLoading ? 'spin' : ''} />刷新
           </button>
-          <button className="btn btn-primary" onClick={() => setCreate(true)}>
-            <Icon name="plus" size={15} />新建知识库
-          </button>
+          {!isViewer && (
+            <button className="btn btn-primary" onClick={() => setCreate(true)}>
+              <Icon name="plus" size={15} />新建知识库
+            </button>
+          )}
         </div>
       </div>
 
@@ -279,7 +286,7 @@ export default function DatasetsPage() {
             icon="database"
             title="还没有知识库"
             desc="创建第一个知识库，上传文档后即可开始可溯源的智能问答"
-            action={<button className="btn btn-primary" onClick={() => setCreate(true)}><Icon name="plus" size={15} />创建第一个知识库</button>}
+            action={isViewer ? undefined : <button className="btn btn-primary" onClick={() => setCreate(true)}><Icon name="plus" size={15} />创建第一个知识库</button>}
           />
         </div>
       ) : filtered.length === 0 ? (

@@ -93,6 +93,93 @@ function UserFormModal({ user, datasets, onClose, onSaved, toast }) {
   );
 }
 
+// 重置密码弹窗（操作列只留重置密码+删除，2026-12-04 用户拍板）。
+// 重置即踢全部登录态（后端行为），弹窗里明示。
+function ResetPwModal({ user, onClose, onSaved, toast }) {
+  const [pw, setPw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (busy) return;
+    if (pw.length < 6) { toast('新密码至少 6 位', 'error'); return; }
+    setBusy(true);
+    try {
+      await api.updateUser({ id: user.id, password: pw });
+      toast(`${user.username} 密码已重置，其所有登录态已失效`);
+      onSaved();
+    } catch (e) {
+      toast(`重置失败：${e.message}`, 'error');
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`重置密码 · ${user.username}`} onClose={onClose} footer={
+      <>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" onClick={submit} disabled={busy}>{busy ? '重置中…' : '重置密码'}</button>
+      </>
+    }>
+      <Field label="新密码" required hint="至少 6 位；重置后该账号所有登录态立即失效，需重新登录">
+        <input className="input" type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" />
+      </Field>
+    </Modal>
+  );
+}
+
+// 授权知识库单元格：非 admin 可点开勾选（即时保存）；admin 恒显示「所有知识库」
+function DsCell({ user, datasets, onSaved, toast }) {
+  const [open, setOpen] = useState(false);
+  const [picked, setPicked] = useState(() => new Set(user.datasets || []));
+  const [busy, setBusy] = useState(false);
+  if (user.role === 'admin') return <span className="muted">所有知识库</span>;
+  const toggle = (id) => setPicked((p) => {
+    const n = new Set(p);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await api.updateUser({ id: user.id, datasets: [...picked] });
+      toast(`${user.username} 授权知识库已更新（${picked.size} 个）`);
+      setOpen(false);
+      onSaved();
+    } catch (e) {
+      toast(`保存失败：${e.message}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button className="btn-link" onClick={() => { setPicked(new Set(user.datasets || [])); setOpen(true); }}>
+        {(user.datasets || []).length === 0 ? <span className="muted">未授权 · 点击设置</span> : `${user.datasets.length} 个库 · 点击修改`}
+      </button>
+      {open && (
+        <Modal title={`授权知识库 · ${user.username}`} onClose={() => setOpen(false)} wide footer={
+          <>
+            <button className="btn" onClick={() => setOpen(false)}>取消</button>
+            <button className="btn btn-primary" onClick={save} disabled={busy}>{busy ? '保存中…' : `保存（已选 ${picked.size}）`}</button>
+          </>
+        }>
+          <p className="muted" style={{ fontSize: 12.5, margin: '0 0 10px' }}>
+            该账号只能看到/检索/问答于勾选的知识库；会话与出题任务按创建者自动隔离。
+          </p>
+          <div className="ds-picker">
+            {datasets.length === 0 && <span className="muted" style={{ fontSize: 13 }}>暂无知识库</span>}
+            {datasets.map((d) => (
+              <label key={d.id} className={`ds-pick${picked.has(d.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={picked.has(d.id)} onChange={() => toggle(d.id)} />
+                <span>{d.name}</span>
+              </label>
+            ))}
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
 // 密码单元格：默认 ********，眼睛切换明文（明文按需向后端取，取过缓存）
 function PwCell({ uid, toast }) {
   const [shown, setShown] = useState(false);
@@ -128,9 +215,9 @@ export default function UsersAdmin() {
   const { datasets, toast } = useStore();
   const [users, setUsers] = useState(null);
   const [error, setError] = useState('');
-  const [form, setForm] = useState(null); // {user?} 新建/编辑
+  const [form, setForm] = useState(null); // {user?} 添加
   const [del, setDel] = useState(null);
-  const [kick, setKick] = useState(null);
+  const [resetPw, setResetPw] = useState(null);
   const [savingId, setSavingId] = useState('');
   const meId = api.getSavedUser()?.id;
 
@@ -223,21 +310,10 @@ export default function UsersAdmin() {
                     </select>
                   </td>
                   <td className="ua-ds">
-                    {u.role === 'admin'
-                      ? <span className="muted">全部</span>
-                      : (u.datasets || []).length === 0
-                        ? <span className="muted">未授权</span>
-                        : <span title={(u.datasets || []).join(', ')}>{u.datasets.length} 个库</span>}
+                    <DsCell user={u} datasets={datasets} onSaved={load} toast={toast} />
                   </td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                    <button className="btn btn-sm" onClick={() => setForm({ user: u })}>编辑</button>
-                    {' '}
-                    <button
-                      className="btn btn-sm btn-primary"
-                      disabled={!u.online}
-                      title={u.online ? `踢掉 ${u.online} 个登录态，对方需重新登录` : '当前无登录态'}
-                      onClick={() => setKick(u)}
-                    >踢出登录态</button>
+                    <button className="btn btn-sm" onClick={() => setResetPw(u)}>重置密码</button>
                     {u.id !== meId && (
                       <> <button className="btn btn-sm btn-danger" onClick={() => setDel(u)}>删除</button></>
                     )}
@@ -257,22 +333,12 @@ export default function UsersAdmin() {
           onSaved={() => { setForm(null); load(); }}
         />
       )}
-      {kick && (
-        <Confirm
-          title={`踢出 ${kick.username} 的登录态`}
-          message={`该账号当前有 ${kick.online || 0} 个登录态在线。踢出后这些端立即失效、需重新登录；账号与数据不受影响。`}
-          onClose={() => setKick(null)}
-          onConfirm={async () => {
-            try {
-              const r = await api.kickUser(kick.id);
-              toast(`已踢出 ${r.kicked} 个登录态`);
-              setKick(null);
-              load();
-            } catch (e) {
-              toast(`踢出失败：${e.message}`, 'error');
-              setKick(null);
-            }
-          }}
+      {resetPw && (
+        <ResetPwModal
+          user={resetPw}
+          toast={toast}
+          onClose={() => setResetPw(null)}
+          onSaved={() => { setResetPw(null); load(); }}
         />
       )}
       {del && (

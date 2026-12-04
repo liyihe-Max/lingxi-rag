@@ -1,0 +1,433 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Icon from '../../icons.jsx';
+import { useStore } from '../../store.jsx';
+import * as api from '../../api.js';
+import { docStatus, isActiveDoc, fmtSize, fmtDateStr, parserLabel, PARSERS } from '../../lib.js';
+import { Confirm, Pagination, StatusBadge, FileIcon, SearchBox, Banner, Modal, Loading } from '../../ui.jsx';
+
+const ACCEPT = '.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.txt,.png,.jpg,.jpeg';
+const PAGE_SIZE = 30;
+
+export default function DocsTab({ ds }) {
+  const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
+  const me = api.getSavedUser();
+  const isViewer = me?.role === 'viewer';
+  const canDownload = me?.role === 'admin' || me?.download !== false;
+  const [downloading, setDownloading] = useState(false);
+  const [docs, setDocs] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState([]);
+  const [drag, setDrag] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(null);
+  const [parsePrompt, setParsePrompt] = useState(null); // 上传返回的 doc ids
+  // P1-5b 1b 解析方案已移到全局 store（切页不丢，2026-12-02 bug 修复）；这里只取本库的方案
+  const plan = parsePlan?.dsId === ds.id ? parsePlan : null;
+  const fileRef = useRef(null);
+  const pollRef = useRef(null);
+
+  const load = useCallback(async (p = page, kw = q, silent = false) => {
+    if (!silent) { setLoading(true); setError(''); }
+    try {
+      const data = await api.listDocuments(ds.id, p, PAGE_SIZE, kw.trim());
+      const list = Array.isArray(data?.docs) ? data.docs : [];
+      setDocs(list);
+      setTotal(Number(data?.total) || list.length);
+      return list;
+    } catch (e) {
+      if (!silent) { setError(e.message); setDocs([]); setTotal(0); }
+      return [];
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [ds.id, page, q]);
+
+  useEffect(() => { load(page, q); }, [page]); // eslint-disable-line
+
+  // 解析是长任务：有 排队中/解析中 时每 5s 轮询；离开页面清定时器
+  useEffect(() => {
+    clearInterval(pollRef.current);
+    const hasActive = docs.some(isActiveDoc);
+    if (hasActive) {
+      pollRef.current = setInterval(() => load(page, q, true), 5000);
+    }
+    return () => clearInterval(pollRef.current);
+  }, [docs, page, q, load]);
+
+  const rows = useMemo(
+    () => docs.filter((d) => statusFilter === 'all' || docStatus(d) === statusFilter),
+    [docs, statusFilter]
+  );
+  const doneCount = docs.filter((d) => docStatus(d) === 'done').length;
+  const activeCount = docs.filter(isActiveDoc).length;
+  const failedIds = docs.filter((d) => docStatus(d) === 'failed').map((d) => d.id);
+  const allChecked = rows.length > 0 && rows.every((r) => selected.includes(r.id));
+  const selStartable = selected.filter((id) => {
+    const d = docs.find((x) => x.id === id);
+    return d && ['pending', 'failed'].includes(docStatus(d));
+  });
+
+  const handleFiles = async (files) => {
+    const arr = Array.from(files || []);
+    if (!arr.length) return;
+    setUploading(true);
+    try {
+      const data = await api.uploadDocuments(ds.id, arr);
+      const ids = (Array.isArray(data) ? data : []).map((d) => d.id).filter(Boolean);
+      toast(`已上传 ${arr.length} 份文档`);
+      await load(1, q);
+      setPage(1);
+      if (ids.length) setParsePrompt(ids); // 不自动触发解析，弹「立即解析 / 稍后」
+      // P1-5b 1b：解析方案交全局 store 跑（探测+推荐），切页/切标签不丢
+      startParsePlan(ds, Array.isArray(data) ? data : []);
+    } catch (e) {
+      toast(`上传失败：${e.message}`, 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  // 按方案解析：store 全局执行（写模板+提交解析），完成后刷新本页列表
+  const applyPlanAndParse = async () => {
+    const r = await applyParsePlan();
+    if (r?.ok) {
+      setSelected((p) => p.filter((id) => !plan?.items.some((x) => x.doc.id === id)));
+      await load(page, q, true);
+    }
+  };
+
+  const parse = async (ids) => {
+    try {
+      await api.parseDocuments(ds.id, ids);
+      toast(`已提交 ${ids.length} 份文档解析任务`);
+      setSelected((p) => p.filter((id) => !ids.includes(id)));
+      await load(page, q, true);
+    } catch (e) {
+      // 引擎拒绝重复提交（2026-12-03 用户报障）：文档已有 RUNNING 任务时 POST /chunks
+      // 报 "stop it and wait for a terminal state before re-parsing"。自动处理：
+      // 从报错里认出文档 id → 停旧任务 → 轮询等落地（STOPPING→STOPPED，约30s）→ 重新提交。
+      const msg = String(e.message || e);
+      const stuck = ids.filter((id) => msg.includes(id));
+      if (/RUNNING/i.test(msg) && /stop/i.test(msg) && stuck.length) {
+        toast(`有 ${stuck.length} 份文档存在未结束的解析任务，正在先停止再重新提交…`);
+        try {
+          await api.stopParseDocuments(ds.id, stuck);
+          let landed = false;
+          for (let i = 0; i < 15; i++) {
+            await new Promise((r) => setTimeout(r, 4000));
+            const list = await load(page, q, true);
+            const still = list.filter((d) => stuck.includes(d.id)
+              && ['RUNNING', 'STOPPING', 'SCHEDULED'].includes(String(d.ingestion_status || '').toUpperCase()));
+            if (!still.length) { landed = true; break; }
+          }
+          if (!landed) {
+            toast('旧解析任务停止超时，请稍后手动重试', 'error');
+            return;
+          }
+          await api.parseDocuments(ds.id, stuck);
+          toast(`已停止旧任务并重新提交 ${stuck.length} 份文档解析`);
+          setSelected((p) => p.filter((id) => !ids.includes(id)));
+          await load(page, q, true);
+        } catch (e2) {
+          toast(`停止旧任务失败：${e2.message}`, 'error');
+        }
+        return;
+      }
+      toast(`提交解析失败：${e.message}`, 'error');
+    }
+  };
+
+  const doDelete = async (ids) => {
+    try {
+      await api.deleteDocuments(ds.id, ids);
+      toast(`已删除 ${ids.length} 份文档`);
+      setSelected((p) => p.filter((id) => !ids.includes(id)));
+      await load(page, q);
+    } catch (e) {
+      toast(`删除失败：${e.message}`, 'error');
+    }
+  };
+
+  // 源文件下载（2026-12-04 用户拍板：单文件在行操作、批量在工具栏）。
+  // 批量逐个触发浏览器下载，间隔 400ms 防浏览器拦截多文件。
+  const downloadDocs = async (ids) => {
+    if (downloading) return;
+    setDownloading(true);
+    let okN = 0;
+    try {
+      for (const id of ids) {
+        const d = docs.find((x) => x.id === id);
+        try {
+          await api.downloadDocument(ds.id, id, d?.name);
+          okN++;
+        } catch (e) {
+          toast(`下载 ${d?.name || id} 失败：${e.message}`, 'error');
+        }
+        if (ids.length > 1) await new Promise((r) => setTimeout(r, 400));
+      }
+      if (okN > 1) toast(`已下载 ${okN} 份源文件`);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const toggleAll = () => {
+    setSelected(allChecked ? selected.filter((id) => !rows.some((r) => r.id === id)) : [...new Set([...selected, ...rows.map((r) => r.id)])]);
+  };
+  const toggleOne = (id) => setSelected((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+
+  // 全库未解析盘点（2026-12-02 报障根因一的防线）：
+  // 实测有 11 篇文档 chunk_count=0 / run=null 从未提交解析，静默混在列表里，
+  // 直到跑分才发现这些文档的题全错。原 Banner 只统计「本页」且无补救入口，故改为全库统计 + 一键补解析。
+  const [unparsed, setUnparsed] = useState(null); // {total, ids, names}
+  const scanUnparsed = useCallback(async () => {
+    try {
+      const ids = [], names = [];
+      let tot = 0;
+      for (let p = 1; p <= 20; p++) {
+        const data = await api.listDocuments(ds.id, p, 100, '');
+        const list = Array.isArray(data?.docs) ? data.docs : [];
+        tot = Number(data?.total) || list.length;
+        for (const d of list) {
+          if (docStatus(d) === 'pending' || (docStatus(d) === 'done' && !d.chunk_count)) {
+            ids.push(d.id); names.push(d.name);
+          }
+        }
+        if (ids.length + 1 > 2000 || list.length < 100 || p * 100 >= tot) break;
+      }
+      setUnparsed({ total: tot, ids, names });
+    } catch { setUnparsed(null); }
+  }, [ds.id]);
+
+  useEffect(() => { scanUnparsed(); }, [scanUnparsed, total, activeCount]);
+
+  return (
+    <div>
+      {!isViewer && (
+        <div
+          className={`dropzone${drag ? ' drag' : ''}`}
+          role="button"
+          tabIndex={0}
+          aria-label="上传文档"
+          onClick={() => !uploading && fileRef.current?.click()}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current?.click(); }}
+          onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+          onDragLeave={() => setDrag(false)}
+          onDrop={(e) => { e.preventDefault(); setDrag(false); handleFiles(e.dataTransfer.files); }}
+        >
+          <div className="dz-icon"><Icon name={uploading ? 'refresh' : 'upload'} size={22} className={uploading ? 'spin' : ''} /></div>
+          <b>{uploading ? '正在上传…' : '拖拽文件到此处，或点击选择文件'}</b>
+          <p>支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片，上传后可选择立即解析</p>
+          <input ref={fileRef} type="file" multiple accept={ACCEPT} style={{ display: 'none' }}
+            onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
+        </div>
+      )}
+
+      {activeCount > 0 && (
+        <Banner type="blue" icon="refresh">
+          解析进行中：本页已完成 <b>{doneCount}</b> / <b>{docs.length}</b> 份（共 {total} 份），每 5 秒自动刷新状态
+          {failedIds.length > 0 && !isViewer && (
+            <button className="btn btn-sm" onClick={() => parse(failedIds)}>
+              <Icon name="refresh" size={13} />重试 {failedIds.length} 份失败文档
+            </button>
+          )}
+        </Banner>
+      )}
+      {/* 全库未解析警示：跑分前必须清零，否则这些文档的考题必然零召回全错 */}
+      {unparsed?.ids?.length > 0 && (
+        <Banner type="amber" icon="warn" action={isViewer ? undefined : (
+          <button className="btn btn-sm btn-primary" onClick={async () => { await parse(unparsed.ids); await scanUnparsed(); }}>
+            <Icon name="play" size={13} />一键解析这 {unparsed.ids.length} 份
+          </button>
+        )}>
+          <b>全库有 {unparsed.ids.length} 份文档尚未解析</b>（共 {unparsed.total} 份），这些文档的内容<b>不在检索范围内</b>，
+          相关考题会全部答错。跑分或问答前请先解析。
+          <div className="hint" style={{ marginTop: 4 }}>
+            {unparsed.names.slice(0, 5).join('、')}{unparsed.names.length > 5 ? ` 等 ${unparsed.names.length} 份` : ''}
+          </div>
+        </Banner>
+      )}
+
+      {error && (
+        <Banner type="amber" icon="warn" action={<button className="btn btn-sm" onClick={() => load(page, q)}>重试</button>}>
+          文档加载失败：{error}
+        </Banner>
+      )}
+
+      <div className="toolbar">
+        <SearchBox value={q} onChange={setQ} placeholder="按文件名搜索，回车查询…" />
+        <button className="btn btn-sm" onClick={() => { setPage(1); load(1, q); }}>搜索</button>
+        <select className="select" style={{ width: 140 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="按解析状态筛选">
+          <option value="all">全部状态</option>
+          <option value="queued">排队中</option>
+          <option value="pending">未开始</option>
+          <option value="parsing">解析中</option>
+          <option value="done">已完成</option>
+          <option value="failed">失败</option>
+        </select>
+        {selected.length > 0 && (
+          <>
+            <span className="badge badge-blue">已选 {selected.length} 项</span>
+            {!isViewer && (
+              <button className="btn btn-sm btn-primary" disabled={!selStartable.length} onClick={() => parse(selStartable)}>
+                <Icon name="play" size={13} />批量解析
+              </button>
+            )}
+            {canDownload && (
+              <button className="btn btn-sm" disabled={downloading} onClick={() => downloadDocs(selected)}>
+                <Icon name={downloading ? 'refresh' : 'download'} size={13} className={downloading ? 'spin' : ''} />批量下载
+              </button>
+            )}
+            {!isViewer && (
+              <button className="btn btn-sm btn-danger" onClick={() => setConfirmDel(selected)}>
+                <Icon name="trash" size={13} />批量删除
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
+      {loading ? (
+        <div className="card"><Loading text="正在加载文档列表…" /></div>
+      ) : (
+        <>
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th style={{ width: 40 }}>
+                    <input type="checkbox" className="checkbox" checked={allChecked} onChange={toggleAll} aria-label="全选本页" />
+                  </th>
+                  <th>文件名</th>
+                  <th>大小</th>
+                  <th>解析状态</th>
+                  <th>切片数</th>
+                  <th>上传时间</th>
+                  <th style={{ width: 150 }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.length === 0 && (
+                  <tr><td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--text-3)' }}>暂无符合条件的文档</td></tr>
+                )}
+                {rows.map((doc) => {
+                  const st = docStatus(doc);
+                  return (
+                    <tr key={doc.id}>
+                      <td><input type="checkbox" className="checkbox" checked={selected.includes(doc.id)} onChange={() => toggleOne(doc.id)} aria-label={`选择 ${doc.name}`} /></td>
+                      <td>
+                        <div className="file-cell">
+                          <FileIcon name={doc.name} />
+                          <div>
+                            <div className="file-name">{doc.name}</div>
+                            {st === 'failed' && doc.progress_msg && (
+                              <div className="file-sub" style={{ color: 'var(--error)' }}>{String(doc.progress_msg).slice(-120)}</div>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="nowrap muted">{fmtSize(doc.size)}</td>
+                      <td><StatusBadge status={st} progress={doc.progress} /></td>
+                      <td className="mono">{st === 'done' ? (doc.chunk_count ?? 0) : '—'}</td>
+                      <td className="nowrap muted">{fmtDateStr(doc.create_date)}</td>
+                      <td className="nowrap">
+                        {!isViewer && ['pending', 'failed', 'done'].includes(st) && (
+                          <button className="btn-link" onClick={() => parse([doc.id])} title={st === 'done' ? '重新解析将按当前参数重建切片' : '开始解析'}>
+                            {st === 'done' ? '重新解析' : st === 'failed' ? '重试' : '解析'}
+                          </button>
+                        )}
+                        {canDownload && (
+                          <button className="btn-link" disabled={downloading} onClick={() => downloadDocs([doc.id])} title="下载解析前的源文件">下载</button>
+                        )}
+                        {!isViewer && (
+                          <button className="btn-link danger" onClick={() => setConfirmDel([doc.id])}>删除</button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <Pagination page={page} pageSize={PAGE_SIZE} total={total} onChange={setPage} />
+        </>
+      )}
+
+      {confirmDel && (
+        <Confirm
+          title="删除文档"
+          message={`确定删除选中的 ${confirmDel.length} 份文档吗？其全部切片将同步移除，且无法恢复。`}
+          onConfirm={() => doDelete(confirmDel)}
+          onClose={() => setConfirmDel(null)}
+        />
+      )}
+      {parsePrompt && !plan && (
+        <Modal
+          title="上传成功"
+          onClose={() => setParsePrompt(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setParsePrompt(null)}>稍后解析</button>
+              <button className="btn btn-primary" onClick={() => { parse(parsePrompt); setParsePrompt(null); }}>
+                <Icon name="play" size={14} />立即解析
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, color: 'var(--text-2)', fontSize: 13.5 }}>
+            已上传 <b>{parsePrompt.length}</b> 份文档。是否立即开始解析？解析按库串行执行，新文档会先进入「排队中」状态。
+          </p>
+        </Modal>
+      )}
+      {plan && (
+        <Modal
+          title="解析方案（已自动选择，可改）"
+          onClose={() => { dismissParsePlan(); setParsePrompt(null); }}
+          footer={
+            <>
+              <button className="btn" onClick={() => { dismissParsePlan(); setParsePrompt(null); }}>稍后解析</button>
+              <button className="btn btn-primary" disabled={plan.probing || plan.applying} onClick={async () => { setParsePrompt(null); await applyPlanAndParse(); }}>
+                {(plan.probing || plan.applying) ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="play" size={14} />}
+                {plan.probing ? '正在检测文件…' : plan.applying ? '正在应用…' : '按此方案解析'}
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: '0 0 10px', color: 'var(--text-2)', fontSize: 13.5 }}>
+            已按 <b>文件类型 + 库类别 + PDF 文字层检测</b> 自动为每份文档选择解析模板（参考 markitdown 的格式自动分发思路）。可逐份改选：
+          </p>
+          <div className="table-wrap" style={{ boxShadow: 'none' }}>
+            <table className="data" style={{ minWidth: 0 }}>
+              <thead><tr><th>文件</th><th>推荐解析模板</th><th>依据</th></tr></thead>
+              <tbody>
+                {plan.items.map((p, i) => (
+                  <tr key={p.doc.id}>
+                    <td><div className="file-cell"><FileIcon name={p.name} /><span className="file-name">{p.name}</span></div></td>
+                    <td>
+                      <select className="select" style={{ width: 190 }} value={p.chosen} aria-label={`为 ${p.name} 选择解析模板`}
+                        onChange={(e) => choosePlanParser(i, e.target.value)}>
+                        {PARSERS.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+                      </select>
+                    </td>
+                    <td className="muted" style={{ fontSize: 12.5 }}>
+                      {p.sug.reason}
+                      {p.sug.warn && <div style={{ color: 'var(--warning, #d97706)', marginTop: 3 }}>⚠ {p.sug.warn}</div>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {plan.items.some((p) => p.chosen !== p.sug.id) && (
+            <div className="hint" style={{ marginTop: 6 }}>已手动调整 {plan.items.filter((p) => p.chosen !== p.sug.id).length} 份，将按你改选的模板解析（推荐值：{plan.items.filter((p) => p.chosen !== p.sug.id).map((p) => parserLabel(p.sug.id)).join('、')}）</div>
+          )}
+        </Modal>
+      )}
+    </div>
+  );
+}

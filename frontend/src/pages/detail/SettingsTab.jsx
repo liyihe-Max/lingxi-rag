@@ -3,9 +3,11 @@ import Icon from '../../icons.jsx';
 import { useStore } from '../../store.jsx';
 import { chunkerConfig, buildParserConfig, shortModel } from '../../lib.js';
 import { Field, Banner } from '../../ui.jsx';
+import * as api from '../../api.js';
 
 export default function SettingsTab({ ds }) {
   const { saveDatasetSettings, toast } = useStore();
+  const isViewer = api.getSavedUser()?.role === 'viewer';
   const cfg = chunkerConfig(ds);
   const [form, setForm] = useState({
     chunkTokenSize: cfg.chunk_token_size ?? 128,
@@ -103,11 +105,16 @@ export default function SettingsTab({ ds }) {
           </div>
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16, gap: 10 }}>
-          <button className="btn btn-primary" onClick={save} disabled={saving}>
-            {saving ? <Icon name="refresh" size={15} className="spin" /> : <Icon name="check" size={15} />}保存设置
-          </button>
-        </div>
+        {!isViewer && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16, gap: 10 }}>
+            <button className="btn btn-primary" onClick={save} disabled={saving}>
+              {saving ? <Icon name="refresh" size={15} className="spin" /> : <Icon name="check" size={15} />}保存设置
+            </button>
+          </div>
+        )}
+        {isViewer && (
+          <p className="muted" style={{ fontSize: 12.5, marginTop: 14 }}>当前账号为只读，库设置仅可查看。</p>
+        )}
       </div>
     </div>
   );

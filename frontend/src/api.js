@@ -78,6 +78,27 @@ export const deleteUser = (id) => request('/rag/users-delete', { method: 'POST',
 export const revealPassword = (id) => request('/rag/users-reveal-password', { method: 'POST', body: { id }, timeout: 10000 });
 export const kickUser = (id) => request('/rag/users-kick', { method: 'POST', body: { id }, timeout: 10000 });
 
+// ---------- 源文件下载（解析前的原始文件，走引擎 GET documents/{id}） ----------
+// download=false 的账号后端会 403；前端也按权限藏按钮。
+export async function downloadDocument(dsId, docId, name) {
+  const res = await fetch(`${API_BASE}/api/v1/datasets/${dsId}/documents/${docId}`, { headers: authHeaders() });
+  if (res.status === 401) { onUnauthorized(); throw new Error('登录已过期，请重新登录'); }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const j = await res.json(); msg = j.message || j.error || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name || 'document';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 // ---------- 代理管理接口 ----------
 export const health = () => request('/rag/health', { timeout: 8000 });
 export const getConfig = () => request('/rag/config', { timeout: 8000 });
@@ -316,6 +337,7 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
             delta: typeof d.content === 'string' ? d.content : '',
             finalContent: typeof d.final_content === 'string' ? d.final_content : null,
             reference: Array.isArray(d.reference) ? d.reference : null,
+            queue: typeof d.queue === 'number' ? d.queue : null, // 代理注入的同库排队帧
           });
         } catch { /* 忽略不完整帧 */ }
       }

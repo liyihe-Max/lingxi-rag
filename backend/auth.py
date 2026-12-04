@@ -432,16 +432,26 @@ def guard_api_path(u: dict, method: str, path: str, body_bytes: bytes,
     if m and not own_chat(u, m.group(1)):
         return False, None, "无权访问该会话"
 
-    # 只读（viewer）：禁一切写操作（建/改/删库、传文件、解析、改切片、管会话）。
-    # 问答 completions 与 retrieval 是 POST 但属读操作，放行。
+    # 只读（viewer）：禁库/文档/切片写操作（建/改/删库、传文件、解析、改切片）。
+    # 放行：问答 completions、retrieval（POST 但属读）；自己会话的建/删/改名
+    # （问答必需——没有会话就问不了；归属校验在上面已保证只能动自己的）。
     if u["role"] == "viewer" and method in ("POST", "PUT", "DELETE", "PATCH"):
-        read_post = p == "retrieval" or (m and p.startswith("openai/") and p.endswith("/chat/completions"))
-        if not read_post:
-            return False, None, "当前账号为只读，不能执行修改操作"
+        allowed = p == "retrieval"
+        if m and p.startswith("openai/") and p.endswith("/chat/completions"):
+            allowed = True
+        if p == "chats" and method in ("POST", "DELETE"):
+            allowed = True
+        if _CHAT_PATH.match(p) and method == "PUT":
+            allowed = True
+        if not allowed:
+            return False, None, "当前账号为只读，不能修改知识库内容"
 
-    # 下载权限：源文件下载路径一律拦（download=false 时）。
-    if not can_download(u) and method == "GET" and "/download" in p:
-        return False, None, "当前账号无下载权限，请联系管理员"
+    # 下载权限：源文件下载一律拦（download=false 时）。
+    # RAGFlow 下载端点是 GET datasets/{ds}/documents/{doc}（无 /download 后缀，实测返回文件流），
+    # 列表是 GET .../documents（复数结尾），两者要分清。
+    if not can_download(u) and method == "GET":
+        if "/download" in p or re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents/[0-9a-zA-Z_\-]{6,64}$", p):
+            return False, None, "当前账号无下载权限，请联系管理员"
 
     # 批量删除收敛
     if method == "DELETE" and p in ("datasets", "chats") and body_bytes:

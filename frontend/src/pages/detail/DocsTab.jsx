@@ -10,6 +10,10 @@ const PAGE_SIZE = 30;
 
 export default function DocsTab({ ds }) {
   const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
+  const me = api.getSavedUser();
+  const isViewer = me?.role === 'viewer';
+  const canDownload = me?.role === 'admin' || me?.download !== false;
+  const [downloading, setDownloading] = useState(false);
   const [docs, setDocs] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -149,6 +153,29 @@ export default function DocsTab({ ds }) {
     }
   };
 
+  // 源文件下载（2026-12-04 用户拍板：单文件在行操作、批量在工具栏）。
+  // 批量逐个触发浏览器下载，间隔 400ms 防浏览器拦截多文件。
+  const downloadDocs = async (ids) => {
+    if (downloading) return;
+    setDownloading(true);
+    let okN = 0;
+    try {
+      for (const id of ids) {
+        const d = docs.find((x) => x.id === id);
+        try {
+          await api.downloadDocument(ds.id, id, d?.name);
+          okN++;
+        } catch (e) {
+          toast(`下载 ${d?.name || id} 失败：${e.message}`, 'error');
+        }
+        if (ids.length > 1) await new Promise((r) => setTimeout(r, 400));
+      }
+      if (okN > 1) toast(`已下载 ${okN} 份源文件`);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
   const toggleAll = () => {
     setSelected(allChecked ? selected.filter((id) => !rows.some((r) => r.id === id)) : [...new Set([...selected, ...rows.map((r) => r.id)])]);
   };
@@ -181,28 +208,30 @@ export default function DocsTab({ ds }) {
 
   return (
     <div>
-      <div
-        className={`dropzone${drag ? ' drag' : ''}`}
-        role="button"
-        tabIndex={0}
-        aria-label="上传文档"
-        onClick={() => !uploading && fileRef.current?.click()}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current?.click(); }}
-        onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); handleFiles(e.dataTransfer.files); }}
-      >
-        <div className="dz-icon"><Icon name={uploading ? 'refresh' : 'upload'} size={22} className={uploading ? 'spin' : ''} /></div>
-        <b>{uploading ? '正在上传…' : '拖拽文件到此处，或点击选择文件'}</b>
-        <p>支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片，上传后可选择立即解析</p>
-        <input ref={fileRef} type="file" multiple accept={ACCEPT} style={{ display: 'none' }}
-          onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
-      </div>
+      {!isViewer && (
+        <div
+          className={`dropzone${drag ? ' drag' : ''}`}
+          role="button"
+          tabIndex={0}
+          aria-label="上传文档"
+          onClick={() => !uploading && fileRef.current?.click()}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current?.click(); }}
+          onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+          onDragLeave={() => setDrag(false)}
+          onDrop={(e) => { e.preventDefault(); setDrag(false); handleFiles(e.dataTransfer.files); }}
+        >
+          <div className="dz-icon"><Icon name={uploading ? 'refresh' : 'upload'} size={22} className={uploading ? 'spin' : ''} /></div>
+          <b>{uploading ? '正在上传…' : '拖拽文件到此处，或点击选择文件'}</b>
+          <p>支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片，上传后可选择立即解析</p>
+          <input ref={fileRef} type="file" multiple accept={ACCEPT} style={{ display: 'none' }}
+            onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
+        </div>
+      )}
 
       {activeCount > 0 && (
         <Banner type="blue" icon="refresh">
           解析进行中：本页已完成 <b>{doneCount}</b> / <b>{docs.length}</b> 份（共 {total} 份），每 5 秒自动刷新状态
-          {failedIds.length > 0 && (
+          {failedIds.length > 0 && !isViewer && (
             <button className="btn btn-sm" onClick={() => parse(failedIds)}>
               <Icon name="refresh" size={13} />重试 {failedIds.length} 份失败文档
             </button>
@@ -211,11 +240,11 @@ export default function DocsTab({ ds }) {
       )}
       {/* 全库未解析警示：跑分前必须清零，否则这些文档的考题必然零召回全错 */}
       {unparsed?.ids?.length > 0 && (
-        <Banner type="amber" icon="warn" action={
+        <Banner type="amber" icon="warn" action={isViewer ? undefined : (
           <button className="btn btn-sm btn-primary" onClick={async () => { await parse(unparsed.ids); await scanUnparsed(); }}>
             <Icon name="play" size={13} />一键解析这 {unparsed.ids.length} 份
           </button>
-        }>
+        )}>
           <b>全库有 {unparsed.ids.length} 份文档尚未解析</b>（共 {unparsed.total} 份），这些文档的内容<b>不在检索范围内</b>，
           相关考题会全部答错。跑分或问答前请先解析。
           <div className="hint" style={{ marginTop: 4 }}>
@@ -244,12 +273,21 @@ export default function DocsTab({ ds }) {
         {selected.length > 0 && (
           <>
             <span className="badge badge-blue">已选 {selected.length} 项</span>
-            <button className="btn btn-sm btn-primary" disabled={!selStartable.length} onClick={() => parse(selStartable)}>
-              <Icon name="play" size={13} />批量解析
-            </button>
-            <button className="btn btn-sm btn-danger" onClick={() => setConfirmDel(selected)}>
-              <Icon name="trash" size={13} />批量删除
-            </button>
+            {!isViewer && (
+              <button className="btn btn-sm btn-primary" disabled={!selStartable.length} onClick={() => parse(selStartable)}>
+                <Icon name="play" size={13} />批量解析
+              </button>
+            )}
+            {canDownload && (
+              <button className="btn btn-sm" disabled={downloading} onClick={() => downloadDocs(selected)}>
+                <Icon name={downloading ? 'refresh' : 'download'} size={13} className={downloading ? 'spin' : ''} />批量下载
+              </button>
+            )}
+            {!isViewer && (
+              <button className="btn btn-sm btn-danger" onClick={() => setConfirmDel(selected)}>
+                <Icon name="trash" size={13} />批量删除
+              </button>
+            )}
           </>
         )}
       </div>
@@ -298,12 +336,17 @@ export default function DocsTab({ ds }) {
                       <td className="mono">{st === 'done' ? (doc.chunk_count ?? 0) : '—'}</td>
                       <td className="nowrap muted">{fmtDateStr(doc.create_date)}</td>
                       <td className="nowrap">
-                        {['pending', 'failed', 'done'].includes(st) && (
+                        {!isViewer && ['pending', 'failed', 'done'].includes(st) && (
                           <button className="btn-link" onClick={() => parse([doc.id])} title={st === 'done' ? '重新解析将按当前参数重建切片' : '开始解析'}>
                             {st === 'done' ? '重新解析' : st === 'failed' ? '重试' : '解析'}
                           </button>
                         )}
-                        <button className="btn-link danger" onClick={() => setConfirmDel([doc.id])}>删除</button>
+                        {canDownload && (
+                          <button className="btn-link" disabled={downloading} onClick={() => downloadDocs([doc.id])} title="下载解析前的源文件">下载</button>
+                        )}
+                        {!isViewer && (
+                          <button className="btn-link danger" onClick={() => setConfirmDel([doc.id])}>删除</button>
+                        )}
                       </td>
                     </tr>
                   );
