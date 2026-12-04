@@ -351,8 +351,10 @@ function AnswerProgress({ msg }) {
   }, [hasText]);
   if (gone) return null;
   const fading = hasText;
-  const stage = hasText ? 3 : hits > 0 ? 2 : pct > 25 ? 1 : 0;
-  const labels = ['理解问题', '检索知识库', '组装证据'];
+  // 只保留前端可真实观测的两段（2026-12-04 用户拍板去掉"组装证据"：
+  // 服务端组装是毫秒级，前端观测不到独立区间，留着必现假阶段）
+  const stage = hasText ? 2 : hits > 0 ? 1 : 0;
+  const labels = ['理解问题', '检索知识库'];
   return (
     <div className={`ans-progress${fading ? ' fade' : ''}`}>
       <div className="ans-stages">
