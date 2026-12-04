@@ -33,6 +33,9 @@ _PBKDF2_ROUNDS = 120_000
 #   admin  管理员：全量 + 用户管理 + 模型设置 + 评测/调试台
 _ROLES = ("viewer", "editor", "admin")
 _ROLE_ALIAS = {"member": "editor"}  # 旧数据兼容
+# developer（开发者）：仅内置 admin 账号持有（2026-12-04 用户拍板），权限等同 admin
+# 全量，另独占质量评测/检索调试台。不在角色下拉里，create/update 均拒绝授予。
+DEV_UID = "u_admin"
 
 
 def _norm_role(role) -> str | None:
@@ -163,6 +166,9 @@ def _load():
         if u.get("role") == "viewer" and u.get("download") is not False:
             u["download"] = False  # 只读恒禁下载（含旧数据迁移）
             dirty = True
+        if u["id"] == DEV_UID and u.get("role") != "developer":
+            u["role"] = "developer"  # 内置 admin 账号固定开发者
+            dirty = True
     if dirty:
         _save()
     # 恢复未过期 token（代理重启不掉线）
@@ -185,7 +191,7 @@ def init_admin() -> str | None:
         generated = pw
     salt, digest = _hash_pw(pw)
     _DB["users"].append({
-        "id": "u_admin", "username": "admin", "role": "admin",
+        "id": "u_admin", "username": "admin", "role": "developer",
         "salt": salt, "pw": digest, "pw_enc": _enc_pw(pw),
         "download": True, "datasets": [], "sessions": {},
         "createdAt": time.time(),
@@ -301,11 +307,13 @@ def update_user(uid: str, *, role=None, datasets=None, password=None,
     if not u:
         return None, "用户不存在"
     if role is not None:
+        if u["role"] == "developer":
+            return None, "开发者账号角色不可修改"
         role = _norm_role(role)
         if not role:
             return None, "role 只能是 viewer / editor / admin"
         if u["role"] == "admin" and role != "admin" and \
-                sum(1 for x in _DB["users"] if x["role"] == "admin") <= 1:
+                sum(1 for x in _DB["users"] if x["role"] in ("admin", "developer")) <= 1:
             return None, "至少保留一个管理员"
         u["role"] = role
     if datasets is not None:
@@ -330,7 +338,9 @@ def delete_user(uid: str) -> str | None:
     u = _user(uid)
     if not u:
         return "用户不存在"
-    if u["role"] == "admin" and sum(1 for x in _DB["users"] if x["role"] == "admin") <= 1:
+    if u["role"] == "developer":
+        return "开发者账号不可删除"
+    if u["role"] == "admin" and sum(1 for x in _DB["users"] if x["role"] in ("admin", "developer")) <= 1:
         return "至少保留一个管理员"
     for tok in list(u.get("sessions") or {}):
         _TOKENS.pop(tok, None)
@@ -348,7 +358,7 @@ def list_users() -> list:
 # ---------- 权限判定 ----------
 def allowed_datasets(u: dict) -> set | None:
     """admin → None（不限）；member → 白名单 set。"""
-    if u["role"] == "admin":
+    if u["role"] in ("admin", "developer"):
         return None
     return set(u.get("datasets") or [])
 
@@ -359,7 +369,7 @@ def can_ds(u: dict, ds_id: str) -> bool:
 
 
 def own_chat(u: dict, chat_id: str) -> bool:
-    if u["role"] == "admin":
+    if u["role"] in ("admin", "developer"):
         return True
     owner = _DB["chat_owners"].get(str(chat_id))
     # 无主会话（功能上线前建的）：仅 admin 可见，member 不可见
@@ -373,7 +383,7 @@ def bind_chat(chat_id: str, uid: str):
 
 def bind_dataset(ds_id: str, u: dict):
     """非 admin 建库自动加入自己的白名单；admin 不用记。"""
-    if u["role"] != "admin" and str(ds_id) not in (u.get("datasets") or []):
+    if u["role"] not in ("admin", "developer") and str(ds_id) not in (u.get("datasets") or []):
         u.setdefault("datasets", []).append(str(ds_id))
         _save()
 
@@ -381,7 +391,7 @@ def bind_dataset(ds_id: str, u: dict):
 def can_download(u: dict) -> bool:
     """下载权限（源文件下载/导出）。admin 恒可；viewer 恒禁（2026-12-04 用户拍板：
     只读=仅浏览与问答，下载开关只对 editor 可配）。"""
-    if u["role"] == "admin":
+    if u["role"] in ("admin", "developer"):
         return True
     if u["role"] == "viewer":
         return False
@@ -404,7 +414,7 @@ def filter_datasets_payload(u: dict, data) -> None:
 
 def filter_chats_payload(u: dict, data) -> None:
     """就地过滤会话列表（data.chats），无主/他人会话对 member 隐藏。"""
-    if u["role"] == "admin" or not isinstance(data, dict):
+    if u["role"] in ("admin", "developer") or not isinstance(data, dict):
         return
     chats = data.get("chats")
     if isinstance(chats, list):

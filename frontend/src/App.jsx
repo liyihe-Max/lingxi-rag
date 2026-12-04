@@ -14,14 +14,15 @@ import SettingsPage from './pages/Settings.jsx';
 const NAV = [
   { id: 'datasets', label: '知识库', icon: 'database' },
   { id: 'chat', label: '智能问答', icon: 'chat' },
-  { id: 'eval', label: '质量评测', icon: 'chart', badge: 'Pro', adminOnly: true },
-  { id: 'retrieval', label: '检索调试台', icon: 'search', adminOnly: true },
+  { id: 'eval', label: '质量评测', icon: 'chart', badge: 'Pro', devOnly: true },
+  { id: 'retrieval', label: '检索调试台', icon: 'search', devOnly: true },
   { id: 'settings', label: '模型设置', icon: 'settings', adminOnly: true },
 ];
 
-// 仅管理员可用可见的页面（用户拍板 2026-12-03）：质量评测 + 检索调试台。
-// 菜单隐藏 + 路由拦截双保险；后端同款 admin 校验兜底（防绕过页面直发请求）。
-const ADMIN_PAGES = new Set(['eval', 'retrieval', 'settings']);
+// 页面权限（2026-12-04 用户拍板）：质量评测+检索调试台仅开发者（内置 admin 账号）；
+// 模型设置仅管理员及以上。菜单隐藏 + 路由拦截双保险；后端同款校验兜底。
+const ADMIN_PAGES = new Set(['settings']);
+const DEV_PAGES = new Set(['eval', 'retrieval']);
 
 const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', retrieval: '检索调试台', settings: '模型设置' };
 
@@ -56,8 +57,8 @@ function AdminBalanceMenu({ user, onLogout, onChangePw }) {
         <div className="admin-menu" role="menu">
           <div className="admin-menu-head">
             {user?.username || '未登录'}
-            <span className={`role-tag ${user?.role === 'admin' ? 'admin' : ''}`}>
-              {user?.role === 'admin' ? '管理员' : user?.role === 'viewer' ? '只读' : '可编辑'}
+            <span className={`role-tag ${user?.role === 'admin' || user?.role === 'developer' ? 'admin' : ''}`}>
+              {user?.role === 'developer' ? '开发者' : user?.role === 'admin' ? '管理员' : user?.role === 'viewer' ? '只读' : '可编辑'}
             </span>
           </div>
           <button className="admin-menu-item as-btn" role="menuitem" onClick={() => { setOpen(false); onChangePw(); }}>
@@ -159,14 +160,18 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
   const { route, navigate, toasts, toast, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
   const evalQueueLeft = (evalTasks || []).filter((t) => t.status === 'queued').length;
   const [sideOpen, setSideOpen] = useState(false);
-  const isAdmin = authUser?.role === 'admin';
-  // 成员误入管理页（旧路由/顶栏胶囊跳转）：一律弹回知识库页
+  const isDev = authUser?.role === 'developer';
+  const isAdmin = isDev || authUser?.role === 'admin';
+  // 误入受限页（旧路由/顶栏胶囊跳转）：一律弹回知识库页
   useEffect(() => {
-    if (!isAdmin && ADMIN_PAGES.has(route.page)) {
+    if (DEV_PAGES.has(route.page) && !isDev) {
+      toast('该功能仅开发者可用', 'error');
+      navigate('datasets');
+    } else if (ADMIN_PAGES.has(route.page) && !isAdmin) {
       toast('该功能仅管理员可用', 'error');
       navigate('datasets');
     }
-  }, [route.page, isAdmin]); // eslint-disable-line
+  }, [route.page, isAdmin, isDev]); // eslint-disable-line
   const activeNav = route.page === 'detail' ? 'datasets' : route.page;
 
   const go = (id) => { navigate(id); setSideOpen(false); };
@@ -190,7 +195,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
         </div>
         <nav className="nav" aria-label="主导航">
           <div className="nav-label">工作台</div>
-          {NAV.filter((n) => !n.adminOnly || isAdmin).map((n) => (
+          {NAV.filter((n) => (n.devOnly ? isDev : !n.adminOnly || isAdmin)).map((n) => (
             <button
               key={n.id}
               className={`nav-item${activeNav === n.id ? ' active' : ''}`}
@@ -219,7 +224,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
           </button>
           <span className="topbar-title">{TITLES[route.page] || '灵犀 RAG'}</span>
           <div className="topbar-right">
-            {isAdmin && genJob?.status === 'running' && route.page !== 'eval' && (
+            {isDev && genJob?.status === 'running' && route.page !== 'eval' && (
               <button
                 className="demo-pill"
                 style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
@@ -231,7 +236,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
               </button>
             )}
             {/* 出题完成待查看：点击跳评测页弹考卷预览（消费后消失）。这是用户明确要求的完成通知入口 */}
-            {isAdmin && genDone && route.page !== 'eval' && (
+            {isDev && genDone && route.page !== 'eval' && (
               <button
                 className="demo-pill live"
                 style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
@@ -242,7 +247,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
               </button>
             )}
             {/* 顶栏胶囊只显进行中任务的进度（用户约定 2026-12-03）：完成/失败即消失，结果去评测页看 */}
-            {isAdmin && evalJob?.phase === 'running' && route.page !== 'eval' && (
+            {isDev && evalJob?.phase === 'running' && route.page !== 'eval' && (
               <button
                 className="demo-pill"
                 style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
@@ -252,7 +257,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
                 <span className="dot" />跑分 {evalJob.rows.length}/{evalJob.total || evalJob.testsetItems?.length || 20}{evalQueueLeft > 0 ? ` · 排队${evalQueueLeft}` : ''}
               </button>
             )}
-            {isAdmin && labRunningBatch && route.page !== 'retrieval' && (
+            {isDev && labRunningBatch && route.page !== 'retrieval' && (
               <button
                 className="demo-pill"
                 style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
@@ -292,8 +297,8 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
           {route.page === 'datasets' && <DatasetsPage />}
           {route.page === 'detail' && <DatasetDetailPage />}
           {route.page === 'chat' && <ChatPage />}
-          {isAdmin && route.page === 'eval' && <EvalPage />}
-          {isAdmin && route.page === 'retrieval' && <RetrievalLabPage />}
+          {isDev && route.page === 'eval' && <EvalPage />}
+          {isDev && route.page === 'retrieval' && <RetrievalLabPage />}
           {isAdmin && route.page === 'settings' && <SettingsPage />}
         </div>
       </div>

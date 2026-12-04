@@ -9,7 +9,7 @@ import { Modal, Field, Confirm, Loading } from '../ui.jsx';
 // 密码列默认全 *，点眼睛向管理员回显明文（后端可逆密文，仅 admin 接口可取）。
 // 权限在后端强制（检索层过滤 + 只读禁写 + 下载拦截），这里只是管理入口。
 
-const ROLE_LABEL = { viewer: '只读', editor: '可编辑', admin: '管理员' };
+const ROLE_LABEL = { viewer: '只读', editor: '可编辑', admin: '管理员', developer: '开发者' };
 
 function UserFormModal({ user, datasets, onClose, onSaved, toast }) {
   const editing = !!user;
@@ -132,7 +132,7 @@ function DsCell({ user, datasets, onSaved, toast }) {
   const [open, setOpen] = useState(false);
   const [picked, setPicked] = useState(() => new Set(user.datasets || []));
   const [busy, setBusy] = useState(false);
-  if (user.role === 'admin') return <span className="muted">所有知识库</span>;
+  if (user.role === 'admin' || user.role === 'developer') return <span className="muted">所有知识库</span>;
   const toggle = (id) => setPicked((p) => {
     const n = new Set(p);
     if (n.has(id)) n.delete(id); else n.add(id);
@@ -288,23 +288,27 @@ export default function UsersAdmin() {
                   </td>
                   <td><PwCell uid={u.id} toast={toast} /></td>
                   <td>
-                    <select
-                      className="select select-sm"
-                      value={u.role}
-                      disabled={savingId === u.id}
-                      onChange={(e) => patchUser(u, { role: e.target.value }, `${u.username} 角色已改为「${ROLE_LABEL[e.target.value]}」`)}
-                    >
-                      <option value="viewer">只读</option>
-                      <option value="editor">可编辑</option>
-                      <option value="admin">管理员</option>
-                    </select>
+                    {u.role === 'developer' ? (
+                      <span className="role-tag admin" title="内置开发者账号，角色不可修改">开发者</span>
+                    ) : (
+                      <select
+                        className="select select-sm"
+                        value={u.role}
+                        disabled={savingId === u.id}
+                        onChange={(e) => patchUser(u, { role: e.target.value }, `${u.username} 角色已改为「${ROLE_LABEL[e.target.value]}」`)}
+                      >
+                        <option value="viewer">只读</option>
+                        <option value="editor">可编辑</option>
+                        <option value="admin">管理员</option>
+                      </select>
+                    )}
                   </td>
                   <td>
                     <select
                       className="select select-sm"
                       value={u.role === 'viewer' || u.download === false ? 'deny' : 'allow'}
-                      disabled={savingId === u.id || u.role === 'admin' || u.role === 'viewer'}
-                      title={u.role === 'admin' ? '管理员恒可下载' : u.role === 'viewer' ? '只读恒禁下载' : undefined}
+                      disabled={savingId === u.id || u.role === 'admin' || u.role === 'developer' || u.role === 'viewer'}
+                      title={u.role === 'admin' || u.role === 'developer' ? '管理员/开发者恒可下载' : u.role === 'viewer' ? '只读恒禁下载' : undefined}
                       onChange={(e) => patchUser(u, { download: e.target.value === 'allow' }, `${u.username} 下载权限已${e.target.value === 'allow' ? '允许' : '禁止'}`)}
                     >
                       <option value="allow">允许</option>
@@ -316,7 +320,7 @@ export default function UsersAdmin() {
                   </td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <button className="btn btn-sm" onClick={() => setResetPw(u)}>重置密码</button>
-                    {u.id !== meId && (
+                    {u.id !== meId && u.role !== 'developer' && (
                       <> <button className="btn btn-sm btn-danger" onClick={() => setDel(u)}>删除</button></>
                     )}
                   </td>

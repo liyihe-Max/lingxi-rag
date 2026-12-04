@@ -204,7 +204,7 @@ export default function SettingsPage() {
       </div>
 
       {/* P2-8：用户与权限（仅管理员可见；后端同样强制 admin 校验） */}
-      {api.getSavedUser()?.role === 'admin' && <UsersAdmin />}
+      {['admin','developer'].includes(api.getSavedUser()?.role) && <UsersAdmin />}
     </main>
   );
 }

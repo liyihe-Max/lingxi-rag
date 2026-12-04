@@ -142,7 +142,10 @@ _AUTH_OPEN = {"/rag/health", "/rag/login"}
 # 仅管理员可用的接口（用户拍板 2026-12-03：质量评测 + 检索调试台仅管理员可见可用）。
 # 前端已藏菜单/拦路由，这里同款兜底——权限不靠前端藏。
 # 出题/判分链路只有评测页在用；增强检索 /rag/retrieve 是问答页共用的，不锁（库权限仍生效）。
-_ADMIN_PREFIXES = ("/rag/gen-testset", "/rag/llm-grade", "/rag/users")
+_ADMIN_PREFIXES = ("/rag/users",)
+# 开发者专属（2026-12-04 用户拍板）：质量评测整链仅 developer（内置 admin 账号）。
+# 检索调试台共用 /rag/retrieve（问答页也用）不锁接口，前端藏页面。
+_DEV_PREFIXES = ("/rag/gen-testset", "/rag/llm-grade")
 
 # viewer（只读）禁用的 /rag 写口（透传层已拦 /api/v1 写操作，这里兜底代理自有接口）。
 # /rag/answer、/rag/retrieve、/rag/doc-text、/rag/doc-locate 属读操作，放行。
@@ -157,6 +160,10 @@ def _viewer_denied(u, p: str, method: str) -> bool:
 
 def _admin_only_path(p: str) -> bool:
     return any(p.startswith(x) for x in _ADMIN_PREFIXES)
+
+
+def _dev_only_path(p: str) -> bool:
+    return any(p.startswith(x) for x in _DEV_PREFIXES)
 
 
 @app.middleware("http")
@@ -174,8 +181,10 @@ async def require_login(request: Request, call_next):
     u = AUTH.user_from_token(tok)
     if not u:
         return JSONResponse({"code": 401, "error": "未登录或登录已过期"}, status_code=401)
-    if _admin_only_path(p) and u["role"] != "admin":
+    if _admin_only_path(p) and u["role"] not in ("admin", "developer"):
         return JSONResponse({"code": 403, "error": "该功能仅管理员可用"}, status_code=403)
+    if _dev_only_path(p) and u["role"] != "developer":
+        return JSONResponse({"code": 403, "error": "该功能仅开发者可用"}, status_code=403)
     if _viewer_denied(u, p, request.method):
         return JSONResponse({"code": 403, "error": "当前账号为只读，不能执行修改操作"}, status_code=403)
     request.state.user = u
@@ -222,7 +231,7 @@ async def rag_change_password(request: Request):
 
 
 def _need_admin(request: Request):
-    if request.state.user["role"] != "admin":
+    if request.state.user["role"] not in ("admin", "developer"):
         return JSONResponse({"ok": False, "error": "需要管理员权限"}, status_code=403)
     return None
 
@@ -1066,7 +1075,7 @@ async def gen_testset_upload(request: Request):
 def _job_visible(u: dict, job: dict) -> bool:
     """P2-8：出题任务归属。无 owner 的历史任务仅 admin 可见。"""
     owner = job.get("owner")
-    return u["role"] == "admin" or (owner and owner == u["id"])
+    return u["role"] in ("admin", "developer") or (owner and owner == u["id"])
 
 
 @app.post("/rag/gen-testset-cancel")

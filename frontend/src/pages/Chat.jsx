@@ -335,7 +335,7 @@ export default function ChatPage() {
   const [delSession, setDelSession] = useState(null);
   const [renameSession, setRenameSession] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
-  const isAdmin = api.getSavedUser()?.role === 'admin';
+  const isAdmin = ['admin','developer'].includes(api.getSavedUser()?.role);
   const [newSession, setNewSession] = useState(false);
   const [sideMobile, setSideMobile] = useState(false);
   const scrollRef = useRef(null);

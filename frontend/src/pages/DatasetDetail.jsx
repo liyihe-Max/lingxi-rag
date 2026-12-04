@@ -17,7 +17,7 @@ const TABS = [
 export default function DatasetDetailPage() {
   const { route, navigate, datasets, datasetsLoading, conn } = useStore();
   // 库设置仅管理员可见（2026-12-04 用户拍板）：非 admin 连 tab 都不显示
-  const isAdmin = api.getSavedUser()?.role === 'admin';
+  const isAdmin = ['admin','developer'].includes(api.getSavedUser()?.role);
   const [tab, setTab] = useState(route.tab === 'settings' && !isAdmin ? 'docs' : (route.tab || 'docs'));
   const ds = datasets.find((d) => d.id === route.datasetId);
 
