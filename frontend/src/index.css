@@ -249,9 +249,9 @@ a { color: var(--primary); text-decoration: none; }
 .chat-main { position: relative; }
 .q-outline { position: absolute; right: 6px; top: 60px; bottom: 110px; display: flex; align-items: center; gap: 6px; z-index: 30; }
 /* 刻度让位：正文右侧留出刻度通道，进度条/气泡不贴刻度 */
-.chat-scroll .chat-inner { padding-right: 44px; }
+.chat-scroll { padding-right: 48px; }
 .q-outline-ticks { display: flex; flex-direction: column; gap: 11px; align-items: flex-end; padding: 8px 4px; }
-.q-tick { width: 12px; height: 2px; border-radius: 1px; border: none; background: #e3e1d8; cursor: pointer; padding: 0; transition: background 0.12s, width 0.12s; }
+.q-tick { width: 12px; height: 2px; border-radius: 1px; border: none; background: #d3d1c7; cursor: pointer; padding: 0; transition: background 0.12s, width 0.12s; }
 .q-tick:hover { background: #888780; }
 .q-tick.active { width: 18px; height: 3px; background: #2c2c2a; }
 .q-outline-panel {
@@ -276,9 +276,9 @@ a { color: var(--primary); text-decoration: none; }
 .ans-stages { display: flex; gap: 14px; font-size: 12px; color: var(--text-3); margin-bottom: 7px; flex-wrap: wrap; }
 .ans-stage.done { color: #15803d; }
 .ans-stage.on { color: var(--primary); font-weight: 600; }
-.ans-track { height: 5px; border-radius: 999px; background: #efede6; overflow: hidden; }
+.ans-track { height: 4px; border-radius: 999px; background: #efede6; overflow: hidden; }
 .ans-fill {
-  height: 100%; border-radius: 999px; background: #b5d4f4;
+  height: 100%; border-radius: 999px; background: #d3d1c7;
   position: relative; overflow: hidden; transition: width 0.25s ease;
 }
 .ans-shine {
