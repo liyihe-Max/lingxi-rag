@@ -553,6 +553,15 @@ table.data tbody tr:hover { background: #fafcff; }
 }
 .cite-chip:hover { background: var(--primary); color: #fff; }
 .msg-foot { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 12px; color: var(--text-3); flex-wrap: wrap; }
+/* 复制按钮（问句/回答） */
+.copy-btn {
+  display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 24px;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text-3);
+  cursor: pointer; transition: all 0.12s; flex-shrink: 0;
+}
+.copy-btn:hover { color: var(--primary); border-color: var(--primary-border); background: var(--primary-soft); }
+.copy-btn.copy-user { align-self: flex-start; margin-top: 4px; opacity: 0; }
+.msg.user:hover .copy-btn.copy-user { opacity: 1; }
 /* P1-7 问答反馈 👍👎 */
 .fb-btns { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 .fb-btn {

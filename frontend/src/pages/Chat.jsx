@@ -205,6 +205,48 @@ function DownReasonModal({ msg, question, sessionLabel, onClose, onSaved }) {
   );
 }
 
+// 复制按钮（2026-12-04 用户拍板：问句和回答都要能一键复制）
+async function copyText(text, toast) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      // http 非安全上下文降级：隐藏 textarea + execCommand
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast('已复制到剪贴板');
+  } catch {
+    toast('复制失败，请手动选择文本复制', 'error');
+  }
+}
+
+function CopyBtn({ text, toast, className = '' }) {
+  if (!text) return null;
+  return (
+    <button className={`copy-btn ${className}`} onClick={() => copyText(text, toast)} title="复制" aria-label="复制">
+      <Icon name="copy" size={13} />
+    </button>
+  );
+}
+
+function UserMessage({ msg }) {
+  const { toast } = useStore();
+  return (
+    <div className="msg user">
+      <div className="msg-avatar">我</div>
+      <div className="msg-bubble">{msg.content}</div>
+      <CopyBtn text={msg.content} toast={toast} className="copy-user" />
+    </div>
+  );
+}
+
 function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
   const [panelOpen, setPanelOpen] = useState(false);
   // P1-7 反馈：挂载时读 localStorage 恢复（刷新后按钮状态不丢）
@@ -269,6 +311,7 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
               <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s</span>
+              {msg.content && <CopyBtn text={msg.content} toast={toast} />}
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
               {canFeedback && (
@@ -472,10 +515,7 @@ export default function ChatPage() {
             <div className="chat-inner">
               {list.map((m, i) =>
                 m.role === 'user' ? (
-                  <div key={m.id} className="msg user">
-                    <div className="msg-avatar">我</div>
-                    <div className="msg-bubble">{m.content}</div>
-                  </div>
+                  <UserMessage key={m.id} msg={m} />
                 ) : (
                   <AiMessage
                     key={m.id}
