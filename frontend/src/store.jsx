@@ -266,12 +266,13 @@ export function StoreProvider({ children }) {
     try {
       const onEv = ({ delta, cumulative, finalContent, reference, enh: enhMeta, queue }) => {
         if (queue != null) {
-          // 排队时不累计耗时（否则等待时间全算进回答耗时）；轮到后清零重计
+          // 排队时不累计耗时（否则等待时间全算进回答耗时）；轮到后只重计一次
+          // （bug 修复：增强链路每帧都带 queue:0，原先每帧重置 genT0 导致耗时只剩最后一帧间隔）
           if (queue > 0) {
             patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: queue, queuedAt: performance.now() }));
             return;
           }
-          patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: 0, genT0: performance.now() }));
+          patchMsg(chatId, aiId, (m) => (m.genT0 ? { ...m, queueAhead: 0 } : { ...m, queueAhead: 0, genT0: performance.now() }));
         }
         if (reference) {
           refs = reference;
