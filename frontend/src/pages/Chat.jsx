@@ -560,12 +560,20 @@ export default function ChatPage() {
     if (!el) return;
     const onScroll = () => {
       const nodes = el.querySelectorAll('[data-mid]');
+      if (!nodes.length) return;
+      // 滚到底时加粗最后一条（2026-12-04 用户拍板：页面底部是最后对话时，
+      // 中心线判定会错加粗倒数第二条）
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+      if (atBottom) {
+        setActiveQ(nodes[nodes.length - 1].getAttribute('data-mid'));
+        return;
+      }
       const mid = el.getBoundingClientRect().top + el.clientHeight * 0.4;
       let cur = null;
       nodes.forEach((n) => {
         if (n.getBoundingClientRect().top <= mid) cur = n.getAttribute('data-mid');
       });
-      setActiveQ(cur || (nodes[0]?.getAttribute('data-mid') ?? null));
+      setActiveQ(cur || nodes[0].getAttribute('data-mid'));
     };
     onScroll();
     el.addEventListener('scroll', onScroll, { passive: true });
