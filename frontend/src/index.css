@@ -254,9 +254,10 @@ a { color: var(--primary); text-decoration: none; }
 
 /* 问题大纲浮层（右侧刻度+悬停展开；离开立即收起；当前问题加粗加深） */
 .chat-main { position: relative; }
-.q-outline { position: absolute; right: 6px; top: 60px; bottom: 110px; display: flex; align-items: center; gap: 6px; z-index: 30; }
-/* 刻度让位：正文右侧留出刻度通道，进度条/气泡不贴刻度 */
-.chat-scroll { padding-right: 48px; }
+/* 刻度列必须让开原生滚动条（约17px）：right 26px = 滚动条17 + 间隙9 */
+.q-outline { position: absolute; right: 26px; top: 60px; bottom: 110px; display: flex; align-items: center; gap: 6px; z-index: 30; }
+/* 正文再让开刻度列：26(刻度右距) + 20(刻度宽) + 14(间隙) = 60px */
+.chat-scroll { padding-right: 60px; }
 .q-outline-ticks { display: flex; flex-direction: column; gap: 11px; align-items: flex-end; padding: 8px 4px; }
 .q-tick { width: 12px; height: 2px; border-radius: 1px; border: none; background: #d3d1c7; cursor: pointer; padding: 0; transition: background 0.12s, width 0.12s; }
 .q-tick:hover { background: #888780; }

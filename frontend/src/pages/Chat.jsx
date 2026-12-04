@@ -472,6 +472,7 @@ export default function ChatPage() {
   const canEnh = ['admin', 'developer', 'editor'].includes(role); // 只读不给检索增强（2026-12-04 拍板）
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [activeQ, setActiveQ] = useState(null);
+  const [outlineLeft, setOutlineLeft] = useState(null);
   const outlinePanelRef = useRef(null);
   const jumpRef = useRef(null);
   const [newSession, setNewSession] = useState(false);
@@ -514,6 +515,25 @@ export default function ChatPage() {
     document.addEventListener('mousemove', onMove);
     return () => document.removeEventListener('mousemove', onMove);
   }, [outlineOpen]);
+
+  // 刻度列锚定正文列右缘+14px（2026-12-04 自省修正：原先钉在容器右缘，
+  // 宽屏时离正文几百像素、窄屏时压滚动条。现随正文列宽动态定位，保持小段距离）
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      const inner = el.querySelector('.chat-inner');
+      const main = el.parentElement;
+      if (!inner || !main) return;
+      const left = inner.getBoundingClientRect().right - main.getBoundingClientRect().left + 14;
+      setOutlineLeft(left);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('resize', measure);
+    return () => { ro.disconnect(); window.removeEventListener('resize', measure); };
+  }, [list.length, session?.id]);
 
   // 当前问题高亮：滚动时取视口中心线以上最近的一条问句（WorkBuddy 式加粗当前项）
   useEffect(() => {
@@ -634,6 +654,7 @@ export default function ChatPage() {
             右侧悬停刻度+悬停展开问题列表交互思路，自绘实现不抄代码/素材） */}
         {list.some((m) => m.role === 'user') && (
           <div className={`q-outline${outlineOpen ? ' open' : ''}`}
+            style={outlineLeft != null ? { left: outlineLeft, right: 'auto' } : undefined}
             onMouseEnter={() => setOutlineOpen(true)}>
             <div className="q-outline-ticks">
               {list.map((m) => m.role === 'user' ? (
