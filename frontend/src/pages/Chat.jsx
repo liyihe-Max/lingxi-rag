@@ -627,7 +627,6 @@ export default function ChatPage() {
                 <p>每个论述都带 [ID:n] 引用角标，点击即可溯源到切片原文 · 检索不到时明确告知，绝不编造</p>
                 {session && (
                   <div className="hero-ds">
-                    <Icon name="database" size={13} />
                     {(session.dataset_ids || []).map((id) => {
                       const d = datasets.find((x) => x.id === id);
                       return d ? <span key={id} className="hero-ds-chip">{displayName(d.name)}</span> : null;
