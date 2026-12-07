@@ -133,6 +133,121 @@ app = FastAPI(title="lingxi-rag-proxy", version="0.1.0")
 # member 只见被授权的库与自己的会话；admin 全量。首启初始化 admin（见 auth.init_admin）。
 import auth as AUTH
 import userdata as UDATA
+import acl as ACL
+
+
+# ---------- 文档级 ACL 管理接口（2026-12-07） ----------
+async def _ds_all_doc_ids(ds_id: str) -> list:
+    """拉库内全部文档 ID（分页翻完，缓存 60s 由 ACL 层 total 校验兜底）。"""
+    out = []
+    client = _client()
+    try:
+        page = 1
+        while page <= 50:
+            r = await client.get(f"/api/v1/datasets/{ds_id}/documents",
+                                 params={"page": page, "page_size": 100},
+                                 headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=30.0)
+            docs = ((r.json().get("data") or {}).get("docs")) or []
+            out += [d["id"] for d in docs if d.get("id")]
+            if len(docs) < 100:
+                break
+            page += 1
+    finally:
+        await client.aclose()
+    return out
+
+
+@app.get("/rag/groups")
+async def groups_list(request: Request):
+    if request.state.user["role"] not in ("admin", "developer"):
+        return JSONResponse({"ok": False, "error": "仅管理员"}, status_code=403)
+    return {"ok": True, "groups": ACL.list_groups()}
+
+
+@app.post("/rag/groups")
+async def groups_save(request: Request):
+    u = request.state.user
+    if u["role"] not in ("admin", "developer"):
+        return JSONResponse({"ok": False, "error": "仅管理员"}, status_code=403)
+    b = await request.json()
+    gid = str(b.get("id") or "")
+    if gid:
+        g = ACL.update_group(gid, name=b.get("name"), members=b.get("members"))
+        if not g:
+            return JSONResponse({"ok": False, "error": "组不存在"}, status_code=404)
+    else:
+        if not str(b.get("name") or "").strip():
+            return JSONResponse({"ok": False, "error": "组名必填"}, status_code=400)
+        g = ACL.create_group(b["name"], b.get("members") or [])
+    return {"ok": True, "group": g}
+
+
+@app.post("/rag/groups-delete")
+async def groups_delete(request: Request):
+    u = request.state.user
+    if u["role"] not in ("admin", "developer"):
+        return JSONResponse({"ok": False, "error": "仅管理员"}, status_code=403)
+    b = await request.json()
+    ok = ACL.delete_group(str(b.get("id") or ""))
+    return {"ok": ok}
+
+
+@app.get("/rag/doc-acl")
+async def doc_acl_get(request: Request, dataset_id: str = "", document_id: str = ""):
+    u = request.state.user
+    err = AUTH.guard_doc_query(u, dataset_id.strip())
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
+    if document_id:
+        return {"ok": True, "acl": ACL.get_doc_acl(dataset_id, document_id)}
+    # 整库 ACL 表（管理界面用）
+    with ACL._LOCK:
+        table = {k: dict(v) for k, v in (ACL._DB["doc_acl"].get(dataset_id) or {}).items()}
+    return {"ok": True, "table": table, "restricted": bool(table)}
+
+
+@app.post("/rag/doc-acl")
+async def doc_acl_set(request: Request):
+    u = request.state.user
+    if u["role"] not in ("admin", "developer"):
+        return JSONResponse({"ok": False, "error": "仅管理员可设文档权限"}, status_code=403)
+    b = await request.json()
+    ds, doc = str(b.get("dataset_id") or ""), str(b.get("document_id") or "")
+    if not ds or not doc:
+        return JSONResponse({"ok": False, "error": "缺 dataset_id/document_id"}, status_code=400)
+    mode = "restricted" if b.get("mode") == "restricted" else "inherit"
+    a = ACL.set_doc_acl(ds, doc, mode, b.get("users") or [], b.get("groups") or [])
+    return {"ok": True, "acl": a}
+
+
+@app.post("/rag/acl-sync")
+async def acl_sync(request: Request):
+    """同步权限按钮：强制重算该账号有权文档集并返回统计。"""
+    u = request.state.user
+    if u["role"] not in ("admin", "developer"):
+        return JSONResponse({"ok": False, "error": "仅管理员"}, status_code=403)
+    b = await request.json()
+    target = str(b.get("uid") or u["id"])
+    tu = next((x for x in AUTH._DB["users"] if x["id"] == target), None)
+    if not tu:
+        return JSONResponse({"ok": False, "error": "账号不存在"}, status_code=404)
+    ds_ids = AUTH.allowed_datasets(tu)
+    if ds_ids is None:
+        ds_ids = set()
+        client = _client()
+        try:
+            r = await client.get("/api/v1/datasets", params={"page": 1, "page_size": 100},
+                                 headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=30.0)
+            data = r.json().get("data")
+            lst = data if isinstance(data, list) else (data or {}).get("datasets") or []
+            ds_ids = {d["id"] for d in lst if d.get("id")}
+        finally:
+            await client.aclose()
+    docs_by_ds = {}
+    for ds in ds_ids:
+        docs_by_ds[ds] = await _ds_all_doc_ids(ds)
+    stats = ACL.sync_user(target, list(ds_ids), docs_by_ds, AUTH._DB["users"])
+    return {"ok": True, "uid": target, "stats": stats}
 
 
 # ---------- 服务端用户数据（2026-12-07 迁服务端）：消息/考卷/跑分/反馈 ----------
@@ -301,9 +416,12 @@ async def rag_users_update(request: Request):
         body = {}
     u, err = AUTH.update_user(str(body.get("id") or ""),
                               role=body.get("role"), datasets=body.get("datasets"),
-                              password=body.get("password"), download=body.get("download"))
+                              password=body.get("password"), download=body.get("download"),
+                              groups=body.get("groups"))
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if body.get("datasets") is not None or body.get("groups") is not None or body.get("role") is not None:
+        ACL.mark_dirty(uid=str(body.get("id") or ""))
     return {"ok": True, "user": u}
 
 
@@ -1723,6 +1841,17 @@ def _extract_text(data: bytes, filename: str) -> dict:
         return {"text": r.text_content or ""}
     raise ValueError(f"暂不支持「{ext or '未知'}」格式的源文件提取，请手动下载核对")
 
+def _acl_doc_denied(u: dict, ds_id: str, doc_id: str) -> bool:
+    """文档级 ACL 判定（2026-12-07）：restricted 且用户/组都不命中 → True。"""
+    if u.get("role") in ("admin", "developer"):
+        return False
+    da = ACL.get_doc_acl(ds_id, doc_id)
+    if da.get("mode") != "restricted":
+        return False
+    gids = set(u.get("groups") or [])
+    return u["id"] not in (da.get("users") or []) and not (gids & set(da.get("groups") or []))
+
+
 @app.get("/rag/doc-raw")
 async def doc_raw(request: Request, dataset_id: str = "", document_id: str = ""):
     """源文件原始流（引用溯源弹窗点文件名预览用，2026-12-04）。
@@ -1737,6 +1866,12 @@ async def doc_raw(request: Request, dataset_id: str = "", document_id: str = "")
         return JSONResponse({"ok": False, "error": "当前账号无下载/预览权限，请联系管理员"}, status_code=403)
     if not ds_id or not doc_id:
         return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id"}, status_code=400)
+    # 文档级 ACL：restricted 且不在有权集 → 403（2026-12-07）
+    da = ACL.get_doc_acl(ds_id, doc_id)
+    if da.get("mode") == "restricted" and u["role"] not in ("admin", "developer"):
+        gids = set(u.get("groups") or [])
+        if u["id"] not in (da.get("users") or []) and not (gids & set(da.get("groups") or [])):
+            return JSONResponse({"ok": False, "error": "无权访问该文档"}, status_code=403)
     client = _client()
     try:
         r = await client.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}",
@@ -1798,6 +1933,8 @@ async def doc_text(request: Request, dataset_id: str = "", document_id: str = ""
     ds_id, doc_id = dataset_id.strip(), document_id.strip()
     if not ds_id or not doc_id:
         return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id"}, status_code=400)
+    if _acl_doc_denied(request.state.user, ds_id, doc_id):
+        return JSONResponse({"ok": False, "error": "无权访问该文档"}, status_code=403)
     # 缓存版本 v2：pdfplumber 主路（v1 是 PyMuPDF，字符覆盖略少，作废重提）
     cache_p = os.path.join(DOC_TEXT_DIR, f"{ds_id}_{doc_id}.v2.json")
     # 带 locate 时不走缓存短路（要现算页码），但仍复用缓存文本
@@ -2127,6 +2264,8 @@ async def doc_locate(request: Request, dataset_id: str = "", document_id: str = 
     ds_id, doc_id, q = dataset_id.strip(), document_id.strip(), q.strip()
     if not ds_id or not doc_id or not q:
         return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id / q"}, status_code=400)
+    if _acl_doc_denied(request.state.user, ds_id, doc_id):
+        return JSONResponse({"ok": False, "error": "无权访问该文档"}, status_code=403)
     if not CFG["api_key"]:
         return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=500)
     headers = {"Authorization": f"Bearer {CFG['api_key']}"}
@@ -2531,6 +2670,7 @@ async def rag_retrieve(request: Request):
     err = AUTH.guard_rag_body(request.state.user, body)
     if err:
         return JSONResponse({"ok": False, "error": err}, status_code=403)
+    body["_acl_uid"] = request.state.user["id"]
     return await _retrieve_impl(body)
 
 
@@ -2558,6 +2698,23 @@ async def _retrieve_impl(body: dict):
     if not key:
         return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    # ---- 文档级 ACL 过滤（2026-12-07）：受限库按有权文档集收敛检索范围 ----
+    # 引擎不支持排除式参数（实测 exclude_document_ids 被忽略），故一律塞有权名单；
+    # 名单过大时引擎 terms 有上限，超 2000 记 warning 但仍塞（正确性优先于性能）。
+    acl_uid = body.get("_acl_uid")
+    if acl_uid and ACL.any_restriction(ds_ids):
+        allowed_all = []
+        for ds in ds_ids:
+            if not ACL.ds_has_restriction(ds):
+                allowed_all += await _ds_all_doc_ids(ds)  # 无限制库全放行
+            else:
+                all_ids = await _ds_all_doc_ids(ds)
+                allowed_all += ACL.allowed_docs(acl_uid, ds, all_ids, AUTH._DB["users"])
+        body = {**body, "document_ids": allowed_all}
+        if not allowed_all:
+            return {"chunks": [], "total": 0, "doc_aggs": [], "stages": {}, "ms": 0,
+                    "errors": [], "acl_empty": True}
 
     do_rewrite = bool(body.get("rewrite"))
     rewrite_n = max(1, min(4, int(body.get("rewrite_n") or 3)))
@@ -2712,7 +2869,7 @@ async def rag_answer(request: Request):
             if not got:
                 yield "data:" + json.dumps({"code": 0, "data": {"queue": ahead}}, ensure_ascii=False) + "\n\n"
                 continue
-            retr = await _retrieve_impl({**body, "page_size": top_n})
+            retr = await _retrieve_impl({**body, "page_size": top_n, "_acl_uid": request.state.user["id"]})
             if isinstance(retr, JSONResponse):
                 yield "data:" + json.dumps({"code": 500, "message": "检索失败"}, ensure_ascii=False) + "\n\n"
                 return
@@ -2782,6 +2939,10 @@ async def proxy(path: str, request: Request):
     ok, new_body, err = AUTH.guard_api_path(u, request.method, path, body, request.url.query)
     if not ok:
         return JSONResponse({"code": 403, "message": err}, status_code=403)
+    # 文档级 ACL 透传守卫（2026-12-07）：单文档路径（chunks/详情/下载）restricted 无权 → 403
+    m_doc = re.match(r"^datasets/([0-9a-zA-Z_\-]{6,64})/documents/([0-9a-zA-Z_\-]{6,64})(/.*)?$", path.strip("/"))
+    if m_doc and _acl_doc_denied(u, m_doc.group(1), m_doc.group(2)):
+        return JSONResponse({"code": 403, "message": "无权访问该文档"}, status_code=403)
     if new_body is not None:
         body = new_body
 
@@ -2803,6 +2964,48 @@ async def proxy(path: str, request: Request):
     if request.method == "POST" and m_chat:
         chat_id = m_chat.group(1)
         ds_ids = await _chat_ds_ids(chat_id)
+        # 文档级 ACL 路由（2026-12-07）：绑库含文档级限制 → 改走代理基础链路
+        # （引擎原生检索不认代理过滤；代理链路才能塞有权文档名单）。
+        # 把请求体 messages 末条 user 内容取出，调 _retrieve_impl(ACL过滤)+生成，SSE 格式与原生一致。
+        if ds_ids and ACL.any_restriction(ds_ids):
+            try:
+                jb = json.loads(body) if body else {}
+                msgs = jb.get("messages") or []
+                q = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), "")
+            except Exception:
+                q = ""
+            if q:
+                uid = u["id"]
+                async def acl_streamer():
+                    async for ahead, got in _acquire_ds_locks(ds_ids):
+                        if not got:
+                            yield _sse_queue_frame(ahead)
+                            continue
+                        yield _sse_queue_frame(0)
+                        retr = await _retrieve_impl({"question": q, "dataset_ids": ds_ids,
+                                                     "page_size": 20, "_acl_uid": uid})
+                        chunks = retr.get("chunks") or []
+                        reference = {"chunks": chunks, "doc_aggs": retr.get("doc_aggs") or []}
+                        yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
+                                                                        "reference": reference}}, ensure_ascii=False) + "\n\n"
+                        know = "\n\n".join(f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
+                                           for i, c in enumerate(chunks))
+                        prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{q}"
+                        client = _client()
+                        try:
+                            req2 = client.build_request("POST", "/api/v1/chat/completions",
+                                                        headers=fwd_headers,
+                                                        content=json.dumps({"model": "model", "stream": True,
+                                                                            "messages": [{"role": "user", "content": prompt}]}).encode())
+                            up = await client.send(req2, stream=True)
+                            try:
+                                async for chunk in up.aiter_raw():
+                                    yield chunk
+                            finally:
+                                await up.aclose()
+                        finally:
+                            await client.aclose()
+                return StreamingResponse(acl_streamer(), media_type="text/event-stream")
         if ds_ids:
             async def queued_streamer():
                 client = _client()
@@ -2871,6 +3074,28 @@ async def proxy(path: str, request: Request):
             if request.method == "GET" and p == "datasets":
                 AUTH.filter_datasets_payload(u, data)
                 content = json.dumps(j, ensure_ascii=False).encode("utf-8")
+            elif request.method == "GET" and re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents$", p):
+                # 文档级 ACL 纵深防御（2026-12-07）：列表只留有权文档
+                ds_id = p.split("/")[1]
+                if ACL.ds_has_restriction(ds_id) and isinstance(data, dict):
+                    docs = data.get("docs") or []
+                    all_ids = [d.get("id") for d in docs if d.get("id")]
+                    allowed = set(ACL.allowed_docs(u["id"], ds_id, all_ids, AUTH._DB["users"]))
+                    kept = [d for d in docs if d.get("id") in allowed]
+                    if len(kept) != len(docs):
+                        data["docs"] = kept
+                        data["total"] = len(kept)
+                        content = json.dumps(j, ensure_ascii=False).encode("utf-8")
+            elif request.method in ("POST", "DELETE") and re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents", p):
+                # 上传/删文档改变权限真相 → 标脏
+                ACL.mark_dirty(ds_id=p.split("/")[1])
+                if request.method == "DELETE":
+                    try:
+                        jb = json.loads(body) if body else {}
+                        for did in (jb.get("ids") or []):
+                            ACL.remove_doc(p.split("/")[1], str(did))
+                    except Exception:
+                        pass
             elif request.method == "GET" and p == "chats":
                 AUTH.filter_chats_payload(u, data)
                 content = json.dumps(j, ensure_ascii=False).encode("utf-8")

@@ -8,6 +8,72 @@ import { Confirm, Pagination, StatusBadge, FileIcon, SearchBox, Banner, Modal, L
 const ACCEPT = '.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.txt,.png,.jpg,.jpeg';
 const PAGE_SIZE = 30;
 
+// 文档可见范围设置（2026-12-07 文档级 ACL）：继承库 / 指定可见（勾用户+组）
+function DocAclModal({ ds, doc, acl, onClose, onSaved }) {
+  const { toast } = useStore();
+  const [mode, setMode] = useState(acl?.mode === 'restricted' ? 'restricted' : 'inherit');
+  const [users, setUsers] = useState(acl?.users || []);
+  const [groups, setGroups] = useState(acl?.groups || []);
+  const [allUsers, setAllUsers] = useState([]);
+  const [allGroups, setAllGroups] = useState([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.listUsers().then((r) => setAllUsers(r?.users || [])).catch(() => {});
+    api.listGroups().then((r) => setAllGroups(r?.groups || [])).catch(() => {});
+  }, []);
+  const toggle = (arr, set, id) => set(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
+  const submit = async () => {
+    setBusy(true);
+    try {
+      await api.setDocAcl({ dataset_id: ds.id, document_id: doc.id, mode, users, groups });
+      toast(mode === 'restricted' ? '已设为指定可见' : '已恢复继承库权限');
+      onSaved();
+    } catch (e) { toast(`保存失败：${e.message}`, 'error'); setBusy(false); }
+  };
+  return (
+    <Modal title={`文档权限 · ${doc.name}`} onClose={onClose} footer={
+      <>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" disabled={busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
+      </>
+    }>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+          <input type="radio" className="checkbox" checked={mode === 'inherit'} onChange={() => setMode('inherit')} />
+          继承库权限（库被授权者皆可见，现状默认）
+        </label>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+          <input type="radio" className="checkbox" checked={mode === 'restricted'} onChange={() => setMode('restricted')} />
+          指定可见（仅下列用户/组可见，检索与答案都不含本文档）
+        </label>
+      </div>
+      {mode === 'restricted' && (
+        <>
+          <div className="field-label">可见组</div>
+          <div className="ds-picker" style={{ marginBottom: 10 }}>
+            {allGroups.length === 0 && <span className="muted" style={{ fontSize: 12 }}>暂无组，可在账号与权限页创建</span>}
+            {allGroups.map((g) => (
+              <label key={g.id} className={`ds-pick${groups.includes(g.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={groups.includes(g.id)} onChange={() => toggle(groups, setGroups, g.id)} />
+                <span>{g.name}</span>
+              </label>
+            ))}
+          </div>
+          <div className="field-label">可见用户</div>
+          <div className="ds-picker">
+            {allUsers.filter((u) => u.role !== 'admin' && u.role !== 'developer').map((u) => (
+              <label key={u.id} className={`ds-pick${users.includes(u.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={users.includes(u.id)} onChange={() => toggle(users, setUsers, u.id)} />
+                <span>{u.username}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+}
+
 export default function DocsTab({ ds }) {
   const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
   const me = api.getSavedUser();
@@ -26,6 +92,18 @@ export default function DocsTab({ ds }) {
   const [uploading, setUploading] = useState(false);
   const [confirmDel, setConfirmDel] = useState(null);
   const [parsePrompt, setParsePrompt] = useState(null); // 上传返回的 doc ids
+  // 文档级 ACL（2026-12-07）：权限列+设置弹窗，仅管理员/开发者可设
+  const canAcl = me?.role === 'admin' || me?.role === 'developer';
+  const [aclTable, setAclTable] = useState({});
+  const [aclEdit, setAclEdit] = useState(null); // doc 对象
+  const loadAcl = useCallback(async () => {
+    if (!canAcl) return;
+    try {
+      const r = await api.getDocAcl(ds.id);
+      setAclTable(r?.table || {});
+    } catch { /* ignore */ }
+  }, [ds.id, canAcl]);
+  useEffect(() => { loadAcl(); }, [loadAcl]);
   // P1-5b 1b 解析方案已移到全局 store（切页不丢，2026-12-02 bug 修复）；这里只取本库的方案
   const plan = parsePlan?.dsId === ds.id ? parsePlan : null;
   const fileRef = useRef(null);
@@ -307,6 +385,7 @@ export default function DocsTab({ ds }) {
                   <th>大小</th>
                   <th>解析状态</th>
                   <th>切片数</th>
+                  {canAcl && <th>权限</th>}
                   <th>上传时间</th>
                   <th style={{ width: 150 }}>操作</th>
                 </tr>
@@ -334,6 +413,14 @@ export default function DocsTab({ ds }) {
                       <td className="nowrap muted">{fmtSize(doc.size)}</td>
                       <td><StatusBadge status={st} progress={doc.progress} /></td>
                       <td className="mono">{st === 'done' ? (doc.chunk_count ?? 0) : '—'}</td>
+                      {canAcl && (
+                        <td>
+                          <button className={`badge ${aclTable[doc.id] ? 'badge-amber' : 'badge-gray'}`} style={{ cursor: 'pointer', border: 'none' }}
+                            title="点击设置文档可见范围" onClick={() => setAclEdit(doc)}>
+                            {aclTable[doc.id] ? '指定可见' : '继承库'}
+                          </button>
+                        </td>
+                      )}
                       <td className="nowrap muted">{fmtDateStr(doc.create_date)}</td>
                       <td className="nowrap">
                         {!isViewer && ['pending', 'failed', 'done'].includes(st) && (
@@ -358,6 +445,10 @@ export default function DocsTab({ ds }) {
         </>
       )}
 
+      {aclEdit && (
+        <DocAclModal ds={ds} doc={aclEdit} acl={aclTable[aclEdit.id]} onClose={() => setAclEdit(null)}
+          onSaved={() => { setAclEdit(null); loadAcl(); }} />
+      )}
       {confirmDel && (
         <Confirm
           title="删除文档"

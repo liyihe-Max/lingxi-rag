@@ -11,13 +11,14 @@ import { Modal, Field, Confirm, Loading } from '../ui.jsx';
 
 const ROLE_LABEL = { viewer: '只读', editor: '可编辑', admin: '管理员', developer: '开发者' };
 
-function UserFormModal({ user, datasets, onClose, onSaved, toast }) {
+function UserFormModal({ user, datasets, groups = [], onClose, onSaved, toast }) {
   const editing = !!user;
   const [username, setUsername] = useState(user?.username || '');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState(user?.role || 'editor');
   const [download, setDownload] = useState(user ? user.download !== false : true);
   const [picked, setPicked] = useState(() => new Set(user?.datasets || []));
+  const [gpicked, setGpicked] = useState(() => new Set(user?.groups || []));
   const [busy, setBusy] = useState(false);
 
   const toggle = (id) => setPicked((p) => {
@@ -33,12 +34,12 @@ function UserFormModal({ user, datasets, onClose, onSaved, toast }) {
     setBusy(true);
     try {
       if (editing) {
-        const body = { id: user.id, role, download, datasets: [...picked] };
+        const body = { id: user.id, role, download, datasets: [...picked], groups: [...gpicked] };
         if (password) body.password = password;
         await api.updateUser(body);
         toast('账号已更新');
       } else {
-        await api.createUser({ username: username.trim(), password, role, download, datasets: [...picked] });
+        await api.createUser({ username: username.trim(), password, role, download, datasets: [...picked], groups: [...gpicked] });
         toast(`账号 ${username.trim()} 已创建`);
       }
       onSaved();
@@ -91,6 +92,17 @@ function UserFormModal({ user, datasets, onClose, onSaved, toast }) {
           </div>
         </Field>
       )}
+      <Field label={`所属组（已选 ${gpicked.size}）`} hint="组用于文档级权限：文档设为某组可见时，组内账号皆可见">
+        <div className="ds-picker">
+          {groups.length === 0 && <span className="muted" style={{ fontSize: 12 }}>暂无组，点右上「组管理」创建</span>}
+          {groups.map((g) => (
+            <label key={g.id} className={`ds-pick${gpicked.has(g.id) ? ' on' : ''}`}>
+              <input type="checkbox" checked={gpicked.has(g.id)} onChange={() => setGpicked((p) => { const n = new Set(p); if (n.has(g.id)) n.delete(g.id); else n.add(g.id); return n; })} />
+              <span>{g.name}</span>
+            </label>
+          ))}
+        </div>
+      </Field>
     </Modal>
   );
 }
@@ -222,6 +234,25 @@ export default function UsersAdmin() {
   const [resetPw, setResetPw] = useState(null);
   const [savingId, setSavingId] = useState('');
   const meId = api.getSavedUser()?.id;
+  // 文档级 ACL（2026-12-07）：组管理+同步权限
+  const [groups, setGroups] = useState([]);
+  const [groupEdit, setGroupEdit] = useState(null); // {group?}
+  const [syncing, setSyncing] = useState('');
+  const loadGroups = async () => {
+    try { const r = await api.listGroups(); setGroups(r.groups || []); } catch { /* ignore */ }
+  };
+  useEffect(() => { loadGroups(); }, []); // eslint-disable-line
+  const syncPerms = async (u) => {
+    setSyncing(u.id);
+    try {
+      const r = await api.aclSync(u.id);
+      const stats = Object.values(r.stats || {});
+      const allowed = stats.reduce((s, x) => s + (x.allowed || 0), 0);
+      const total = stats.reduce((s, x) => s + (x.total || 0), 0);
+      toast(`${u.username} 权限已同步：${stats.length} 库 · 有权 ${allowed}/${total} 文档`);
+    } catch (e) { toast(`同步失败：${e.message}`, 'error'); }
+    finally { setSyncing(''); }
+  };
 
   const load = async () => {
     try {
@@ -259,9 +290,14 @@ export default function UsersAdmin() {
             账号按下载权限可自由设置；只读账号仅能浏览与问答，管理员身份可下载。密码默认隐藏，点眼睛可查看。
           </p>
         </div>
-        <button className="btn btn-primary btn-sm" onClick={() => setForm({})}>
-          <Icon name="plus" size={13} />添加
-        </button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn btn-sm" onClick={() => setGroupEdit({})}>
+            <Icon name="settings" size={13} />组管理
+          </button>
+          <button className="btn btn-primary btn-sm" onClick={() => setForm({})}>
+            <Icon name="plus" size={13} />添加
+          </button>
+        </div>
       </div>
       {users === null ? <Loading text="加载账号…" /> : error ? (
         <p className="muted" style={{ fontSize: 13 }}>加载失败：{error}</p>
@@ -275,6 +311,7 @@ export default function UsersAdmin() {
                 <th>角色</th>
                 <th>下载</th>
                 <th>授权知识库</th>
+                <th>组</th>
                 <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
@@ -318,7 +355,15 @@ export default function UsersAdmin() {
                   <td className="ua-ds">
                     <DsCell user={u} datasets={datasets} onSaved={load} toast={toast} />
                   </td>
+                  <td className="ua-ds">
+                    {(u.groups || []).length === 0 ? <span className="muted" style={{ fontSize: 12 }}>—</span> : (
+                      <span style={{ fontSize: 12 }}>{(u.groups || []).map((gid) => groups.find((g) => g.id === gid)?.name || gid).join('、')}</span>
+                    )}
+                  </td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <button className="btn btn-sm" disabled={syncing === u.id} onClick={() => syncPerms(u)} title="重算该账号有权文档集">
+                      {syncing === u.id ? '同步中…' : '同步权限'}
+                    </button>
                     <button className="btn btn-sm" onClick={() => setResetPw(u)}>重置密码</button>
                     {u.id !== meId && u.role !== 'developer' && (
                       <> <button className="btn btn-sm btn-danger" onClick={() => setDel(u)}>删除</button></>
@@ -330,10 +375,16 @@ export default function UsersAdmin() {
           </table>
         </div>
       )}
+      {groupEdit && (
+        <GroupsModal groups={groups} users={users || []} toast={toast}
+          onClose={() => setGroupEdit(null)}
+          onSaved={() => { setGroupEdit(null); loadGroups(); load(); }} />
+      )}
       {form && (
         <UserFormModal
           user={form.user}
           datasets={datasets}
+          groups={groups}
           toast={toast}
           onClose={() => setForm(null)}
           onSaved={() => { setForm(null); load(); }}
@@ -366,5 +417,64 @@ export default function UsersAdmin() {
         />
       )}
     </div>
+  );
+}
+
+// 组管理弹窗（2026-12-07 文档级 ACL）：建组/改名/勾成员/删组
+function GroupsModal({ groups, users, toast, onClose, onSaved }) {
+  const [name, setName] = useState('');
+  const [editId, setEditId] = useState('');
+  const [members, setMembers] = useState(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const startEdit = (g) => { setEditId(g.id); setName(g.name); setMembers(new Set(g.members || [])); };
+  const reset = () => { setEditId(''); setName(''); setMembers(new Set()); };
+  const submit = async () => {
+    if (!name.trim()) { toast('组名必填', 'error'); return; }
+    setBusy(true);
+    try {
+      await api.saveGroup({ id: editId || undefined, name: name.trim(), members: [...members] });
+      toast(editId ? '组已更新' : `组 ${name.trim()} 已创建`);
+      onSaved();
+    } catch (e) { toast(`保存失败：${e.message}`, 'error'); setBusy(false); }
+  };
+  const del = async (g) => {
+    try { await api.deleteGroup(g.id); toast(`组 ${g.name} 已删除`); onSaved(); }
+    catch (e) { toast(`删除失败：${e.message}`, 'error'); }
+  };
+  return (
+    <Modal title="组管理" onClose={onClose} wide footer={
+      <>
+        <button className="btn" onClick={onClose}>关闭</button>
+        <button className="btn btn-primary" disabled={busy} onClick={submit}>{busy ? '保存中…' : editId ? '保存修改' : '创建组'}</button>
+      </>
+    }>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+        {groups.map((g) => (
+          <span key={g.id} className={`badge ${editId === g.id ? 'badge-blue' : 'badge-gray'}`} style={{ cursor: 'pointer' }} onClick={() => startEdit(g)}>
+            {g.name}（{(g.members || []).length} 人）
+          </span>
+        ))}
+        {groups.length === 0 && <span className="muted" style={{ fontSize: 12 }}>暂无组</span>}
+      </div>
+      <Field label={editId ? '组名（修改中）' : '新组名'} required>
+        <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：财务部 / HR" />
+      </Field>
+      <Field label={`组成员（已选 ${members.size}）`}>
+        <div className="ds-picker">
+          {users.filter((u) => u.role !== 'developer').map((u) => (
+            <label key={u.id} className={`ds-pick${members.has(u.id) ? ' on' : ''}`}>
+              <input type="checkbox" checked={members.has(u.id)} onChange={() => setMembers((p) => { const n = new Set(p); if (n.has(u.id)) n.delete(u.id); else n.add(u.id); return n; })} />
+              <span>{u.username}</span>
+            </label>
+          ))}
+        </div>
+      </Field>
+      {editId && (
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn btn-sm" onClick={reset}>取消修改</button>
+          <button className="btn btn-sm btn-danger" onClick={() => del(groups.find((g) => g.id === editId))}>删除该组</button>
+        </div>
+      )}
+    </Modal>
   );
 }

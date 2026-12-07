@@ -372,3 +372,11 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
     signal?.removeEventListener('abort', onAbort);
   }
 }
+
+// ---------- 文档级 ACL / 组 / 同步（2026-12-07） ----------
+export const getDocAcl = (dsId) => request(`/rag/doc-acl?dataset_id=${encodeURIComponent(dsId)}`);
+export const setDocAcl = (body) => request('/rag/doc-acl', { method: 'POST', body });
+export const listGroups = () => request('/rag/groups');
+export const saveGroup = (body) => request('/rag/groups', { method: 'POST', body });
+export const deleteGroup = (id) => request('/rag/groups-delete', { method: 'POST', body: { id } });
+export const aclSync = (uid) => request('/rag/acl-sync', { method: 'POST', body: { uid }, timeout: 60000 });

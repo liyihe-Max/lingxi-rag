@@ -228,7 +228,8 @@ def public_user(u: dict) -> dict:
     return {"id": u["id"], "username": u["username"], "role": u["role"],
             "download": bool(u.get("download", True)),
             "online": len(u.get("sessions") or {}),
-            "datasets": list(u.get("datasets") or []), "createdAt": u.get("createdAt")}
+            "datasets": list(u.get("datasets") or []), "createdAt": u.get("createdAt"),
+            "groups": list(u.get("groups") or [])}
 
 
 # ---------- 登录 / 登出 / 改密 ----------
@@ -303,7 +304,7 @@ def create_user(username: str, password: str, role: str, datasets: list,
 
 
 def update_user(uid: str, *, role=None, datasets=None, password=None,
-                download=None) -> tuple[dict | None, str | None]:
+                download=None, groups=None) -> tuple[dict | None, str | None]:
     u = _user(uid)
     if not u:
         return None, "用户不存在"
@@ -319,6 +320,8 @@ def update_user(uid: str, *, role=None, datasets=None, password=None,
         u["role"] = role
     if datasets is not None:
         u["datasets"] = [str(x) for x in datasets if str(x).strip()]
+    if groups is not None:
+        u["groups"] = [str(x) for x in groups if str(x).strip()]
     if download is not None:
         u["download"] = bool(download)
     if u["role"] == "viewer":
