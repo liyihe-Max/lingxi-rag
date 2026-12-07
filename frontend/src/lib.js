@@ -336,13 +336,21 @@ export function suggestParser(filename, dsName, probe = null) {
 export function docStatus(doc) {
   const s = String(doc?.ingestion_status || '').toUpperCase();
   const p = Number(doc?.progress ?? 0);
+  // UNSTART 优先判"未开始"（2026-12-07 修 bug：引擎对所有文档恒回 status='1'（可用标记），
+  // 旧逻辑把 status==='1' 当已完成，导致刚上传未解析的文档显示"已完成"。
+  // ingestion_status 是解析状态真相源，UNSTART 时无论 status/progress 一律 pending。）
+  if (s === 'UNSTART' || s === '' ) {
+    // 无 ingestion_status 的旧数据才回退看 progress/status
+    if (!s && (p === 1 || doc?.status === '1')) return 'done';
+    return 'pending';
+  }
   // STOPPED（用户/系统停止，progress=-1）要在 p<0 之前判：它是"未开始"不是"失败"
   if (s === 'STOPPED' || s === 'STOPPING') return 'pending';
   if (s === 'FAILED' || s === 'FAIL' || p < 0) return 'failed';
   if (s === 'SCHEDULED') return 'queued';
   if (s === 'RUNNING' || (p > 0 && p < 1)) return 'parsing';
-  if (s === 'COMPLETED' || p === 1 || doc?.status === '1') return 'done';
-  return 'pending'; // UNSTART 或 progress === 0
+  if (s === 'COMPLETED' || p === 1) return 'done';
+  return 'pending';
 }
 
 export const isActiveDoc = (doc) => ['queued', 'parsing'].includes(docStatus(doc));
