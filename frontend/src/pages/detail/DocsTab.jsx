@@ -417,6 +417,8 @@ export default function DocsTab({ ds }) {
   };
 
   const doDelete = async (ids) => {
+    // 批量删除含解析中/大文档时引擎要停任务+清索引，耗时可超分钟级（2026-12-07 修 15s 超时）
+    showDlNotice(`正在删除 ${ids.length} 份文档（含切片与解析任务清理，可能需要一会儿）…`);
     try {
       await api.deleteDocuments(ds.id, ids);
       toast(`已删除 ${ids.length} 份文档`);

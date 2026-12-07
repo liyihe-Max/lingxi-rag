@@ -200,7 +200,7 @@ export const updateDataset = (id, body) =>
 
 // 实测：单个路径删除 404，必须批量 DELETE 带 body
 export const deleteDatasets = (ids) =>
-  request('/api/v1/datasets', { method: 'DELETE', body: { ids } });
+  request('/api/v1/datasets', { method: 'DELETE', body: { ids }, timeout: 300000 });
 
 // ---------- 文档 ----------
 export const listDocuments = (dsId, page = 1, size = 30, keywords = '') =>
@@ -226,7 +226,7 @@ export const stopParseDocuments = (dsId, documentIds) =>
   request(`/api/v1/datasets/${dsId}/chunks`, { method: 'DELETE', body: { document_ids: documentIds, delete: false }, timeout: 20000 });
 
 export const deleteDocuments = (dsId, ids) =>
-  request(`/api/v1/datasets/${dsId}/documents`, { method: 'DELETE', body: { ids } });
+  request(`/api/v1/datasets/${dsId}/documents`, { method: 'DELETE', body: { ids }, timeout: 300000 });
 
 // 单文档配置更新（P1-5b：按文档改解析模板/切片参数，改完需重新解析才生效）
 // 实测（2026-12-02）：PUT 404，正确端点是 PATCH 且必须带 parse_type:1
