@@ -221,7 +221,13 @@ export default function DocsTab({ ds }) {
       const dir = parts.slice(0, -1).join('/');
       (byDir[dir] = byDir[dir] || []).push(d);
     });
-    const dirs = Object.keys(byDir).filter(Boolean).sort();
+    // 目录集合须含所有祖先级（文件只在深层时父级也要成行，2026-12-07 修）
+    const dirSet = new Set();
+    Object.keys(byDir).filter(Boolean).forEach((d) => {
+      const parts = d.split('/');
+      for (let i = 1; i <= parts.length; i++) dirSet.add(parts.slice(0, i).join('/'));
+    });
+    const dirs = [...dirSet].sort();
     const out = [];
     const emitted = new Set();
     const emitDir = (dir, depth) => {
