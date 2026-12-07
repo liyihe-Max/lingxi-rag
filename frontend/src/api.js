@@ -117,6 +117,58 @@ export async function downloadDocument(dsId, docId, name) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+// 取源文件 Blob（供打包 zip / 预览用，2026-12-07）
+export async function fetchDocBlob(dsId, docId) {
+  const res = await fetch(`${API_BASE}/api/v1/datasets/${dsId}/documents/${docId}`, { headers: authHeaders() });
+  if (res.status === 401) { onUnauthorized(); throw new Error('登录已过期，请重新登录'); }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const j = await res.json(); msg = j.message || j.error || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return res.blob();
+}
+
+// 多文档打包 zip 下载（保留目录结构，2026-12-07 文件夹下载）
+// entries: [{id, name, path}]；zipName 由调用方带下载时间戳
+export async function downloadDocsZip(dsId, entries, zipName, onProgress) {
+  const JSZip = (await import('jszip')).default;
+  const zip = new JSZip();
+  const used = new Set();
+  let okN = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    try {
+      const blob = await fetchDocBlob(dsId, e.id);
+      // 相对路径（含子目录）；无路径用文件名；同名加序号防覆盖
+      let rel = (e.path || e.name || e.id).replace(/^\/+/, '');
+      if (used.has(rel)) {
+        const dot = rel.lastIndexOf('.');
+        rel = dot > 0 ? `${rel.slice(0, dot)}(${i})${rel.slice(dot)}` : `${rel}(${i})`;
+      }
+      used.add(rel);
+      zip.file(rel, blob);
+      okN++;
+    } catch (err) {
+      // 单份失败不中断，最后汇总
+      if (onProgress) onProgress(i + 1, entries.length, e.name, err);
+      continue;
+    }
+    if (onProgress) onProgress(i + 1, entries.length, e.name, null);
+  }
+  if (!okN) throw new Error('全部文件下载失败');
+  const out = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+  const url = URL.createObjectURL(out);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = zipName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 8000);
+  return okN;
+}
+
 // ---------- 代理管理接口 ----------
 export const health = () => request('/rag/health', { timeout: 8000 });
 export const getConfig = () => request('/rag/config', { timeout: 8000 });

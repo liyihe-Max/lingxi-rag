@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Icon from '../../icons.jsx';
 import { useStore } from '../../store.jsx';
 import * as api from '../../api.js';
-import { docStatus, isActiveDoc, fmtSize, fmtDateStr, parserLabel, PARSERS } from '../../lib.js';
+import { docStatus, isActiveDoc, fmtSize, fmtDateStr, parserLabel, PARSERS, displayName } from '../../lib.js';
 import { Confirm, Pagination, StatusBadge, FileIcon, SearchBox, Banner, Modal, Loading } from '../../ui.jsx';
 
 const ACCEPT = '.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.txt,.png,.jpg,.jpeg';
@@ -421,22 +421,34 @@ export default function DocsTab({ ds }) {
 
   // 源文件下载（2026-12-04 用户拍板：单文件在行操作、批量在工具栏）。
   // 批量逐个触发浏览器下载，间隔 400ms 防浏览器拦截多文件。
-  const downloadDocs = async (ids) => {
+  const downloadDocs = async (ids, zipBase = null) => {
     if (downloading) return;
     setDownloading(true);
-    let okN = 0;
     try {
-      for (const id of ids) {
-        const d = docs.find((x) => x.id === id);
-        try {
-          await api.downloadDocument(ds.id, id, d?.name);
-          okN++;
-        } catch (e) {
-          toast(`下载 ${d?.name || id} 失败：${e.message}`, 'error');
-        }
-        if (ids.length > 1) await new Promise((r) => setTimeout(r, 400));
+      if (ids.length === 1) {
+        // 单文件直接下载
+        const d = docs.find((x) => x.id === ids[0]);
+        await api.downloadDocument(ds.id, ids[0], d?.name);
+        return;
       }
-      if (okN > 1) toast(`已下载 ${okN} 份源文件`);
+      // 多文件/文件夹：打包 zip 保留目录结构，命名带下载时间（2026-12-07 用户拍板）
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const base = (zipBase || displayName(ds.name) || '知识库').replace(/[\\/:*?"<>|]/g, '_');
+      const entries = ids.map((id) => {
+        const d = docs.find((x) => x.id === id);
+        return { id, name: d?.name || id, path: docPaths[id] || d?.name || id };
+      });
+      let failed = [];
+      const okN = await api.downloadDocsZip(ds.id, entries, `${base}_下载_${stamp}.zip`, (i, total, name, err) => {
+        if (err) failed.push(name);
+        if (i % 3 === 0 || i === total) toast(`打包中 ${i}/${total}…`);
+      });
+      if (failed.length) toast(`${okN} 份已打包，${failed.length} 份失败：${failed.slice(0, 3).join('、')}`, 'error');
+      else toast(`已打包下载 ${okN} 份源文件（zip 保留目录结构）`);
+    } catch (e) {
+      toast(`下载失败：${e.message}`, 'error');
     } finally {
       setDownloading(false);
     }
@@ -666,7 +678,7 @@ export default function DocsTab({ ds }) {
                             <button className="btn-link" onClick={() => parse(row.allIds)}>解析</button>
                           )}
                           {canDownload && (
-                            <button className="btn-link" disabled={downloading} onClick={() => downloadDocs(row.allIds)}>下载</button>
+                            <button className="btn-link" disabled={downloading} onClick={() => downloadDocs(row.allIds, row.dir.split("/").pop())}>下载</button>
                           )}
                           {!isViewer && (
                             <button className="btn-link danger" onClick={() => setConfirmDel(row.allIds)}>删除</button>
