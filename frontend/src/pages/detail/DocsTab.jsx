@@ -421,9 +421,14 @@ export default function DocsTab({ ds }) {
     showDlNotice(`正在删除 ${ids.length} 份文档（含切片与解析任务清理，可能需要一会儿）…`);
     try {
       await api.deleteDocuments(ds.id, ids);
+      // 乐观移除（2026-12-07 修：删完文件夹行还在——引擎删除异步，立即重拉可能仍返回旧列表）
+      setDocs((p) => p.filter((d) => !ids.includes(d.id)));
+      setTotal((t) => Math.max(0, t - ids.length));
+      setDocPaths((p) => { const n = { ...p }; ids.forEach((id) => delete n[id]); return n; });
       toast(`已删除 ${ids.length} 份文档`);
       setSelected((p) => p.filter((id) => !ids.includes(id)));
-      await load(page, q);
+      // 延迟复核：引擎清索引完成后拉真实列表对齐（含失败回滚）
+      setTimeout(async () => { await load(page, q, true); await loadPaths(); }, 2500);
     } catch (e) {
       toast(`删除失败：${e.message}`, 'error');
     }
