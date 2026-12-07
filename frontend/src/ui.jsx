@@ -24,8 +24,10 @@ export function Modal({ title, onClose, children, footer, wide, movable }) {
         setPos({ x: Math.min(Math.max(0, d.x0 + e.clientX - d.mx), window.innerWidth - 120),
                  y: Math.min(Math.max(0, d.y0 + e.clientY - d.my), window.innerHeight - 60) });
       } else {
-        setSize({ w: Math.min(Math.max(420, d.w0 + e.clientX - d.mx), window.innerWidth - 16),
-                  h: Math.min(Math.max(280, d.h0 + e.clientY - d.my), window.innerHeight - 16) });
+        setSize((p) => ({
+          w: d.axis.includes('x') ? Math.min(Math.max(420, d.w0 + e.clientX - d.mx), window.innerWidth - 16) : (p?.w ?? d.w0),
+          h: d.axis.includes('y') ? Math.min(Math.max(280, d.h0 + e.clientY - d.my), window.innerHeight - 16) : (p?.h ?? d.h0),
+        }));
       }
     };
     const onUp = () => { dragRef.current = null; document.body.style.userSelect = ''; };
@@ -41,10 +43,11 @@ export function Modal({ title, onClose, children, footer, wide, movable }) {
     document.body.style.userSelect = 'none';
     e.preventDefault();
   };
-  const startResize = (e) => {
+  const startResize = (e, axis = 'xy') => {
     const r = ref.current.getBoundingClientRect();
-    dragRef.current = { mode: 'resize', mx: e.clientX, my: e.clientY, w0: r.width, h0: r.height };
+    dragRef.current = { mode: 'resize', axis, mx: e.clientX, my: e.clientY, w0: r.width, h0: r.height };
     if (!pos) setPos({ x: r.left, y: r.top });
+    if (!size) setSize({ w: r.width, h: r.height });
     document.body.style.userSelect = 'none';
     e.preventDefault();
     e.stopPropagation();
@@ -65,7 +68,13 @@ export function Modal({ title, onClose, children, footer, wide, movable }) {
         </div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
-        {movable && <div className="modal-resize" onMouseDown={startResize} title="拖拽调节大小" />}
+        {movable && (
+          <>
+            <div className="modal-resize right" onMouseDown={(e) => startResize(e, 'x')} title="拖拽调节宽度" />
+            <div className="modal-resize bottom" onMouseDown={(e) => startResize(e, 'y')} title="拖拽调节高度" />
+            <div className="modal-resize corner" onMouseDown={(e) => startResize(e, 'xy')} title="拖拽调节大小" />
+          </>
+        )}
       </div>
     </div>
   );
