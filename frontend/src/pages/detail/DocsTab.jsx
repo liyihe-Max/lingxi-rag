@@ -512,7 +512,7 @@ export default function DocsTab({ ds }) {
             <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); fileRef.current?.click(); }}>
               <Icon name="doc" size={13} />选择文件上传
             </button>
-            <button className="btn btn-sm btn-primary" onClick={(e) => { e.stopPropagation(); dirRef.current?.click(); }}>
+            <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); dirRef.current?.click(); }}>
               <Icon name="folder" size={13} />选择文件夹上传
             </button>
           </div>
