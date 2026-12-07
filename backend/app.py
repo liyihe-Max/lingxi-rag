@@ -3386,4 +3386,7 @@ if os.path.isdir(_DIST):
         fp = os.path.join(_DIST, full_path)
         if full_path and os.path.isfile(fp):
             return FileResponse(fp)
-        return FileResponse(os.path.join(_DIST, "index.html"))
+        # index.html 禁缓存（2026-12-07 修：部署新版后浏览器仍跑旧 bundle 致 bug 复现）
+        return FileResponse(os.path.join(_DIST, "index.html"),
+                            headers={"Cache-Control": "no-cache, no-store, must-revalidate",
+                                     "Pragma": "no-cache", "Expires": "0"})
