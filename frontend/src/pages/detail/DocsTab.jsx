@@ -499,18 +499,23 @@ export default function DocsTab({ ds }) {
           role="button"
           tabIndex={0}
           aria-label="上传文档"
-          onClick={() => !uploading && fileRef.current?.click()}
+          onClick={() => { /* 点主体不弹选择器：文件框选不了文件夹，易误导；用下方两个明确按钮 */ }}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current?.click(); }}
           onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
           onDragLeave={() => setDrag(false)}
           onDrop={(e) => { e.preventDefault(); setDrag(false); handleDrop(e.dataTransfer); }}
         >
           <div className="dz-icon"><Icon name={uploading ? 'refresh' : 'upload'} size={22} className={uploading ? 'spin' : ''} /></div>
-          <b>{uploading ? '正在上传…' : '拖拽文件/文件夹到此处，或点击选择文件'}</b>
+          <b>{uploading ? '正在上传…' : '拖拽文件/文件夹到此处，或用下方按钮选择'}</b>
           <p>支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片；文件夹上传保留目录结构</p>
-          <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={(e) => { e.stopPropagation(); dirRef.current?.click(); }}>
-            <Icon name="folder" size={13} />选择文件夹上传
-          </button>
+          <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+            <button className="btn btn-sm" onClick={(e) => { e.stopPropagation(); fileRef.current?.click(); }}>
+              <Icon name="doc" size={13} />选择文件上传
+            </button>
+            <button className="btn btn-sm btn-primary" onClick={(e) => { e.stopPropagation(); dirRef.current?.click(); }}>
+              <Icon name="folder" size={13} />选择文件夹上传
+            </button>
+          </div>
           <input ref={fileRef} type="file" multiple accept={ACCEPT} style={{ display: 'none' }}
             onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
           <input ref={dirRef} type="file" webkitdirectory="" directory="" style={{ display: 'none' }}
