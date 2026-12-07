@@ -245,7 +245,12 @@ export default function DocsTab({ ds }) {
       const collect = (dd) => { (byDir[dd] || []).forEach((f) => all.push(f)); dirs.filter((x) => x.startsWith(dd + '/')).forEach(collect); };
       children.forEach(collect);
       const done = all.filter((f) => docStatus(f) === 'done').length;
-      out.push({ kind: 'dir', dir, depth, files: files.length, total: all.length, done, children, allIds: all.map((f) => f.id) });
+      // 文件夹字段现场聚合（2026-12-07 用户拍板）：大小=子文档求和；切片=已解析求和；
+      // 上传时间=最早一份的 create_date（上传即有，不等解析完）
+      const size = all.reduce((s, f) => s + (Number(f.size) || 0), 0);
+      const chunks = all.reduce((s, f) => s + (docStatus(f) === 'done' ? (Number(f.chunk_count) || 0) : 0), 0);
+      const dates = all.map((f) => f.create_date).filter(Boolean).sort();
+      out.push({ kind: 'dir', dir, depth, files: files.length, total: all.length, done, children, allIds: all.map((f) => f.id), size, chunks, firstDate: dates[0] || null });
       if (expanded.has(dir)) {
         children.forEach((c) => emitDir(c, depth + 1));
         files.forEach((f) => out.push({ kind: 'file', doc: f, depth: depth + 1 }));
@@ -634,7 +639,7 @@ export default function DocsTab({ ds }) {
                             </div>
                           </div>
                         </td>
-                        <td className="nowrap muted" />
+                        <td className="nowrap muted">{fmtSize(row.size)}</td>
                         <td>
                           {allDone ? <StatusBadge status="done" /> : (
                             <div className="dir-progress" title={`已解析 ${row.done}/${row.total}`}>
@@ -643,7 +648,7 @@ export default function DocsTab({ ds }) {
                             </div>
                           )}
                         </td>
-                        <td className="mono" />
+                        <td className="mono" title={`已解析文档切片合计（解析中随进度增长）`}>{row.chunks}</td>
                         {canAcl && (
                           <td>
                             <button className={`badge ${dirAcl[row.dir] ? 'badge-amber' : 'badge-gray'}`} style={{ cursor: 'pointer', border: 'none' }}
@@ -652,7 +657,7 @@ export default function DocsTab({ ds }) {
                             </button>
                           </td>
                         )}
-                        <td className="nowrap muted" />
+                        <td className="nowrap muted" title="目录内最早一份文档的上传时间">{row.firstDate ? fmtDateStr(row.firstDate) : '—'}</td>
                         <td className="nowrap">
                           {!isViewer && allDone && (
                             <button className="btn-link" onClick={() => parse(row.allIds)} title="重新解析目录内全部文档">重新解析</button>
