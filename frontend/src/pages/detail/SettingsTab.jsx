@@ -20,6 +20,7 @@ export default function SettingsTab({ ds }) {
 
   const save = async () => {
     setSaving(true);
+    toast('正在保存库设置…');
     try {
       await saveDatasetSettings(ds.id, {
         parser_config: buildParserConfig(form.chunkTokenSize, form.overlappedPercent),

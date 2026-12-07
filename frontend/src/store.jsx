@@ -227,6 +227,7 @@ export function StoreProvider({ children }) {
   }, []);
 
   const createDataset = useCallback(async (form) => {
+    showDlNotice(`正在创建知识库「${form.name}」…`);
     // 不传 description（实测 extra inputs are not permitted）；language 必须 Chinese
     // 实测：Go 版后端要求 parse_type=1（BuiltIn）+ parser_id，缺 parse_type 报 "parse_type is required"
     const body = {
@@ -241,19 +242,21 @@ export function StoreProvider({ children }) {
     toast(`知识库「${form.name}」创建成功`);
     await loadDatasets();
     return ds;
-  }, [toast, loadDatasets]);
+  }, [toast, loadDatasets, showDlNotice]);
 
   const renameDataset = useCallback(async (id, name) => {
+    toast('正在重命名…');
     await api.updateDataset(id, { name });
     toast('重命名成功');
     await loadDatasets();
   }, [toast, loadDatasets]);
 
   const deleteDataset = useCallback(async (id) => {
+    showDlNotice('正在删除知识库（含文档与解析任务清理，可能需要一会儿）…');
     await api.deleteDatasets([id]); // 批量 DELETE body，单个路径删除实测 404
     toast('知识库已删除');
     await loadDatasets();
-  }, [toast, loadDatasets]);
+  }, [toast, loadDatasets, showDlNotice]);
 
   const saveDatasetSettings = useCallback(async (id, patch) => {
     await api.updateDataset(id, patch);

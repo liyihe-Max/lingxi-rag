@@ -24,6 +24,7 @@ function DocAclModal({ ds, doc, acl, onClose, onSaved }) {
   const toggle = (arr, set, id) => set(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
   const submit = async () => {
     setBusy(true);
+    toast('正在保存文档权限…');
     try {
       await api.setDocAcl({ dataset_id: ds.id, document_id: doc.id, mode, users, groups });
       toast(mode === 'restricted' ? '已设为指定可见' : '已恢复继承上级权限');
@@ -91,6 +92,7 @@ function BatchAclModal({ ds, ids, onClose, onSaved }) {
   const toggle = (arr, set, id) => set(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
   const submit = async () => {
     setBusy(true);
+    toast(`正在批量设置 ${ids.length} 份文档权限…`);
     let ok = 0;
     for (const id of ids) {
       try {
@@ -351,6 +353,7 @@ export default function DocsTab({ ds }) {
     const arr = Array.from(files || []);
     if (!arr.length) return;
     setUploading(true);
+    showDlNotice(`正在上传 ${arr.length} 份文件…`);
     try {
       // 文件夹上传保留相对路径（webkitRelativePath），代理存映射供目录树/目录权限
       // targetDir：目录行「添加文件」指定上传到该目录下（2026-12-07）
@@ -380,6 +383,7 @@ export default function DocsTab({ ds }) {
 
   // 按方案解析：store 全局执行（写模板+提交解析），完成后刷新本页列表
   const applyPlanAndParse = async () => {
+    showDlNotice('正在应用解析方案并提交解析任务…');
     const r = await applyParsePlan();
     if (r?.ok) {
       setSelected((p) => p.filter((id) => !plan?.items.some((x) => x.doc.id === id)));
@@ -388,6 +392,7 @@ export default function DocsTab({ ds }) {
   };
 
   const parse = async (ids) => {
+    showDlNotice(`正在提交 ${ids.length} 份文档解析任务…`);
     try {
       await api.parseDocuments(ds.id, ids);
       toast(`已提交 ${ids.length} 份文档解析任务`);
@@ -873,6 +878,7 @@ function DirAclModal({ ds, dir, acl, onClose, onSaved }) {
   const toggle = (arr, set, id) => set(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
   const submit = async () => {
     setBusy(true);
+    toast('正在保存目录权限…');
     try {
       await api.setDirAcl({ dataset_id: ds.id, dir, mode, users, groups });
       toast(mode === 'restricted' ? `目录 ${dir} 已设指定可见` : `目录 ${dir} 已恢复继承`);

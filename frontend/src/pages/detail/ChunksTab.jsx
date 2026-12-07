@@ -87,6 +87,7 @@ export default function ChunksTab({ ds }) {
 
   const toggleAvailable = async (ck) => {
     setBusyId(ck.id);
+    toast(ck.available ? '正在停用切片…' : '正在启用切片…');
     try {
       await api.updateChunk(ds.id, docId, ck.id, { available: !ck.available });
       setChunks((p) => p.map((c) => (c.id === ck.id ? { ...c, available: !ck.available } : c)));
@@ -99,6 +100,7 @@ export default function ChunksTab({ ds }) {
   };
 
   const saveEdit = async (text) => {
+    toast('正在保存切片修改…');
     try {
       await api.updateChunk(ds.id, docId, editing.id, { content: text });
       toast('切片已更新');
@@ -110,6 +112,7 @@ export default function ChunksTab({ ds }) {
   };
 
   const doDelete = async (ck) => {
+    toast('正在删除切片…');
     try {
       await api.deleteChunk(ds.id, docId, ck.id);
       toast('切片已删除');
@@ -120,6 +123,7 @@ export default function ChunksTab({ ds }) {
   };
 
   const doAdd = async (text) => {
+    toast('正在新增切片…');
     try {
       await api.addChunk(ds.id, docId, text);
       toast('已新增切片');
