@@ -1,3 +1,4 @@
+from __future__ import annotations  # py3.9 兼容（92 部署机）
 # -*- coding: utf-8 -*-
 """灵犀 RAG 代理层：多用户 + 知识库级权限（P2-8）。
 
@@ -514,6 +515,22 @@ def guard_api_path(u: dict, method: str, path: str, body_bytes: bytes,
         one = q.get("id")
         if one and not can_ds(u, unquote(one[0])):
             return False, None, "无权访问该知识库"
+
+    # 会话绑库校验（2026-12-07 补安全缺口）：建会话/改会话时 dataset_ids 必须在白名单内。
+    # 引擎不认代理白名单，若不拦，member 可建绑未授权库的会话再走原生问答越权。
+    if not is_admin and body_bytes and (
+        (method == "POST" and p == "chats") or
+        (method == "PUT" and _CHAT_PATH.match(p))
+    ):
+        try:
+            j = json.loads(body_bytes)
+            kb = j.get("dataset_ids") or j.get("kb_ids")
+            if isinstance(kb, list) and kb:
+                bad = [str(x) for x in kb if str(x) not in allow]
+                if bad:
+                    return False, None, "会话绑定了未授权的知识库，请只选已授权的库"
+        except Exception:
+            pass
 
     return True, None, None
 

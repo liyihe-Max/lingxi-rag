@@ -145,6 +145,12 @@ export default function App() {
       api.me().then((r) => { if (r?.user) { api.setAuth(api.getToken(), r.user); setAuthUser(r.user); } }).catch(() => {});
     }
   }, []); // eslint-disable-line
+  // 登录后从服务端拉用户数据（2026-12-07 迁服务端）：消息/考卷/跑分/反馈跨设备同步
+  useEffect(() => {
+    if (authUser?.id) {
+      import('./sync.js').then(({ pullUserData }) => pullUserData(authUser.id)).catch(() => {});
+    }
+  }, [authUser?.id]);
 
   if (!authUser) {
     return <LoginPage onLogin={(u) => { setAuthUser(u); window.location.reload(); }} />;

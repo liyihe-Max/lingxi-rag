@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import * as api from './api.js';
+import { pushUserData, pullUserData } from './sync.js';
 import {
   CHAT_DEFAULTS, EMBEDDING_MODEL, LLM_ID, RERANK_ID, ZH_PROMPT_CONFIG,
   buildParserConfig, displayName, uid, suggestParser, parserLabel, chunkerConfig,
@@ -74,10 +75,26 @@ export function StoreProvider({ children }) {
         });
         all[msgOwner()] = slim;
         localStorage.setItem(MSG_KEY, JSON.stringify(all));
+        pushUserData(MSG_KEY, msgOwner());
       } catch { /* 存储满静默降级：不阻断问答 */ }
     }, 400);
     return () => clearTimeout(t);
   }, [messages]);
+  // 服务端拉取完成后重读消息缓存（跨设备历史）
+  useEffect(() => {
+    const onPulled = () => {
+      try {
+        const all = JSON.parse(localStorage.getItem(MSG_KEY) || '{}');
+        const mine = all[msgOwner()] || {};
+        Object.keys(mine).forEach((sid) => {
+          mine[sid] = (mine[sid] || []).map((m) => (m.streaming ? { ...m, streaming: false, stopped: true } : m));
+        });
+        setMessages(mine);
+      } catch { /* ignore */ }
+    };
+    window.addEventListener('lingxi-userdata-pulled', onPulled);
+    return () => window.removeEventListener('lingxi-userdata-pulled', onPulled);
+  }, []);
   const [models, setModels] = useState([]);
   const [toasts, setToasts] = useState([]);
   const [generating, setGenerating] = useState(false);
@@ -488,7 +505,7 @@ export function StoreProvider({ children }) {
 
   // 逐题/逐状态落盘（rows 里只存展示与导出所需字段，控制体积）
   const persistTasks = useCallback((tasks) => {
-    try { localStorage.setItem(EVAL_KEY, JSON.stringify(tasks)); }
+    try { localStorage.setItem(EVAL_KEY, JSON.stringify(tasks)); pushUserData(EVAL_KEY, api.getSavedUser()?.id); }
     catch { /* 存储满时静默降级：内存态仍在 */ }
   }, []);
   // 恢复时立即把"中断标记"落盘（loadTasks 只改了内存态）

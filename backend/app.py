@@ -1,3 +1,4 @@
+from __future__ import annotations  # py3.9 兼容（92 部署机）
 """灵犀 RAG 薄代理：配置文件保管 RAGFlow API key，前端可配置/测试连接。
 
 设计原则：
@@ -131,6 +132,33 @@ app = FastAPI(title="lingxi-rag-proxy", version="0.1.0")
 # 用户体系自建在代理层（auth.py），不动 RAGFlow 租户。权限过滤在检索层：
 # member 只见被授权的库与自己的会话；admin 全量。首启初始化 admin（见 auth.init_admin）。
 import auth as AUTH
+import userdata as UDATA
+
+
+# ---------- 服务端用户数据（2026-12-07 迁服务端）：消息/考卷/跑分/反馈 ----------
+@app.get("/rag/userdata")
+async def userdata_get(request: Request, kind: str = ""):
+    u = request.state.user
+    try:
+        if kind:
+            return {"ok": True, "kind": kind, "value": UDATA.get(u["id"], kind)}
+        return {"ok": True, "data": UDATA.get_all(u["id"])}
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+
+@app.post("/rag/userdata")
+async def userdata_put(request: Request):
+    u = request.state.user
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    kind = str(body.get("kind") or "")
+    if kind not in UDATA._KINDS:
+        return JSONResponse({"ok": False, "error": "kind 只能是 messages/testsets/evals/feedback"}, status_code=400)
+    UDATA.put(u["id"], kind, body.get("value"))
+    return {"ok": True}
 
 _ADMIN_INIT_PW = AUTH.init_admin()
 if _ADMIN_INIT_PW:
@@ -2872,3 +2900,26 @@ async def proxy(path: str, request: Request):
         headers=resp_headers,
         media_type=ctype or None,
     )
+
+
+# ---------- 前端静态托管（2026-12-07 迁服务端）：一个端口给同事用 ----------
+# 构建产物 ../frontend/dist 存在时托管；SPA 路由回退 index.html。
+# /api /rag 路由优先匹配（FastAPI 按注册顺序），静态挂载兜底不抢接口。
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
+_DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend", "dist")
+if os.path.isdir(_DIST):
+    app.mount("/assets", StaticFiles(directory=os.path.join(_DIST, "assets")), name="assets")
+    if os.path.isdir(os.path.join(_DIST, "testsets")):
+        app.mount("/testsets", StaticFiles(directory=os.path.join(_DIST, "testsets")), name="testsets")
+
+    @app.get("/{full_path:path}")
+    async def spa_fallback(full_path: str):
+        # 接口路径不走 SPA 回退（上面已注册的路由优先命中，这里只兜底页面路由）
+        if full_path.startswith(("api/", "rag/")):
+            return JSONResponse({"code": 404, "error": "Not Found"}, status_code=404)
+        fp = os.path.join(_DIST, full_path)
+        if full_path and os.path.isfile(fp):
+            return FileResponse(fp)
+        return FileResponse(os.path.join(_DIST, "index.html"))

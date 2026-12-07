@@ -30,6 +30,7 @@ export function loadFeedback() {
 function persistFb(list) {
   try {
     localStorage.setItem(FB_KEY, JSON.stringify(list.slice(0, FB_MAX)));
+    import('./sync.js').then(({ pushUserData }) => import('./api.js').then((api) => pushUserData(FB_KEY, api.getSavedUser()?.id)));
     return true;
   } catch { return false; }
 }

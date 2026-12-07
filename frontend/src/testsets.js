@@ -63,6 +63,7 @@ export function loadCustomTestsets() {
 function persist(list) {
   try {
     localStorage.setItem(LS_KEY, JSON.stringify(list));
+    import('./sync.js').then(({ pushUserData }) => import('./api.js').then((api) => pushUserData(LS_KEY, api.getSavedUser()?.id)));
     return true;
   } catch (e) {
     // 考卷体积可能较大，超配额时明确报错而不是静默丢弃
