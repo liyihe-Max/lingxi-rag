@@ -179,7 +179,23 @@ async def groups_save(request: Request):
         if not str(b.get("name") or "").strip():
             return JSONResponse({"ok": False, "error": "组名必填"}, status_code=400)
         g = ACL.create_group(b["name"], b.get("members") or [])
+    # 成员关系双向写回账号（2026-12-07 修：组列读 user.groups，只存 group.members 会显示—）
+    if b.get("members") is not None:
+        _sync_group_members(g["id"], set(b.get("members") or []))
     return {"ok": True, "group": g}
+
+
+def _sync_group_members(gid: str, member_ids: set):
+    """组.members 为真相源：把 gid 写进成员账号的 groups、从非成员账号移除。"""
+    for u in AUTH._DB["users"]:
+        gs = set(u.get("groups") or [])
+        if u["id"] in member_ids:
+            gs.add(gid)
+        else:
+            gs.discard(gid)
+        u["groups"] = sorted(gs)
+    AUTH._save()
+    ACL.mark_dirty()
 
 
 @app.post("/rag/groups-delete")
@@ -188,7 +204,10 @@ async def groups_delete(request: Request):
     if u["role"] not in ("admin", "developer"):
         return JSONResponse({"ok": False, "error": "仅管理员"}, status_code=403)
     b = await request.json()
-    ok = ACL.delete_group(str(b.get("id") or ""))
+    gid = str(b.get("id") or "")
+    ok = ACL.delete_group(gid)
+    if ok:
+        _sync_group_members(gid, set())  # 从所有账号移除该组
     return {"ok": ok}
 
 
