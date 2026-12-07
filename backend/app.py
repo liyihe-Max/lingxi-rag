@@ -3111,6 +3111,55 @@ async def proxy(path: str, request: Request):
     if new_body is not None:
         body = new_body
 
+    # 解析中也能删（2026-12-07 用户拍板）：引擎对 RUNNING 文档直接 DELETE 返回 deleted:0 静默跳过，
+    # 必须先停解析等终态再删。代理在透传前自动做：停→轮询终态(≤90s)→放行删除。
+    m_del_docs = re.match(r"^datasets/([0-9a-zA-Z_\-]{6,64})/documents$", path.strip("/"))
+    if request.method == "DELETE" and m_del_docs:
+        ds_id = m_del_docs.group(1)
+        try:
+            jb = json.loads(body) if body else {}
+            del_ids = [str(x) for x in (jb.get("ids") or []) if str(x).strip()]
+        except Exception:
+            del_ids = []
+        if del_ids:
+            c0 = _client()
+            try:
+                running = []
+                for pg in range(1, 21):
+                    lr = await c0.get(f"/api/v1/datasets/{ds_id}/documents",
+                                      params={"page": pg, "page_size": 100},
+                                      headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=30.0)
+                    if lr.status_code != 200:
+                        break
+                    dd = (lr.json().get("data") or {}).get("docs") or []
+                    for d in dd:
+                        if d.get("id") in del_ids and str(d.get("ingestion_status") or "").upper() in ("RUNNING", "SCHEDULED"):
+                            running.append(d["id"])
+                    if len(dd) < 100:
+                        break
+                if running:
+                    await c0.request("DELETE", f"/api/v1/datasets/{ds_id}/chunks",
+                                     json={"document_ids": running, "delete": False},
+                                     headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=60.0)
+                    # 轮询到终态（STOPPED/FAILED/COMPLETED/UNSTART），最多 90s
+                    for _ in range(30):
+                        await asyncio.sleep(3)
+                        still = []
+                        lr = await c0.get(f"/api/v1/datasets/{ds_id}/documents",
+                                          params={"page": 1, "page_size": 100},
+                                          headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=30.0)
+                        if lr.status_code == 200:
+                            for d in ((lr.json().get("data") or {}).get("docs") or []):
+                                if d.get("id") in running and str(d.get("ingestion_status") or "").upper() in ("RUNNING", "SCHEDULED", "STOPPING"):
+                                    still.append(d["id"])
+                        running = still
+                        if not running:
+                            break
+            except Exception:
+                pass
+            finally:
+                await c0.aclose()
+
     # 删库前先停掉该库所有进行中的解析并删除文档（2026-12-07 用户拍板：不留解析进程残留）
     # 引擎 DELETE datasets 只删库记录，解析任务/文档需显式清；顺序：停解析→删文档→删库
     if request.method == "DELETE" and path.strip("/") == "datasets":
