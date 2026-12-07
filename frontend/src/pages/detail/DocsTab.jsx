@@ -74,6 +74,80 @@ function DocAclModal({ ds, doc, acl, onClose, onSaved }) {
   );
 }
 
+// 批量权限设置（2026-12-07 用户拍板）：勾选多文档一次设继承/指定可见
+function BatchAclModal({ ds, ids, onClose, onSaved }) {
+  const { toast } = useStore();
+  const [mode, setMode] = useState('inherit');
+  const [users, setUsers] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [allUsers, setAllUsers] = useState([]);
+  const [allGroups, setAllGroups] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(0);
+  useEffect(() => {
+    api.listUsers().then((r) => setAllUsers(r?.users || [])).catch(() => {});
+    api.listGroups().then((r) => setAllGroups(r?.groups || [])).catch(() => {});
+  }, []);
+  const toggle = (arr, set, id) => set(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
+  const submit = async () => {
+    setBusy(true);
+    let ok = 0;
+    for (const id of ids) {
+      try {
+        await api.setDocAcl({ dataset_id: ds.id, document_id: id, mode, users, groups });
+        ok++; setDone(ok);
+      } catch { /* 单条失败继续，最后汇总 */ }
+    }
+    setBusy(false);
+    if (ok === ids.length) { toast(`已批量设置 ${ok} 份文档权限`); onSaved(); }
+    else toast(`成功 ${ok}/${ids.length} 份，其余失败请重试`, 'error');
+  };
+  return (
+    <Modal title={`批量权限 · ${ids.length} 份文档`} onClose={onClose} footer={
+      <>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" disabled={busy} onClick={submit}>
+          {busy ? `设置中 ${done}/${ids.length}…` : '应用到全部'}
+        </button>
+      </>
+    }>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+          <input type="radio" className="checkbox" checked={mode === 'inherit'} onChange={() => setMode('inherit')} />
+          全部恢复继承库权限
+        </label>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+          <input type="radio" className="checkbox" checked={mode === 'restricted'} onChange={() => setMode('restricted')} />
+          全部设为指定可见（仅下列用户/组）
+        </label>
+      </div>
+      {mode === 'restricted' && (
+        <>
+          <div className="field-label">可见组</div>
+          <div className="ds-picker" style={{ marginBottom: 10 }}>
+            {allGroups.length === 0 && <span className="muted" style={{ fontSize: 12 }}>暂无组</span>}
+            {allGroups.map((g) => (
+              <label key={g.id} className={`ds-pick${groups.includes(g.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={groups.includes(g.id)} onChange={() => toggle(groups, setGroups, g.id)} />
+                <span>{g.name}</span>
+              </label>
+            ))}
+          </div>
+          <div className="field-label">可见用户</div>
+          <div className="ds-picker">
+            {allUsers.filter((u) => u.role !== 'admin' && u.role !== 'developer').map((u) => (
+              <label key={u.id} className={`ds-pick${users.includes(u.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={users.includes(u.id)} onChange={() => toggle(users, setUsers, u.id)} />
+                <span>{u.username}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+}
+
 export default function DocsTab({ ds }) {
   const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
   const me = api.getSavedUser();
@@ -96,6 +170,7 @@ export default function DocsTab({ ds }) {
   const canAcl = me?.role === 'admin' || me?.role === 'developer';
   const [aclTable, setAclTable] = useState({});
   const [aclEdit, setAclEdit] = useState(null); // doc 对象
+  const [aclBatch, setAclBatch] = useState(null); // [docIds] 批量权限
   const loadAcl = useCallback(async () => {
     if (!canAcl) return;
     try {
@@ -361,6 +436,11 @@ export default function DocsTab({ ds }) {
                 <Icon name={downloading ? 'refresh' : 'download'} size={13} className={downloading ? 'spin' : ''} />批量下载
               </button>
             )}
+            {canAcl && (
+              <button className="btn btn-sm" onClick={() => setAclBatch(selected)}>
+                <Icon name="shield" size={13} />批量权限
+              </button>
+            )}
             {!isViewer && (
               <button className="btn btn-sm btn-danger" onClick={() => setConfirmDel(selected)}>
                 <Icon name="trash" size={13} />批量删除
@@ -448,6 +528,10 @@ export default function DocsTab({ ds }) {
       {aclEdit && (
         <DocAclModal ds={ds} doc={aclEdit} acl={aclTable[aclEdit.id]} onClose={() => setAclEdit(null)}
           onSaved={() => { setAclEdit(null); loadAcl(); }} />
+      )}
+      {aclBatch && (
+        <BatchAclModal ds={ds} ids={aclBatch} onClose={() => setAclBatch(null)}
+          onSaved={() => { setAclBatch(null); setSelected([]); loadAcl(); }} />
       )}
       {confirmDel && (
         <Confirm
