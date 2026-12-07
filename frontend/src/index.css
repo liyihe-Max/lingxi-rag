@@ -921,3 +921,13 @@ table.data tbody tr:hover { background: #fafcff; }
   .rl-scores { gap: 10px; }
   .rl-doc { max-width: 200px; }
 }
+
+/* 目录树条（2026-12-07 文件夹上传） */
+.dir-tree-bar { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; align-items: center; }
+.dir-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 4px 10px;
+  border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--text-2);
+}
+.dir-chip.on { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); font-weight: 600; }
+.dir-set { border: none; background: none; cursor: pointer; color: var(--text-3); display: inline-grid; place-items: center; padding: 0 0 0 2px; }
+.dir-set:hover { color: var(--primary); }

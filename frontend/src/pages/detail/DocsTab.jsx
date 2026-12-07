@@ -182,6 +182,36 @@ export default function DocsTab({ ds }) {
   // P1-5b 1b 解析方案已移到全局 store（切页不丢，2026-12-02 bug 修复）；这里只取本库的方案
   const plan = parsePlan?.dsId === ds.id ? parsePlan : null;
   const fileRef = useRef(null);
+  const dirRef = useRef(null);
+  // 目录树（2026-12-07 文件夹上传）：路径映射+目录权限+当前过滤目录
+  const [docPaths, setDocPaths] = useState({});
+  const [dirAcl, setDirAcl] = useState({});
+  const [curDir, setCurDir] = useState('');
+  const [dirEdit, setDirEdit] = useState(null);
+  const loadPaths = useCallback(async () => {
+    try {
+      const r = await api.getDocPaths(ds.id);
+      setDocPaths(r?.paths || {});
+      setDirAcl(r?.dir_acl || {});
+    } catch { /* ignore */ }
+  }, [ds.id]);
+  useEffect(() => { loadPaths(); }, [loadPaths]);
+  const dirTree = useMemo(() => {
+    const set = new Set();
+    Object.values(docPaths).forEach((p) => {
+      const parts = String(p).split('/').filter(Boolean).slice(0, -1);
+      for (let i = 1; i <= parts.length; i++) set.add(parts.slice(0, i).join('/'));
+    });
+    return [...set].sort();
+  }, [docPaths]);
+  const visibleDocs = useMemo(() => {
+    if (!curDir) return docs;
+    return docs.filter((d) => {
+      const p = docPaths[d.id] || '';
+      const dir = p.split('/').filter(Boolean).slice(0, -1).join('/');
+      return dir === curDir || dir.startsWith(curDir + '/');
+    });
+  }, [docs, curDir, docPaths]);
   const pollRef = useRef(null);
 
   const load = useCallback(async (p = page, kw = q, silent = false) => {
@@ -213,8 +243,8 @@ export default function DocsTab({ ds }) {
   }, [docs, page, q, load]);
 
   const rows = useMemo(
-    () => docs.filter((d) => statusFilter === 'all' || docStatus(d) === statusFilter),
-    [docs, statusFilter]
+    () => visibleDocs.filter((d) => statusFilter === 'all' || docStatus(d) === statusFilter),
+    [visibleDocs, statusFilter]
   );
   const doneCount = docs.filter((d) => docStatus(d) === 'done').length;
   const activeCount = docs.filter(isActiveDoc).length;
@@ -225,12 +255,14 @@ export default function DocsTab({ ds }) {
     return d && ['pending', 'failed'].includes(docStatus(d));
   });
 
-  const handleFiles = async (files) => {
+  const handleFiles = async (files, withPaths = false) => {
     const arr = Array.from(files || []);
     if (!arr.length) return;
     setUploading(true);
     try {
-      const data = await api.uploadDocuments(ds.id, arr);
+      // 文件夹上传保留相对路径（webkitRelativePath），代理存映射供目录树/目录权限
+      const paths = withPaths ? arr.map((f) => f.webkitRelativePath || f.name) : null;
+      const data = await api.uploadDocuments(ds.id, arr, paths);
       const ids = (Array.isArray(data) ? data : []).map((d) => d.id).filter(Boolean);
       toast(`已上传 ${arr.length} 份文档`);
       await load(1, q);
@@ -374,13 +406,41 @@ export default function DocsTab({ ds }) {
           onDrop={(e) => { e.preventDefault(); setDrag(false); handleFiles(e.dataTransfer.files); }}
         >
           <div className="dz-icon"><Icon name={uploading ? 'refresh' : 'upload'} size={22} className={uploading ? 'spin' : ''} /></div>
-          <b>{uploading ? '正在上传…' : '拖拽文件到此处，或点击选择文件'}</b>
-          <p>支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片，上传后可选择立即解析</p>
+          <b>{uploading ? '正在上传…' : '拖拽文件/文件夹到此处，或点击选择文件'}</b>
+          <p>支持 PDF / DOCX / XLSX / PPTX / Markdown / HTML / TXT / 图片；文件夹上传保留目录结构</p>
+          <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={(e) => { e.stopPropagation(); dirRef.current?.click(); }}>
+            <Icon name="folder" size={13} />选择文件夹上传
+          </button>
           <input ref={fileRef} type="file" multiple accept={ACCEPT} style={{ display: 'none' }}
             onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
+          <input ref={dirRef} type="file" webkitdirectory="" directory="" style={{ display: 'none' }}
+            onChange={(e) => { handleFiles(e.target.files, true); e.target.value = ''; }} />
         </div>
       )}
 
+      {dirTree.length > 0 && (
+        <div className="dir-tree-bar">
+          <button className={`dir-chip${curDir === '' ? ' on' : ''}`} onClick={() => setCurDir('')}>
+            <Icon name="database" size={12} />全部
+          </button>
+          {dirTree.map((d) => (
+            <span key={d} className={`dir-chip${curDir === d ? ' on' : ''}`} style={{ cursor: 'pointer' }}
+              onClick={() => setCurDir(d)} title={d}>
+              <Icon name="folder" size={12} />{d.split('/').pop()}
+              {dirAcl[d] && <span className="badge badge-amber" style={{ marginLeft: 4, fontSize: 10 }}>限</span>}
+              {canAcl && (
+                <button className="dir-set" title="设置目录权限" onClick={(e) => { e.stopPropagation(); setDirEdit(d); }}>
+                  <Icon name="shield" size={11} />
+                </button>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+      {dirEdit && (
+        <DirAclModal ds={ds} dir={dirEdit} acl={dirAcl[dirEdit]} onClose={() => setDirEdit(null)}
+          onSaved={() => { setDirEdit(null); loadPaths(); }} />
+      )}
       {activeCount > 0 && (
         <Banner type="blue" icon="refresh">
           解析进行中：本页已完成 <b>{doneCount}</b> / <b>{docs.length}</b> 份（共 {total} 份），每 5 秒自动刷新状态
@@ -604,5 +664,72 @@ export default function DocsTab({ ds }) {
         </Modal>
       )}
     </div>
+  );
+}
+
+// 目录权限设置（2026-12-07）：其下子目录/文档默认继承
+function DirAclModal({ ds, dir, acl, onClose, onSaved }) {
+  const { toast } = useStore();
+  const [mode, setMode] = useState(acl?.mode === 'restricted' ? 'restricted' : 'inherit');
+  const [users, setUsers] = useState(acl?.users || []);
+  const [groups, setGroups] = useState(acl?.groups || []);
+  const [allUsers, setAllUsers] = useState([]);
+  const [allGroups, setAllGroups] = useState([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.listUsers().then((r) => setAllUsers(r?.users || [])).catch(() => {});
+    api.listGroups().then((r) => setAllGroups(r?.groups || [])).catch(() => {});
+  }, []);
+  const toggle = (arr, set, id) => set(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
+  const submit = async () => {
+    setBusy(true);
+    try {
+      await api.setDirAcl({ dataset_id: ds.id, dir, mode, users, groups });
+      toast(mode === 'restricted' ? `目录 ${dir} 已设指定可见` : `目录 ${dir} 已恢复继承`);
+      onSaved();
+    } catch (e) { toast(`保存失败：${e.message}`, 'error'); setBusy(false); }
+  };
+  return (
+    <Modal title={`目录权限 · ${dir}`} onClose={onClose} footer={
+      <>
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn btn-primary" disabled={busy} onClick={submit}>{busy ? '保存中…' : '保存'}</button>
+      </>
+    }>
+      <p className="muted" style={{ fontSize: 12, marginBottom: 10 }}>其下子目录与文档默认继承本目录权限；文档仍可单独覆盖。</p>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+          <input type="radio" className="checkbox" checked={mode === 'inherit'} onChange={() => setMode('inherit')} />
+          继承上级（库或父目录）
+        </label>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
+          <input type="radio" className="checkbox" checked={mode === 'restricted'} onChange={() => setMode('restricted')} />
+          指定可见（仅下列用户/组）
+        </label>
+      </div>
+      {mode === 'restricted' && (
+        <>
+          <div className="field-label">可见组</div>
+          <div className="ds-picker" style={{ marginBottom: 10 }}>
+            {allGroups.length === 0 && <span className="muted" style={{ fontSize: 12 }}>暂无组</span>}
+            {allGroups.map((g) => (
+              <label key={g.id} className={`ds-pick${groups.includes(g.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={groups.includes(g.id)} onChange={() => toggle(groups, setGroups, g.id)} />
+                <span>{g.name}</span>
+              </label>
+            ))}
+          </div>
+          <div className="field-label">可见用户</div>
+          <div className="ds-picker">
+            {allUsers.filter((u) => u.role !== 'admin' && u.role !== 'developer').map((u) => (
+              <label key={u.id} className={`ds-pick${users.includes(u.id) ? ' on' : ''}`}>
+                <input type="checkbox" checked={users.includes(u.id)} onChange={() => toggle(users, setUsers, u.id)} />
+                <span>{u.username}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+    </Modal>
   );
 }

@@ -27,7 +27,7 @@ _PATH = os.path.join(_DIR, "acl.json")
 _LOCK = threading.Lock()
 _TTL = 300.0
 
-_DB = {"groups": [], "doc_acl": {}}
+_DB = {"groups": [], "doc_acl": {}, "doc_paths": {}, "dir_acl": {}}
 _CACHE: dict = {}  # uid -> ds_id -> {docs, dirty, ts}
 
 
@@ -38,7 +38,8 @@ def _load():
             with open(_PATH, encoding="utf-8") as f:
                 d = json.load(f)
             if isinstance(d, dict):
-                _DB = {"groups": d.get("groups") or [], "doc_acl": d.get("doc_acl") or {}}
+                _DB = {"groups": d.get("groups") or [], "doc_acl": d.get("doc_acl") or {},
+                       "doc_paths": d.get("doc_paths") or {}, "dir_acl": d.get("dir_acl") or {}}
         except Exception:
             pass
 
@@ -128,12 +129,12 @@ def set_doc_acl(ds_id: str, doc_id: str, mode: str, users: list, groups: list) -
 
 def ds_has_restriction(ds_id: str) -> bool:
     with _LOCK:
-        return bool(_DB["doc_acl"].get(ds_id))
+        return bool(_DB["doc_acl"].get(ds_id)) or bool(_DB["dir_acl"].get(ds_id))
 
 
 def any_restriction(ds_ids: list) -> bool:
     with _LOCK:
-        return any(_DB["doc_acl"].get(str(d)) for d in (ds_ids or []))
+        return any(_DB["doc_acl"].get(str(d)) or _DB["dir_acl"].get(str(d)) for d in (ds_ids or []))
 
 
 def remove_doc(ds_id: str, doc_id: str):
@@ -166,22 +167,83 @@ def mark_dirty(uid: str | None = None, ds_id: str | None = None):
                 _CACHE[u][ds]["dirty"] = True
 
 
+def _hit(a: dict, uid: str, gids: set) -> bool:
+    return uid in (a.get("users") or []) or bool(gids & set(a.get("groups") or []))
+
+
+def _effective_acl(ds_id: str, doc_id: str) -> dict | None:
+    """继承链（2026-12-07 目录级）：文档自身 → 所在目录逐级向上 → 库。
+    返回最近一级 mode=restricted 的 ACL；全 inherit 返回 None。"""
+    with _LOCK:
+        da = (_DB["doc_acl"].get(ds_id) or {}).get(doc_id)
+        if da and da.get("mode") == "restricted":
+            return da
+        path = (_DB["doc_paths"].get(ds_id) or {}).get(doc_id) or ""
+        dirs = _DB["dir_acl"].get(ds_id) or {}
+    # 路径形如 "根/一级/二级/文件.pdf"；目录键为不含文件名的前缀
+    parts = [p for p in path.split("/") if p][:-1]
+    for i in range(len(parts), 0, -1):
+        key = "/".join(parts[:i])
+        a = dirs.get(key)
+        if a and a.get("mode") == "restricted":
+            return a
+    return None
+
+
 def _compute(uid: str, ds_id: str, all_doc_ids: list, users_db: list) -> list:
-    """有权文档集：inherit 全放行；restricted 需命中用户或其组。admin/developer 全放行。"""
+    """有权文档集：沿继承链找最近 restricted；命中用户/组才放行。admin/developer 全放行。"""
     u = next((x for x in users_db if x.get("id") == uid), None)
     if not u or u.get("role") in ("admin", "developer"):
         return list(all_doc_ids)
     gids = set(u.get("groups") or [])
-    with _LOCK:
-        ds = _DB["doc_acl"].get(ds_id) or {}
     out = []
     for d in all_doc_ids:
-        a = ds.get(d)
-        if not a or a.get("mode") != "restricted":
-            out.append(d)
-        elif uid in (a.get("users") or []) or gids & set(a.get("groups") or []):
+        a = _effective_acl(ds_id, d)
+        if not a or _hit(a, uid, gids):
             out.append(d)
     return out
+
+
+# ---------- 目录路径与目录 ACL（2026-12-07 文件夹上传） ----------
+def set_doc_paths(ds_id: str, mapping: dict):
+    with _LOCK:
+        ds = _DB["doc_paths"].setdefault(ds_id, {})
+        for k, v in (mapping or {}).items():
+            ds[str(k)] = str(v)
+        _save()
+        _dirty_all()
+
+
+def get_doc_paths(ds_id: str) -> dict:
+    with _LOCK:
+        return dict(_DB["doc_paths"].get(ds_id) or {})
+
+
+def set_dir_acl(ds_id: str, dir_key: str, mode: str, users: list, groups: list) -> dict:
+    with _LOCK:
+        ds = _DB["dir_acl"].setdefault(ds_id, {})
+        if mode == "inherit":
+            ds.pop(dir_key, None)
+            if not ds:
+                _DB["dir_acl"].pop(ds_id, None)
+            a = {"mode": "inherit", "users": [], "groups": []}
+        else:
+            a = {"mode": "restricted", "users": [str(x) for x in (users or [])],
+                 "groups": [str(x) for x in (groups or [])]}
+            ds[dir_key] = a
+        _save()
+        _dirty_all()
+        return dict(a)
+
+
+def get_dir_acl_table(ds_id: str) -> dict:
+    with _LOCK:
+        return {k: dict(v) for k, v in (_DB["dir_acl"].get(ds_id) or {}).items()}
+
+
+def dir_has_restriction(ds_id: str) -> bool:
+    with _LOCK:
+        return bool(_DB["dir_acl"].get(ds_id))
 
 
 def allowed_docs(uid: str, ds_id: str, all_doc_ids: list, users_db: list) -> list:
@@ -206,6 +268,17 @@ def sync_user(uid: str, ds_ids: list, docs_by_ds: dict, users_db: list) -> dict:
                                              "total": len(docs_by_ds.get(ds) or [])}
         stats[ds] = {"allowed": len(docs), "total": len(docs_by_ds.get(ds) or [])}
     return stats
+
+
+def doc_denied(uid: str, ds_id: str, doc_id: str, users_db: list) -> bool:
+    """单文档判定（纵深防御用）：沿继承链 restricted 且不命中 → True。"""
+    u = next((x for x in users_db if x.get("id") == uid), None)
+    if not u or u.get("role") in ("admin", "developer"):
+        return False
+    a = _effective_acl(ds_id, doc_id)
+    if not a:
+        return False
+    return not _hit(a, uid, set(u.get("groups") or []))
 
 
 def filter_payload(uid: str, ds_id: str, all_doc_ids: list, users_db: list) -> dict:

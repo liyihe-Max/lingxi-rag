@@ -239,6 +239,31 @@ async def doc_acl_set(request: Request):
     return {"ok": True, "acl": a}
 
 
+@app.get("/rag/doc-paths")
+async def doc_paths_get(request: Request, dataset_id: str = ""):
+    u = request.state.user
+    err = AUTH.guard_doc_query(u, dataset_id.strip())
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
+    return {"ok": True, "paths": ACL.get_doc_paths(dataset_id),
+            "dir_acl": ACL.get_dir_acl_table(dataset_id) if u["role"] in ("admin", "developer") else {}}
+
+
+@app.post("/rag/dir-acl")
+async def dir_acl_set(request: Request):
+    u = request.state.user
+    if u["role"] not in ("admin", "developer"):
+        return JSONResponse({"ok": False, "error": "仅管理员可设目录权限"}, status_code=403)
+    b = await request.json()
+    ds = str(b.get("dataset_id") or "")
+    key = str(b.get("dir") or "").strip("/")
+    if not ds or not key:
+        return JSONResponse({"ok": False, "error": "缺 dataset_id/dir"}, status_code=400)
+    mode = "restricted" if b.get("mode") == "restricted" else "inherit"
+    a = ACL.set_dir_acl(ds, key, mode, b.get("users") or [], b.get("groups") or [])
+    return {"ok": True, "acl": a}
+
+
 @app.post("/rag/acl-sync")
 async def acl_sync(request: Request):
     """同步权限按钮：强制重算该账号有权文档集并返回统计。"""
@@ -1861,14 +1886,8 @@ def _extract_text(data: bytes, filename: str) -> dict:
     raise ValueError(f"暂不支持「{ext or '未知'}」格式的源文件提取，请手动下载核对")
 
 def _acl_doc_denied(u: dict, ds_id: str, doc_id: str) -> bool:
-    """文档级 ACL 判定（2026-12-07）：restricted 且用户/组都不命中 → True。"""
-    if u.get("role") in ("admin", "developer"):
-        return False
-    da = ACL.get_doc_acl(ds_id, doc_id)
-    if da.get("mode") != "restricted":
-        return False
-    gids = set(u.get("groups") or [])
-    return u["id"] not in (da.get("users") or []) and not (gids & set(da.get("groups") or []))
+    """文档级 ACL 判定（2026-12-07，含目录继承链）：最近 restricted 且不命中 → True。"""
+    return ACL.doc_denied(u["id"], ds_id, doc_id, AUTH._DB["users"])
 
 
 @app.get("/rag/doc-raw")
@@ -1885,12 +1904,9 @@ async def doc_raw(request: Request, dataset_id: str = "", document_id: str = "")
         return JSONResponse({"ok": False, "error": "当前账号无下载/预览权限，请联系管理员"}, status_code=403)
     if not ds_id or not doc_id:
         return JSONResponse({"ok": False, "error": "缺少 dataset_id / document_id"}, status_code=400)
-    # 文档级 ACL：restricted 且不在有权集 → 403（2026-12-07）
-    da = ACL.get_doc_acl(ds_id, doc_id)
-    if da.get("mode") == "restricted" and u["role"] not in ("admin", "developer"):
-        gids = set(u.get("groups") or [])
-        if u["id"] not in (da.get("users") or []) and not (gids & set(da.get("groups") or [])):
-            return JSONResponse({"ok": False, "error": "无权访问该文档"}, status_code=403)
+    # 文档级 ACL（含目录继承链）：无权 → 403（2026-12-07）
+    if _acl_doc_denied(u, ds_id, doc_id):
+        return JSONResponse({"ok": False, "error": "无权访问该文档"}, status_code=403)
     client = _client()
     try:
         r = await client.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}",
@@ -3105,8 +3121,34 @@ async def proxy(path: str, request: Request):
                         data["docs"] = kept
                         data["total"] = len(kept)
                         content = json.dumps(j, ensure_ascii=False).encode("utf-8")
-            elif request.method in ("POST", "DELETE") and re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents", p):
-                # 上传/删文档改变权限真相 → 标脏
+            elif request.method == "POST" and re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents$", p):
+                # 文件夹上传：响应文档 id 与请求 multipart 的 paths 字段按序对应存映射
+                ds_id = p.split("/")[1]
+                ACL.mark_dirty(ds_id=ds_id)
+                try:
+                    ctype0 = request.headers.get("content-type", "")
+                    if "multipart/form-data" in ctype0:
+                        # 轻量 multipart 解析：只取 name="paths" 的文本段（py3.13 无 cgi）
+                        m_b = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype0)
+                        boundary = (m_b.group(1) or m_b.group(2)).encode() if m_b else b""
+                        paths = []
+                        if boundary:
+                            for seg in body.split(b"--" + boundary):
+                                if b'name="paths"' in seg and b"\r\n\r\n" in seg:
+                                    val = seg.split(b"\r\n\r\n", 1)[1]
+                                    val = val.rstrip(b"\r\n-")
+                                    paths.append(val.decode("utf-8", "ignore"))
+                        new_docs = data if isinstance(data, list) else (data or {}).get("docs") or []
+                        if paths and new_docs:
+                            mapping = {}
+                            for i, d in enumerate(new_docs):
+                                if i < len(paths) and d.get("id"):
+                                    mapping[d["id"]] = paths[i]
+                            if mapping:
+                                ACL.set_doc_paths(ds_id, mapping)
+                except Exception:
+                    pass
+            elif request.method == "DELETE" and re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents", p):
                 ACL.mark_dirty(ds_id=p.split("/")[1])
                 if request.method == "DELETE":
                     try:

@@ -141,9 +141,13 @@ export const deleteDatasets = (ids) =>
 export const listDocuments = (dsId, page = 1, size = 30, keywords = '') =>
   request(`/api/v1/datasets/${dsId}/documents?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`);
 
-export const uploadDocuments = (dsId, files) => {
+export const uploadDocuments = (dsId, files, paths = null) => {
   const fd = new FormData();
-  files.forEach((f) => fd.append('file', f));
+  files.forEach((f, i) => {
+    fd.append('file', f);
+    // 文件夹上传：保留相对路径（代理存 doc_id→路径 映射，2026-12-07）
+    if (paths && paths[i]) fd.append('paths', paths[i]);
+  });
   return request(`/api/v1/datasets/${dsId}/documents`, { method: 'POST', formData: fd, timeout: 120000 });
 };
 
@@ -380,3 +384,7 @@ export const listGroups = () => request('/rag/groups');
 export const saveGroup = (body) => request('/rag/groups', { method: 'POST', body });
 export const deleteGroup = (id) => request('/rag/groups-delete', { method: 'POST', body: { id } });
 export const aclSync = (uid) => request('/rag/acl-sync', { method: 'POST', body: { uid }, timeout: 60000 });
+
+// ---------- 目录路径/目录权限（2026-12-07 文件夹上传） ----------
+export const getDocPaths = (dsId) => request(`/rag/doc-paths?dataset_id=${encodeURIComponent(dsId)}`);
+export const setDirAcl = (body) => request('/rag/dir-acl', { method: 'POST', body });
