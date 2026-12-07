@@ -195,7 +195,7 @@ export function normalizeCites(text) {
 
 // 轻量 Markdown 渲染：段落、列表、粗体、行内代码、[ID:n] 引用角标。
 // n 为 0 起下标（兼容历史 1 起）；refs 缺失时退化为纯文本 [n]，不报错。
-export function Markdown({ text, refs, onCite, streaming }) {
+export function Markdown({ text, refs, onCite, streaming, hotIdx = null }) {
   const shown = streaming ? (text || '') : normalizeCites(text);
   const inline = (s, keyBase) => {
     const parts = [];
@@ -211,7 +211,7 @@ export function Markdown({ text, refs, onCite, streaming }) {
         const ref = resolveRef(refs, idx);
         if (ref) {
           parts.push(
-            <button key={`${keyBase}-${k++}`} className="cite-chip" onClick={() => onCite?.(ref, idx)} title={`查看引用 ${idx} 的切片原文`} aria-label={`引用 ${idx}`}>
+            <button key={`${keyBase}-${k++}`} className={`cite-chip${hotIdx === idx ? ' hot' : ''}`} onClick={() => onCite?.(ref, idx)} title={`查看引用 ${idx} 的切片原文`} aria-label={`引用 ${idx}`}>
               {idx}
             </button>
           );

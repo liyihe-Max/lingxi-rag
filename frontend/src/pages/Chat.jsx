@@ -318,10 +318,18 @@ function AnswerProgress({ msg }) {
   }, [hasText]);
   if (gone) return null;
   const fading = hasText;
-  // 只保留前端可真实观测的两段（2026-12-04 用户拍板去掉"组装证据"：
-  // 服务端组装是毫秒级，前端观测不到独立区间，留着必现假阶段）
   const stage = hasText ? 2 : hits > 0 ? 1 : 0;
   const labels = ['理解问题', '检索知识库'];
+  // 思考过程描述（2026-12-07 用户拍板）：随真实阶段切换文案，淡入动画。
+  // 增强链路用 enhMeta 真实信息（改写版本数/扩窗档位）；原生链路用通用描述。
+  const enh = msg.enhMeta;
+  const rewN = enh?.rewrite?.queries?.length || 0;
+  const winN = enh?.expand?.window || 0;
+  const desc = hasText ? '正在逐句组织答案，引用角标可点开核对原文…'
+    : hits > 0 ? (winN > 0 ? `命中 ${hits} 个切片，正在带出相邻片段扩充上下文（前后各 ${winN}）…` : `命中 ${hits} 个切片，正在筛选最相关的证据…`)
+    : rewN > 0 ? `已把问题改写成 ${rewN} 个检索版本，正在多路检索知识库…`
+    : msg.enhUsed?.rewrite ? '正在把问题改写成多个规范检索版本…'
+    : '正在理解问题，并在知识库中检索相关内容…';
   return (
     <div className={`ans-progress${fading ? ' fade' : ''}`}>
       <div className="ans-stages">
@@ -331,6 +339,7 @@ function AnswerProgress({ msg }) {
           </span>
         ))}
       </div>
+      <div className="ans-desc" key={desc}>{desc}</div>
       <div className="ans-track">
         <div className="ans-fill" style={{ width: `${pct}%` }}>
           {!fading && <span className="ans-shine" />}
@@ -342,6 +351,8 @@ function AnswerProgress({ msg }) {
 
 function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
   const [panelOpen, setPanelOpen] = useState(false);
+  // 切片↔角标联动（2026-12-07 用户拍板）：悬停被引用的切片时，正文对应角标变深
+  const [hotIdx, setHotIdx] = useState(null);
   // P1-7 反馈：挂载时读 localStorage 恢复（刷新后按钮状态不丢）
   const [fb, setFb] = useState(() => getFeedbackByMsg(msg.id));
   const [downOpen, setDownOpen] = useState(false);
@@ -389,7 +400,7 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
               </div>
             </div>
           ) : msg.content ? (
-            <Markdown text={msg.content} refs={refs} onCite={onCite} streaming={msg.streaming} />
+            <Markdown text={msg.content} refs={refs} onCite={onCite} streaming={msg.streaming} hotIdx={hotIdx} />
           ) : msg.queueAhead > 0 ? (
             <span className="queue-box">
               <Icon name="clock" size={14} style={{ verticalAlign: -2 }} />
@@ -442,7 +453,8 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
               <span style={{ marginLeft: 'auto' }}>{panelOpen ? '收起 ▲' : '展开 ▼'}</span>
             </button>
             {panelOpen && refs.map((r, i) => (
-              <div key={r.id || i} className="cite-item" role="button" tabIndex={0} onClick={() => onCite(r, i)} onKeyDown={(e) => { if (e.key === 'Enter') onCite(r, i); }}>
+              <div key={r.id || i} className="cite-item" role="button" tabIndex={0} onClick={() => onCite(r, i)} onKeyDown={(e) => { if (e.key === 'Enter') onCite(r, i); }}
+                onMouseEnter={() => setHotIdx(i)} onMouseLeave={() => setHotIdx(null)}>
                 <span className="ci-idx">[ID:{i}]</span>
                 <div style={{ minWidth: 0 }}>
                   <div className="ci-text">{r.content}</div>
