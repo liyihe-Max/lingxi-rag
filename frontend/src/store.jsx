@@ -240,6 +240,13 @@ export function StoreProvider({ children }) {
       const chats = Array.isArray(data?.chats) ? data.chats : [];
       setSessions(chats);
       setActiveSessionId((prev) => (prev && chats.some((c) => c.id === prev) ? prev : chats[0]?.id || null));
+      // 存量会话提示词同步（2026-12-07）：system 缺角标句末约束的静默补齐，每会话只补一次
+      chats.forEach((c) => {
+        const sys = c.prompt_config?.system || '';
+        if (sys && !sys.includes('禁止插在词语中间')) {
+          api.updateChat(c.id, { prompt_config: { ...c.prompt_config, system: ZH_PROMPT_CONFIG.system } }).catch(() => {});
+        }
+      });
     } catch (e) {
       setSessions([]);
       toast(`会话加载失败：${e.message}`, 'error');

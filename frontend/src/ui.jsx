@@ -149,9 +149,64 @@ export function FileIcon({ name }) {
   return <span className="file-icon" style={{ background: bg, color }}>{label}</span>;
 }
 
+// 引用角标位置规整（2026-12-07 用户拍板）：模型有时把 [ID:n] 插在词语/句子中间
+// （如"国 [ID:0] 家公园"），渲染前挪到本句句末标点之后；只改渲染位置不改原文。
+// 流式期间不规整（半句话还没写完，挪动会跳），完成后一次性规整。
+export function normalizeCites(text) {
+  const s = String(text || '');
+  const re = /\[ID:\d+\]/g;
+  const moves = [];
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const start = m.index, end = start + m[0].length;
+    const before = s[start - 1] || '';
+    const after = s[end] || '';
+    // 已在句末标点后（前字符是标点）或行尾/段尾：不动
+    if ('。！？；;!?'.includes(before) || after === '' || after === '\n') continue;
+    // 找本句结束标点（跳过后续连续角标），把角标插到标点之后
+    let i = end;
+    while (i < s.length) {
+      const ch = s[i];
+      if ('。！？；;!?'.includes(ch)) { moves.push({ start, end, insertAt: i + 1 }); break; }
+      if (ch === '\n') { moves.push({ start, end, insertAt: i }); break; }
+      i++;
+    }
+    if (i >= s.length) moves.push({ start, end, insertAt: s.length });
+  }
+  if (!moves.length) return s;
+  let out = '';
+  let cursor = 0;
+  const inserts = {};
+  moves.forEach((mv) => {
+    out += s.slice(cursor, mv.start);
+    cursor = mv.end;
+    (inserts[mv.insertAt] = inserts[mv.insertAt] || []).push(s.slice(mv.start, mv.end));
+  });
+  out += s.slice(cursor);
+  // 从后往前插，避免位移
+  const positions = Object.keys(inserts).map(Number).sort((a, b) => b - a);
+  // 注意：out 已是删除角标后的文本，insertAt 基于原文坐标，需重建
+  let rebuilt = '';
+  cursor = 0;
+  const orig = s;
+  const removed = moves.map((mv) => [mv.start, mv.end]);
+  const mapPos = (p) => {
+    let shift = 0;
+    removed.forEach(([a, b]) => { if (b <= p) shift += b - a; else if (a < p) shift += p - a; });
+    return p - shift;
+  };
+  positions.forEach((p) => {
+    const np = mapPos(p);
+    rebuilt = out.slice(0, np) + inserts[p].join('') + out.slice(np);
+    out = rebuilt;
+  });
+  return out;
+}
+
 // 轻量 Markdown 渲染：段落、列表、粗体、行内代码、[ID:n] 引用角标。
 // n 为 0 起下标（兼容历史 1 起）；refs 缺失时退化为纯文本 [n]，不报错。
 export function Markdown({ text, refs, onCite, streaming }) {
+  const shown = streaming ? (text || '') : normalizeCites(text);
   const inline = (s, keyBase) => {
     const parts = [];
     const regex = /(\*\*[^*]+\*\*|`[^`]+`|\[ID:\d+\])/g;
@@ -181,7 +236,7 @@ export function Markdown({ text, refs, onCite, streaming }) {
   };
 
   const blocks = [];
-  const lines = (text || '').split('\n');
+  const lines = shown.split('\n');
   let listBuf = [];
   let paraBuf = [];
   const flushPara = () => {
