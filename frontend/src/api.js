@@ -137,40 +137,49 @@ export async function fetchDocBlob(dsId, docId) {
   return res.blob();
 }
 
-// 多文档打包 zip 下载（保留目录结构，2026-12-07 文件夹下载）
-// entries: [{id, name, path}]；zipName 由调用方带下载时间戳
+// 同步触发 zip 下载（2026-12-07）：必须在点击手势调用栈内调用，
+// 异步回调里触发会被部分内核吞掉（不落下载列表）。服务端 attachment 供文件名。
+export function triggerZipDownload(dsId, entries, zipName) {
+  const url = `${API_BASE}/rag/doc-zip-get?dataset_id=${encodeURIComponent(dsId)}`
+    + `&zip_name=${encodeURIComponent(zipName)}&ids=${encodeURIComponent(entries.map((e) => e.id).join(','))}`
+    + `&paths=${encodeURIComponent(JSON.stringify(entries.map((e) => e.path || e.name || e.id)))}`
+    + `&token=${encodeURIComponent(getToken() || '')}`;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = zipName.endsWith('.zip') ? zipName : `${zipName}.zip`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 10000);
+}
+
+// 多文档打包 zip 下载（2026-12-07 改服务端打包）：
+// 浏览器 blob+a.click 在部分内核不落下载列表（实测 tmp 无名文件）；
+// 改代理 /rag/doc-zip 服务端 zipfile 打包 + Content-Disposition attachment，
+// 原生 HTTP 下载必进浏览器下载列表且文件名正确。保留目录结构。
 export async function downloadDocsZip(dsId, entries, zipName, onProgress) {
-  const JSZip = (await import('jszip')).default;
-  const zip = new JSZip();
-  const used = new Set();
-  let okN = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    try {
-      const blob = await fetchDocBlob(dsId, e.id);
-      // 相对路径（含子目录）；无路径用文件名；同名加序号防覆盖
-      let rel = (e.path || e.name || e.id).replace(/^\/+/, '');
-      if (used.has(rel)) {
-        const dot = rel.lastIndexOf('.');
-        rel = dot > 0 ? `${rel.slice(0, dot)}(${i})${rel.slice(dot)}` : `${rel}(${i})`;
-      }
-      used.add(rel);
-      zip.file(rel, blob);
-      okN++;
-    } catch (err) {
-      // 单份失败不中断，最后汇总
-      if (onProgress) onProgress(i + 1, entries.length, e.name, err);
-      continue;
-    }
-    if (onProgress) onProgress(i + 1, entries.length, e.name, null);
-  }
-  if (!okN) throw new Error('全部文件下载失败');
-  if (onProgress) onProgress(okN, entries.length, null, null, 'zipping');
-  const out = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-  // blob 显式带 zip MIME，防浏览器嗅探成 octet-stream 丢 .zip 后缀（2026-12-07）
-  const zipBlob = new Blob([out], { type: 'application/zip' });
-  triggerBrowserDownload(zipBlob, zipName.endsWith('.zip') ? zipName : `${zipName}.zip`);
-  return okN;
+  if (onProgress) onProgress(0, entries.length, null, null, 'fetching');
+  // 关键（2026-12-07 实测两轮）：fetch→blob→a.click 仍走 blob 下载通道，
+  // 该内核不落下载列表（Downloads 里只有无名 .tmp）。唯一可靠路径是
+  // 隐藏 iframe 直接导航到 GET 下载地址：原生 HTTP attachment 响应由
+  // 浏览器下载管理器接管，必进下载列表且文件名正确。服务端打包不预取。
+  const url = `${API_BASE}/rag/doc-zip-get?dataset_id=${encodeURIComponent(dsId)}`
+    + `&zip_name=${encodeURIComponent(zipName)}&ids=${encodeURIComponent(entries.map((e) => e.id).join(','))}`
+    + `&paths=${encodeURIComponent(JSON.stringify(entries.map((e) => e.name || e.id)))}`
+    + `&token=${encodeURIComponent(getToken() || '')}`;
+  if (onProgress) onProgress(entries.length, entries.length, null, null, 'zipping');
+  // 用户手势内同步点击真实 <a download>（2026-12-07 四轮实测）：
+  // 异步回调里的 a.click / iframe / 顶层导航在该内核都被吞或落无名 tmp。
+  // 唯一可靠：点击事件的同步调用栈里 append+click 带 download 属性的链接，
+  // 浏览器按"用户发起的下载"接管进下载管理器；服务端 attachment 供文件名。
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = zipName.endsWith('.zip') ? zipName : `${zipName}.zip`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 10000);
+  return entries.length;
 }
 
 // ---------- 代理管理接口 ----------

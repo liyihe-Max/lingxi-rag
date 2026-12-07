@@ -30,7 +30,7 @@ import asyncio
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import Response, StreamingResponse, JSONResponse
 
 # ---- 配置（全部来自环境变量 / .env，不写死凭据） ----
 def _load_dotenv():
@@ -365,6 +365,9 @@ async def require_login(request: Request, call_next):
         h = request.headers.get("authorization", "")
         if h.lower().startswith("bearer "):
             tok = h[7:].strip()
+    # 下载导航（iframe/新标签）带不了 header：仅 doc-zip-get 允许 query token（2026-12-07）
+    if not tok and p.startswith("/rag/doc-zip-get"):
+        tok = request.query_params.get("token", "")
     u = AUTH.user_from_token(tok)
     if not u:
         return JSONResponse({"code": 401, "error": "未登录或登录已过期"}, status_code=401)
@@ -1888,6 +1891,89 @@ def _extract_text(data: bytes, filename: str) -> dict:
 def _acl_doc_denied(u: dict, ds_id: str, doc_id: str) -> bool:
     """文档级 ACL 判定（2026-12-07，含目录继承链）：最近 restricted 且不命中 → True。"""
     return ACL.doc_denied(u["id"], ds_id, doc_id, AUTH._DB["users"])
+
+
+@app.get("/rag/doc-zip-get")
+async def doc_zip_get(request: Request, dataset_id: str = "", ids: str = "", paths: str = "", zip_name: str = "download.zip"):
+    """GET 版打包下载（2026-12-07）：供 iframe 原生导航触发浏览器下载管理器。
+    ids 逗号分隔；paths 为 JSON 数组与 ids 同序。权限校验同 POST 版。"""
+    id_list = [x for x in ids.split(",") if x.strip()]
+    try:
+        path_list = json.loads(paths) if paths else []
+    except Exception:
+        path_list = []
+    entries = [{"id": d, "path": path_list[i] if i < len(path_list) else d} for i, d in enumerate(id_list)]
+    return await doc_zip_impl(request, {"dataset_id": dataset_id, "entries": entries, "zip_name": zip_name})
+
+
+@app.post("/rag/doc-zip")
+async def doc_zip(request: Request):
+    return await doc_zip_impl(request, await request.json())
+
+
+async def doc_zip_impl(request: Request, b: dict):
+    """服务端打包下载（2026-12-07 修浏览器 blob 下载不落下载列表）：
+    代理逐份取源文件→zipfile 打包→Content-Disposition attachment 流式回。
+    原生 HTTP 下载必进浏览器下载列表且带正确文件名。
+    权限：库白名单+下载权限+逐文档 ACL（与单文件下载同口径）。"""
+    u = request.state.user
+    ds_id = str(b.get("dataset_id") or "").strip()
+    entries = b.get("entries") or []  # [{id, path}]
+    zip_name = str(b.get("zip_name") or "download.zip")
+    err = AUTH.guard_doc_query(u, ds_id)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=403)
+    if not AUTH.can_download(u):
+        return JSONResponse({"ok": False, "error": "当前账号无下载/预览权限，请联系管理员"}, status_code=403)
+    if not ds_id or not entries:
+        return JSONResponse({"ok": False, "error": "缺少 dataset_id / entries"}, status_code=400)
+    import zipfile, io
+    from urllib.parse import quote
+    buf = io.BytesIO()
+    used = set()
+    ok_n = 0
+    client = _client()
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            for i, e in enumerate(entries):
+                doc_id = str(e.get("id") or "").strip()
+                if not doc_id or _acl_doc_denied(u, ds_id, doc_id):
+                    continue
+                try:
+                    r = await client.get(f"/api/v1/datasets/{ds_id}/documents/{doc_id}",
+                                         headers={"Authorization": f"Bearer {CFG['api_key']}"},
+                                         timeout=180.0, follow_redirects=True)
+                    if r.status_code != 200:
+                        continue
+                    rel = str(e.get("path") or e.get("name") or doc_id).lstrip("/")
+                    if rel in used:
+                        dot = rel.rfind(".")
+                        rel = f"{rel[:dot]}({i}){rel[dot:]}" if dot > 0 else f"{rel}({i})"
+                    used.add(rel)
+                    zf.writestr(rel, r.content)
+                    ok_n += 1
+                except Exception:
+                    continue
+    finally:
+        await client.aclose()
+    if not ok_n:
+        return JSONResponse({"ok": False, "error": "全部文件下载失败"}, status_code=502)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", zip_name)
+    if not safe.endswith(".zip"):
+        safe += ".zip"
+    buf.seek(0)
+    # 流式回（2026-12-07）：大 zip 整块读进内存会撑爆小内存机；分块 yield
+    def _iter():
+        while True:
+            chunk = buf.read(1024 * 512)
+            if not chunk:
+                break
+            yield chunk
+    return StreamingResponse(_iter(), media_type="application/zip", headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(safe)}",
+        "X-Zip-Count": str(ok_n),
+        "X-Zip-Total": str(len(entries)),
+    })
 
 
 @app.get("/rag/doc-raw")

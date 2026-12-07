@@ -422,49 +422,39 @@ export default function DocsTab({ ds }) {
 
   // 源文件下载（2026-12-04 用户拍板：单文件在行操作、批量在工具栏）。
   // 批量逐个触发浏览器下载，间隔 400ms 防浏览器拦截多文件。
-  const downloadDocs = async (ids, zipBase = null) => {
+  const downloadDocs = (ids, zipBase = null) => {
     if (downloading) return;
-    setDownloading(true);
-    // 点击立即显示进度（2026-12-07 用户拍板：不能等几秒才有反馈）
-    setDlProgress(ids.length === 1 ? '正在下载源文件…' : `开始下载 ${ids.length} 份源文件…`);
-    try {
-      if (ids.length === 1) {
-        // 单文件直接下载
-        const d = docs.find((x) => x.id === ids[0]);
-        await api.downloadDocument(ds.id, ids[0], d?.name);
-        setDlProgress('');
-        return;
-      }
-      // 多文件/文件夹：打包 zip 保留目录结构，命名带下载时间（2026-12-07 用户拍板）
+    // 多文件：必须在点击手势同步栈内触发下载链接（异步后触发被内核吞）
+    if (ids.length > 1) {
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
       const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
       const base = (zipBase || displayName(ds.name) || '知识库').replace(/[\\/:*?"<>|]/g, '_');
+      const zipName = `${base}_下载_${stamp}.zip`;
       const entries = ids.map((id) => {
         const d = docs.find((x) => x.id === id);
         return { id, name: d?.name || id, path: docPaths[id] || d?.name || id };
       });
-      let failed = [];
-      const okNHint = { current: 0 };
-      const zipName = `${base}_下载_${stamp}.zip`;
-      setDlProgress(`正在下载 ${ids.length} 份源文件…`);
-      const okN = await api.downloadDocsZip(ds.id, entries, zipName, (i, total, name, err, phase) => {
-        if (err) failed.push(name);
-        setDlProgress(phase === 'zipping' ? `下载完成，正在打包 ${okNHint.current}/${total} 份…` : `正在下载 ${i}/${total} 份…`);
-        okNHint.current = i;
-      });
-      setDlProgress('');
-      if (failed.length) toast(`${okN} 份已打包，${failed.length} 份失败：${failed.slice(0, 3).join('、')}`, 'error');
-      else toast(`已下载 ${zipName}（浏览器下载列表可见，zip 保留目录结构）`);
-    } catch (e) {
-      setDlProgress('');
-      toast(`下载失败：${e.message}`, 'error');
-    } finally {
-      setDownloading(false);
-      setDlProgress('');
+      api.triggerZipDownload(ds.id, entries, zipName); // 同步 append+click
+      setDownloading(true);
+      setDlProgress(`已开始下载 ${ids.length} 份（服务端打包中，浏览器下载列表可见进度）…`);
+      setTimeout(() => { setDownloading(false); setDlProgress(''); }, 8000);
+      return;
     }
+    setDownloading(true);
+    setDlProgress('正在下载源文件…');
+    (async () => {
+      try {
+        const d = docs.find((x) => x.id === ids[0]);
+        await api.downloadDocument(ds.id, ids[0], d?.name);
+      } catch (e) {
+        toast(`下载失败：${e.message}`, 'error');
+      } finally {
+        setDownloading(false);
+        setDlProgress('');
+      }
+    })();
   };
-
   const toggleAll = () => {
     setSelected(allChecked ? selected.filter((id) => !rows.some((r) => r.id === id)) : [...new Set([...selected, ...rows.map((r) => r.id)])]);
   };
