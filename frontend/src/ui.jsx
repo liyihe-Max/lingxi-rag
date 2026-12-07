@@ -154,51 +154,41 @@ export function FileIcon({ name }) {
 // 流式期间不规整（半句话还没写完，挪动会跳），完成后一次性规整。
 export function normalizeCites(text) {
   const s = String(text || '');
-  const re = /\[ID:\d+\]/g;
-  const moves = [];
+  const PUNCT = '。！？；;!?';
+  // 1) 摘出所有角标，记录原文位置；正文去掉角标
+  const cites = [];
+  let plain = '';
+  let cursor = 0;
+  const re = /\[ID:(\d+)\]/g;
   let m;
   while ((m = re.exec(s)) !== null) {
-    const start = m.index, end = start + m[0].length;
-    const before = s[start - 1] || '';
-    const after = s[end] || '';
-    // 已在句末标点后（前字符是标点）或行尾/段尾：不动
-    if ('。！？；;!?'.includes(before) || after === '' || after === '\n') continue;
-    // 找本句结束标点（跳过后续连续角标），把角标插到标点之后
-    let i = end;
-    while (i < s.length) {
-      const ch = s[i];
-      if ('。！？；;!?'.includes(ch)) { moves.push({ start, end, insertAt: i + 1 }); break; }
-      if (ch === '\n') { moves.push({ start, end, insertAt: i }); break; }
-      i++;
-    }
-    if (i >= s.length) moves.push({ start, end, insertAt: s.length });
+    plain += s.slice(cursor, m.index);
+    cites.push({ id: m[1], plainPos: plain.length });
+    cursor = m.index + m[0].length;
   }
-  if (!moves.length) return s;
-  let out = '';
-  let cursor = 0;
-  const inserts = {};
-  moves.forEach((mv) => {
-    out += s.slice(cursor, mv.start);
-    cursor = mv.end;
-    (inserts[mv.insertAt] = inserts[mv.insertAt] || []).push(s.slice(mv.start, mv.end));
-  });
-  out += s.slice(cursor);
-  // 从后往前插，避免位移
-  const positions = Object.keys(inserts).map(Number).sort((a, b) => b - a);
-  // 注意：out 已是删除角标后的文本，insertAt 基于原文坐标，需重建
-  let rebuilt = '';
-  cursor = 0;
-  const orig = s;
-  const removed = moves.map((mv) => [mv.start, mv.end]);
-  const mapPos = (p) => {
-    let shift = 0;
-    removed.forEach(([a, b]) => { if (b <= p) shift += b - a; else if (a < p) shift += p - a; });
-    return p - shift;
+  plain += s.slice(cursor);
+  if (!cites.length) return s;
+  // 2) 每个角标归属句子：plainPos 之前最近的句末标点/换行 = 上一句结尾；
+  //    若角标紧跟句末标点（plainPos 前一字符是标点）归上一句；否则归"下一个句末标点"那句。
+  const groups = new Map(); // anchor(插入坐标) -> Set(ids)
+  const addG = (anchor, id) => {
+    if (!groups.has(anchor)) groups.set(anchor, new Set());
+    groups.get(anchor).add(id);
   };
-  positions.forEach((p) => {
-    const np = mapPos(p);
-    rebuilt = out.slice(0, np) + inserts[p].join('') + out.slice(np);
-    out = rebuilt;
+  cites.forEach((c) => {
+    const prevCh = c.plainPos > 0 ? plain[c.plainPos - 1] : '';
+    if (PUNCT.includes(prevCh)) { addG(c.plainPos, c.id); return; }
+    // 向前找本句结束标点（角标在句中/词中）
+    let i = c.plainPos;
+    while (i < plain.length && !PUNCT.includes(plain[i]) && plain[i] !== '\n') i++;
+    addG(i < plain.length && PUNCT.includes(plain[i]) ? i + 1 : i, c.id);
+  });
+  // 3) 重建：按 anchor 从后往前插入去重后的角标串
+  const anchors = [...groups.keys()].sort((a, b) => b - a);
+  let out = plain;
+  anchors.forEach((a) => {
+    const ids = [...groups.get(a)];
+    out = out.slice(0, a) + ids.map((id) => `[ID:${id}]`).join('') + out.slice(a);
   });
   return out;
 }
