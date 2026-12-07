@@ -198,6 +198,15 @@ export default function DocsTab({ ds }) {
     } catch { /* ignore */ }
   }, [ds.id]);
   useEffect(() => { loadPaths(); }, [loadPaths]);
+  // 防线（2026-12-07）：列表里出现 paths 表没有的文档时补拉映射（上传响应存映射与列表渲染竞态）
+  useEffect(() => {
+    if (!docs.length) return;
+    const missing = docs.some((d) => docPaths[d.id] === undefined);
+    if (missing) {
+      const t = setTimeout(() => loadPaths(), 800);
+      return () => clearTimeout(t);
+    }
+  }, [docs, docPaths, loadPaths]);
   const dirTree = useMemo(() => {
     const set = new Set();
     Object.values(docPaths).forEach((p) => {
@@ -287,7 +296,7 @@ export default function DocsTab({ ds }) {
     clearInterval(pollRef.current);
     const hasActive = docs.some(isActiveDoc);
     if (hasActive) {
-      pollRef.current = setInterval(() => load(page, q, true), 5000);
+      pollRef.current = setInterval(() => { load(page, q, true); loadPaths(); }, 5000);
     }
     return () => clearInterval(pollRef.current);
   }, [docs, page, q, load]);
@@ -354,6 +363,9 @@ export default function DocsTab({ ds }) {
       const data = await api.uploadDocuments(ds.id, arr, paths);
       const ids = (Array.isArray(data) ? data : []).map((d) => d.id).filter(Boolean);
       toast(`已上传 ${arr.length} 份文档`);
+      // 先拉路径映射再拉文档列表（2026-12-07 修：上传后文件拍平不显示文件夹——
+      // 列表先渲染时 docPaths 还是旧的，新文档无路径被当根级散文件）
+      await loadPaths();
       await load(1, q);
       setPage(1);
       if (ids.length) setParsePrompt(ids); // 不自动触发解析，弹「立即解析 / 稍后」
