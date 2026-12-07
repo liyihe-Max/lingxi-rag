@@ -931,3 +931,11 @@ table.data tbody tr:hover { background: #fafcff; }
 .dir-chip.on { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); font-weight: 600; }
 .dir-set { border: none; background: none; cursor: pointer; color: var(--text-3); display: inline-grid; place-items: center; padding: 0 0 0 2px; }
 .dir-set:hover { color: var(--primary); }
+
+/* 目录行+文件夹解析进度（2026-12-07 树形展示） */
+.dir-row { background: var(--surface); }
+.dir-row:hover { background: var(--primary-soft); }
+.dir-toggle { border: none; background: none; cursor: pointer; color: var(--text-3); display: inline-grid; place-items: center; padding: 2px; }
+.dir-progress { position: relative; width: 110px; height: 14px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.dir-progress-fill { position: absolute; inset: 0 auto 0 0; background: var(--primary); border-radius: 999px; transition: width .3s; }
+.dir-progress span { position: relative; font-size: 10px; font-weight: 600; color: var(--text-2); display: grid; place-items: center; height: 100%; }

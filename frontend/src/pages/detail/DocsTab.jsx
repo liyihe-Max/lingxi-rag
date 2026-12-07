@@ -212,6 +212,43 @@ export default function DocsTab({ ds }) {
       return dir === curDir || dir.startsWith(curDir + '/');
     });
   }, [docs, curDir, docPaths]);
+  // 树形展示（2026-12-07 用户拍板）：文件夹作为一行可展开，进度=已解析文件数/总数
+  const [expanded, setExpanded] = useState(() => new Set());
+  const treeRows = useMemo(() => {
+    const byDir = {};
+    visibleDocs.forEach((d) => {
+      const parts = String(docPaths[d.id] || '').split('/').filter(Boolean);
+      const dir = parts.slice(0, -1).join('/');
+      (byDir[dir] = byDir[dir] || []).push(d);
+    });
+    const dirs = Object.keys(byDir).filter(Boolean).sort();
+    const out = [];
+    const emitted = new Set();
+    const emitDir = (dir, depth) => {
+      if (emitted.has(dir)) return;
+      // 先_emit_父目录保证层级顺序
+      const parts = dir.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        const anc = parts.slice(0, i).join('/');
+        if (!emitted.has(anc)) emitDir(anc, i - 1);
+      }
+      emitted.add(dir);
+      const children = dirs.filter((x) => x.startsWith(dir + '/') && x.split('/').length === dir.split('/').length + 1);
+      const files = byDir[dir] || [];
+      const all = [...files];
+      const collect = (dd) => { (byDir[dd] || []).forEach((f) => all.push(f)); dirs.filter((x) => x.startsWith(dd + '/')).forEach(collect); };
+      children.forEach(collect);
+      const done = all.filter((f) => docStatus(f) === 'done').length;
+      out.push({ kind: 'dir', dir, depth, files: files.length, total: all.length, done, children });
+      if (expanded.has(dir)) {
+        children.forEach((c) => emitDir(c, depth + 1));
+        files.forEach((f) => out.push({ kind: 'file', doc: f, depth: depth + 1 }));
+      }
+    };
+    dirs.filter((d) => !d.includes('/')).forEach((d) => emitDir(d, 0));
+    (byDir[''] || []).forEach((f) => out.push({ kind: 'file', doc: f, depth: 0 }));
+    return out;
+  }, [visibleDocs, docPaths, expanded]);
   const pollRef = useRef(null);
 
   const load = useCallback(async (p = page, kw = q, silent = false) => {
@@ -567,13 +604,55 @@ export default function DocsTab({ ds }) {
                 {rows.length === 0 && (
                   <tr><td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--text-3)' }}>暂无符合条件的文档</td></tr>
                 )}
-                {rows.map((doc) => {
+                {treeRows.map((row) => {
+                  if (row.kind === 'dir') {
+                    const pct = row.total ? Math.round((row.done / row.total) * 100) : 0;
+                    const open = expanded.has(row.dir);
+                    return (
+                      <tr key={'dir:' + row.dir} className="dir-row">
+                        <td />
+                        <td>
+                          <div className="file-cell" style={{ paddingLeft: row.depth * 18 }}>
+                            <button className="dir-toggle" onClick={() => setExpanded((p) => { const n = new Set(p); if (n.has(row.dir)) n.delete(row.dir); else n.add(row.dir); return n; })} aria-label={open ? '收起' : '展开'}>
+                              <Icon name="chevron" size={12} style={{ transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }} />
+                            </button>
+                            <Icon name="folder" size={16} style={{ color: 'var(--primary)' }} />
+                            <div>
+                              <div className="file-name" style={{ fontWeight: 600 }}>{row.dir.split('/').pop()}</div>
+                              <div className="file-sub">{row.total} 份文档 · 已解析 {row.done}</div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="nowrap muted">—</td>
+                        <td>
+                          <div className="dir-progress" title={`已解析 ${row.done}/${row.total}`}>
+                            <div className="dir-progress-fill" style={{ width: `${pct}%` }} />
+                            <span>{pct}%</span>
+                          </div>
+                        </td>
+                        <td className="mono">—</td>
+                        {canAcl && (
+                          <td>
+                            <button className={`badge ${dirAcl[row.dir] ? 'badge-amber' : 'badge-gray'}`} style={{ cursor: 'pointer', border: 'none' }}
+                              title="点击设置目录可见范围（其下继承）" onClick={() => setDirEdit(row.dir)}>
+                              {dirAcl[row.dir] ? '指定可见' : '继承上级'}
+                            </button>
+                          </td>
+                        )}
+                        <td className="nowrap muted">—</td>
+                        <td className="nowrap">
+                          {canAcl && <button className="btn-link" onClick={() => setDirEdit(row.dir)}>权限</button>}
+                        </td>
+                      </tr>
+                    );
+                  }
+                  const doc = row.doc;
                   const st = docStatus(doc);
                   return (
                     <tr key={doc.id}>
                       <td><input type="checkbox" className="checkbox" checked={selected.includes(doc.id)} onChange={() => toggleOne(doc.id)} aria-label={`选择 ${doc.name}`} /></td>
                       <td>
-                        <div className="file-cell">
+                        <div className="file-cell" style={{ paddingLeft: row.depth * 18 }}>
                           <FileIcon name={doc.name} />
                           <div>
                             <div className="file-name">{doc.name}</div>
