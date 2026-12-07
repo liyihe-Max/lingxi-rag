@@ -154,6 +154,7 @@ export default function DocsTab({ ds }) {
   const isViewer = me?.role === 'viewer';
   const canDownload = (me?.role === 'admin' || me?.role === 'developer') || (me?.role !== 'viewer' && me?.download !== false);
   const [downloading, setDownloading] = useState(false);
+  const [dlProgress, setDlProgress] = useState(''); // 下载/打包进度单行文案（2026-12-07 用户拍板：不要多条 toast）
   const [docs, setDocs] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -441,13 +442,19 @@ export default function DocsTab({ ds }) {
         return { id, name: d?.name || id, path: docPaths[id] || d?.name || id };
       });
       let failed = [];
-      const okN = await api.downloadDocsZip(ds.id, entries, `${base}_下载_${stamp}.zip`, (i, total, name, err) => {
+      const okNHint = { current: 0 };
+      const zipName = `${base}_下载_${stamp}.zip`;
+      setDlProgress(`正在下载 ${ids.length} 份源文件…`);
+      const okN = await api.downloadDocsZip(ds.id, entries, zipName, (i, total, name, err, phase) => {
         if (err) failed.push(name);
-        if (i % 3 === 0 || i === total) toast(`打包中 ${i}/${total}…`);
+        setDlProgress(phase === 'zipping' ? `下载完成，正在打包 ${okNHint.current}/${total} 份…` : `正在下载 ${i}/${total} 份…`);
+        okNHint.current = i;
       });
+      setDlProgress('');
       if (failed.length) toast(`${okN} 份已打包，${failed.length} 份失败：${failed.slice(0, 3).join('、')}`, 'error');
-      else toast(`已打包下载 ${okN} 份源文件（zip 保留目录结构）`);
+      else toast(`已下载 ${zipName}（浏览器下载列表可见，zip 保留目录结构）`);
     } catch (e) {
+      setDlProgress('');
       toast(`下载失败：${e.message}`, 'error');
     } finally {
       setDownloading(false);
@@ -588,6 +595,7 @@ export default function DocsTab({ ds }) {
               <button className="btn btn-sm" disabled={downloading} onClick={() => downloadDocs(selected)}>
                 <Icon name={downloading ? 'refresh' : 'download'} size={13} className={downloading ? 'spin' : ''} />批量下载
               </button>
+              {dlProgress && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{dlProgress}</span>}
             )}
             {canAcl && (
               <button className="btn btn-sm" onClick={() => setAclBatch(selected)}>

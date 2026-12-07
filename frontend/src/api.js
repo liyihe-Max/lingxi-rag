@@ -157,15 +157,20 @@ export async function downloadDocsZip(dsId, entries, zipName, onProgress) {
     if (onProgress) onProgress(i + 1, entries.length, e.name, null);
   }
   if (!okN) throw new Error('全部文件下载失败');
+  if (onProgress) onProgress(okN, entries.length, null, null, 'zipping');
   const out = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-  const url = URL.createObjectURL(out);
+  // blob 显式带 zip MIME，防浏览器嗅探成 octet-stream 丢 .zip 后缀（2026-12-07）
+  const zipBlob = new Blob([out], { type: 'application/zip' });
+  const url = URL.createObjectURL(zipBlob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = zipName;
+  a.download = zipName.endsWith('.zip') ? zipName : `${zipName}.zip`;
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 8000);
+  // 延迟释放：部分浏览器点击后异步取流，立即 revoke 会下成无名 download 文件
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
   return okN;
 }
 
