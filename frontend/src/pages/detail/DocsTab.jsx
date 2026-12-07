@@ -255,6 +255,39 @@ export default function DocsTab({ ds }) {
     return d && ['pending', 'failed'].includes(docStatus(d));
   });
 
+  // 拖拽文件夹：dataTransfer.files 对文件夹给 0 项，须走 items+webkitGetAsEntry 递归（2026-12-07 修）
+  const readEntry = (entry, prefix, out) => new Promise((resolve) => {
+    if (entry.isFile) {
+      entry.file((f) => {
+        try { Object.defineProperty(f, 'webkitRelativePath', { value: prefix + entry.name }); } catch { /* ignore */ }
+        out.push(f);
+        resolve();
+      }, () => resolve());
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const readBatch = () => reader.readEntries(async (entries) => {
+        if (!entries.length) return resolve();
+        for (const en of entries) await readEntry(en, prefix + entry.name + '/', out);
+        readBatch();
+      }, () => resolve());
+      readBatch();
+    } else resolve();
+  });
+  const handleDrop = async (dt) => {
+    const items = Array.from(dt.items || []);
+    const entries = items.map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean);
+    if (entries.length && entries.some((en) => en.isDirectory)) {
+      const out = [];
+      for (const en of entries) await readEntry(en, '', out);
+      // 只收支持的扩展名
+      const ok = out.filter((f) => ACCEPT.split(',').some((ext) => f.name.toLowerCase().endsWith(ext.trim())));
+      if (!ok.length) { toast('文件夹内没有支持格式的文件', 'error'); return; }
+      handleFiles(ok, true);
+    } else {
+      handleFiles(dt.files);
+    }
+  };
+
   const handleFiles = async (files, withPaths = false) => {
     const arr = Array.from(files || []);
     if (!arr.length) return;
@@ -403,7 +436,7 @@ export default function DocsTab({ ds }) {
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileRef.current?.click(); }}
           onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
           onDragLeave={() => setDrag(false)}
-          onDrop={(e) => { e.preventDefault(); setDrag(false); handleFiles(e.dataTransfer.files); }}
+          onDrop={(e) => { e.preventDefault(); setDrag(false); handleDrop(e.dataTransfer); }}
         >
           <div className="dz-icon"><Icon name={uploading ? 'refresh' : 'upload'} size={22} className={uploading ? 'spin' : ''} /></div>
           <b>{uploading ? '正在上传…' : '拖拽文件/文件夹到此处，或点击选择文件'}</b>
