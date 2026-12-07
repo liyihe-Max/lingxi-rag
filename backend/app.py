@@ -3041,6 +3041,50 @@ async def rag_answer(request: Request):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
+def _purge_ds_residue(ds_id: str) -> None:
+    """删库后清代理侧残留（2026-12-07）：doc-text 缓存文件、该库出题 job、会话 ds 缓存。"""
+    # doc-text 缓存（{ds}_{doc}.v2.json）
+    try:
+        for fn in os.listdir(DOC_TEXT_DIR):
+            if fn.startswith(ds_id + "_"):
+                os.remove(os.path.join(DOC_TEXT_DIR, fn))
+    except Exception:
+        pass
+    # 出题 job（内存+落盘）：dataset_ids 含该库的 job 标记取消并删盘
+    try:
+        for jid in list(_GEN_JOBS.keys()):
+            job = _GEN_JOBS.get(jid) or {}
+            if str(job.get("dataset_id") or "") == ds_id or ds_id in (job.get("dataset_ids") or []):
+                job["status"] = "cancelled"
+                _save_job(job)
+                _GEN_JOBS.pop(jid, None)
+                try:
+                    os.remove(_job_path(jid))
+                except Exception:
+                    pass
+        for fn in os.listdir(GEN_JOBS_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                j = json.load(open(os.path.join(GEN_JOBS_DIR, fn), encoding="utf-8"))
+                if str(j.get("dataset_id") or "") == ds_id or ds_id in (j.get("dataset_ids") or []):
+                    os.remove(os.path.join(GEN_JOBS_DIR, fn))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # 会话 ds 缓存：剔除该库
+    try:
+        for cid in list(_CHAT_DS_CACHE.keys()):
+            ids = [x for x in (_CHAT_DS_CACHE.get(cid) or []) if x != ds_id]
+            if ids:
+                _CHAT_DS_CACHE[cid] = ids
+            else:
+                _CHAT_DS_CACHE.pop(cid, None)
+    except Exception:
+        pass
+
+
 @app.api_route(
     "/api/v1/{path:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -3066,6 +3110,43 @@ async def proxy(path: str, request: Request):
         return JSONResponse({"code": 403, "message": "无权访问该文档"}, status_code=403)
     if new_body is not None:
         body = new_body
+
+    # 删库前先停掉该库所有进行中的解析并删除文档（2026-12-07 用户拍板：不留解析进程残留）
+    # 引擎 DELETE datasets 只删库记录，解析任务/文档需显式清；顺序：停解析→删文档→删库
+    if request.method == "DELETE" and path.strip("/") == "datasets":
+        try:
+            jb = json.loads(body) if body else {}
+            del_ids = [str(x) for x in (jb.get("ids") or []) if str(x).strip()]
+        except Exception:
+            del_ids = []
+        if del_ids:
+            c0 = _client()
+            try:
+                for ds_id in del_ids:
+                    doc_ids = []
+                    for pg in range(1, 21):
+                        lr = await c0.get(f"/api/v1/datasets/{ds_id}/documents",
+                                          params={"page": pg, "page_size": 100},
+                                          headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=30.0)
+                        if lr.status_code != 200:
+                            break
+                        dd = (lr.json().get("data") or {}).get("docs") or []
+                        doc_ids += [d["id"] for d in dd if d.get("id")]
+                        if len(dd) < 100:
+                            break
+                    if doc_ids:
+                        # 停止解析（引擎 DELETE chunks = 取消解析任务，实测 code 0）
+                        await c0.request("DELETE", f"/api/v1/datasets/{ds_id}/chunks",
+                                         json={"document_ids": doc_ids},
+                                         headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=60.0)
+                        # 删除文档（含切片/索引）
+                        await c0.request("DELETE", f"/api/v1/datasets/{ds_id}/documents",
+                                         json={"ids": doc_ids},
+                                         headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=120.0)
+            except Exception:
+                pass  # 清理失败不阻断删库主流程；引擎删库本身仍会兜底
+            finally:
+                await c0.aclose()
 
     fwd_headers = {
         k: v for k, v in request.headers.items()
@@ -3251,8 +3332,10 @@ async def proxy(path: str, request: Request):
                 try:
                     jb = json.loads(body) if body else {}
                     for did in (jb.get("ids") or []):
-                        AUTH.unbind_dataset_everywhere(str(did))
-                        ACL.remove_ds(str(did))
+                        did = str(did)
+                        AUTH.unbind_dataset_everywhere(did)
+                        ACL.remove_ds(did)
+                        _purge_ds_residue(did)
                 except Exception:
                     pass
             elif request.method == "POST" and p == "datasets" and isinstance(data, dict) and data.get("id"):
