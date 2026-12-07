@@ -792,6 +792,7 @@ export default function DocsTab({ ds }) {
       {plan && (
         <Modal
           title="解析方案（已自动选择，可改）"
+          movable
           onClose={() => { dismissParsePlan(); setParsePrompt(null); }}
           footer={
             <>

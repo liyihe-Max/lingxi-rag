@@ -2,8 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import Icon from './icons.jsx';
 import { resolveRef } from './lib.js';
 
-export function Modal({ title, onClose, children, footer, wide }) {
+export function Modal({ title, onClose, children, footer, wide, movable }) {
   const ref = useRef(null);
+  // 可移动+可调节大小（2026-12-07 用户拍板：解析方案弹窗）
+  const [pos, setPos] = useState(null); // {x,y} 左上角；null=居中
+  const [size, setSize] = useState(null); // {w,h}；null=默认
+  const dragRef = useRef(null);
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', onKey);
@@ -11,10 +15,49 @@ export function Modal({ title, onClose, children, footer, wide }) {
     first?.focus();
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
+  useEffect(() => {
+    if (!movable) return undefined;
+    const onMove = (e) => {
+      const d = dragRef.current;
+      if (!d) return;
+      if (d.mode === 'move') {
+        setPos({ x: Math.min(Math.max(0, d.x0 + e.clientX - d.mx), window.innerWidth - 120),
+                 y: Math.min(Math.max(0, d.y0 + e.clientY - d.my), window.innerHeight - 60) });
+      } else {
+        setSize({ w: Math.min(Math.max(420, d.w0 + e.clientX - d.mx), window.innerWidth - 16),
+                  h: Math.min(Math.max(280, d.h0 + e.clientY - d.my), window.innerHeight - 16) });
+      }
+    };
+    const onUp = () => { dragRef.current = null; document.body.style.userSelect = ''; };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+    return () => { document.removeEventListener('mousemove', onMove); document.removeEventListener('mouseup', onUp); };
+  }, [movable]);
+  const startDrag = (e) => {
+    if (!movable || e.target.closest('button')) return;
+    const r = ref.current.getBoundingClientRect();
+    dragRef.current = { mode: 'move', mx: e.clientX, my: e.clientY, x0: r.left, y0: r.top };
+    setPos({ x: r.left, y: r.top });
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+  };
+  const startResize = (e) => {
+    const r = ref.current.getBoundingClientRect();
+    dragRef.current = { mode: 'resize', mx: e.clientX, my: e.clientY, w0: r.width, h0: r.height };
+    if (!pos) setPos({ x: r.left, y: r.top });
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  const style = movable ? {
+    position: 'fixed', margin: 0,
+    ...(pos ? { left: pos.x, top: pos.y } : { left: '50%', top: '50%', transform: 'translate(-50%,-50%)' }),
+    ...(size ? { width: size.w, height: size.h, maxWidth: 'none', maxHeight: 'none' } : {}),
+  } : undefined;
   return (
     <div className="modal-mask" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
-        <div className="modal-head">
+      <div className={`modal${wide ? ' wide' : ''}${movable ? ' movable' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref} style={style}>
+        <div className="modal-head" onMouseDown={startDrag} style={movable ? { cursor: 'move' } : undefined}>
           <h3>{title}</h3>
           <button className="btn btn-ghost btn-icon" onClick={onClose} aria-label="关闭">
             <Icon name="close" size={16} />
@@ -22,6 +65,7 @@ export function Modal({ title, onClose, children, footer, wide }) {
         </div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
+        {movable && <div className="modal-resize" onMouseDown={startResize} title="拖拽调节大小" />}
       </div>
     </div>
   );
