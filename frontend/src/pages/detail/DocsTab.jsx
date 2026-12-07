@@ -595,8 +595,8 @@ export default function DocsTab({ ds }) {
               <button className="btn btn-sm" disabled={downloading} onClick={() => downloadDocs(selected)}>
                 <Icon name={downloading ? 'refresh' : 'download'} size={13} className={downloading ? 'spin' : ''} />批量下载
               </button>
-              {dlProgress && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{dlProgress}</span>}
             )}
+            {dlProgress && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{dlProgress}</span>}
             {canAcl && (
               <button className="btn btn-sm" onClick={() => setAclBatch(selected)}>
                 <Icon name="shield" size={13} />批量权限
