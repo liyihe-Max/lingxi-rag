@@ -183,6 +183,8 @@ export default function DocsTab({ ds }) {
   const plan = parsePlan?.dsId === ds.id ? parsePlan : null;
   const fileRef = useRef(null);
   const dirRef = useRef(null);
+  const dirFileRef = useRef(null); // 目录行「添加文件」选择器
+  const [uploadDir, setUploadDir] = useState(''); // 目标目录（空=根）
   // 目录树（2026-12-07 文件夹上传）：路径映射+目录权限+当前过滤目录
   const [docPaths, setDocPaths] = useState({});
   const [dirAcl, setDirAcl] = useState({});
@@ -336,13 +338,19 @@ export default function DocsTab({ ds }) {
     }
   };
 
-  const handleFiles = async (files, withPaths = false) => {
+  const handleFiles = async (files, withPaths = false, targetDir = '') => {
     const arr = Array.from(files || []);
     if (!arr.length) return;
     setUploading(true);
     try {
       // 文件夹上传保留相对路径（webkitRelativePath），代理存映射供目录树/目录权限
-      const paths = withPaths ? arr.map((f) => f.webkitRelativePath || f.name) : null;
+      // targetDir：目录行「添加文件」指定上传到该目录下（2026-12-07）
+      const paths = (withPaths || targetDir)
+        ? arr.map((f) => {
+            const rel = withPaths ? (f.webkitRelativePath || f.name) : f.name;
+            return targetDir ? `${targetDir}/${rel}` : rel;
+          })
+        : null;
       const data = await api.uploadDocuments(ds.id, arr, paths);
       const ids = (Array.isArray(data) ? data : []).map((d) => d.id).filter(Boolean);
       toast(`已上传 ${arr.length} 份文档`);
@@ -507,6 +515,8 @@ export default function DocsTab({ ds }) {
             onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
           <input ref={dirRef} type="file" webkitdirectory="" directory="" style={{ display: 'none' }}
             onChange={(e) => { handleFiles(e.target.files, true); e.target.value = ''; }} />
+          <input ref={dirFileRef} type="file" multiple accept={ACCEPT} style={{ display: 'none' }}
+            onChange={(e) => { handleFiles(e.target.files, false, uploadDir); e.target.value = ''; setUploadDir(''); }} />
         </div>
       )}
 
@@ -670,6 +680,9 @@ export default function DocsTab({ ds }) {
                         )}
                         <td className="nowrap muted" title="目录内最早一份文档的上传时间">{row.firstDate ? fmtDateStr(row.firstDate) : '—'}</td>
                         <td className="nowrap">
+                          {!isViewer && (
+                            <button className="btn-link" onClick={() => { setUploadDir(row.dir); dirFileRef.current?.click(); }} title="上传文件到该目录下（保留目录结构，可立即解析）">添加文件</button>
+                          )}
                           {!isViewer && allDone && (
                             <button className="btn-link" onClick={() => parse(row.allIds)} title="重新解析目录内全部文档">重新解析</button>
                           )}

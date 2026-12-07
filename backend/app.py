@@ -3246,6 +3246,15 @@ async def proxy(path: str, request: Request):
             elif request.method == "GET" and p == "chats":
                 AUTH.filter_chats_payload(u, data)
                 content = json.dumps(j, ensure_ascii=False).encode("utf-8")
+            elif request.method == "DELETE" and p == "datasets":
+                # 删库后清理所有账号授权残留（2026-12-07 修：计数把已删库算上）
+                try:
+                    jb = json.loads(body) if body else {}
+                    for did in (jb.get("ids") or []):
+                        AUTH.unbind_dataset_everywhere(str(did))
+                        ACL.remove_ds(str(did))
+                except Exception:
+                    pass
             elif request.method == "POST" and p == "datasets" and isinstance(data, dict) and data.get("id"):
                 AUTH.bind_dataset(data["id"], u)
             elif request.method == "POST" and p == "chats" and isinstance(data, dict) and data.get("id"):

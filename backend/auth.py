@@ -338,6 +338,18 @@ def update_user(uid: str, *, role=None, datasets=None, password=None,
     return public_user(u), None
 
 
+def unbind_dataset_everywhere(ds_id: str) -> None:
+    """删库后从所有账号授权列表移除该库（2026-12-07）。"""
+    dirty = False
+    for u in _DB["users"]:
+        ds = u.get("datasets") or []
+        if ds_id in ds:
+            u["datasets"] = [x for x in ds if x != ds_id]
+            dirty = True
+    if dirty:
+        _save()
+
+
 def delete_user(uid: str) -> str | None:
     u = _user(uid)
     if not u:

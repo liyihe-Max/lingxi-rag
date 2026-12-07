@@ -137,6 +137,16 @@ def any_restriction(ds_ids: list) -> bool:
         return any(_DB["doc_acl"].get(str(d)) or _DB["dir_acl"].get(str(d)) for d in (ds_ids or []))
 
 
+def remove_ds(ds_id: str) -> None:
+    """删库后清该库全部 ACL/路径/目录权限（2026-12-07）。"""
+    with _LOCK:
+        _DB["doc_acl"].pop(ds_id, None)
+        _DB.get("doc_paths", {}).pop(ds_id, None)
+        _DB.get("dir_acl", {}).pop(ds_id, None)
+        _save()
+    mark_dirty(ds_id=ds_id)
+
+
 def remove_doc(ds_id: str, doc_id: str):
     with _LOCK:
         ds = _DB["doc_acl"].get(ds_id)

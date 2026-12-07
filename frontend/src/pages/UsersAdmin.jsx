@@ -17,7 +17,8 @@ function UserFormModal({ user, datasets, groups = [], onClose, onSaved, toast })
   const [password, setPassword] = useState('');
   const [role, setRole] = useState(user?.role || 'editor');
   const [download, setDownload] = useState(user ? user.download !== false : true);
-  const [picked, setPicked] = useState(() => new Set(user?.datasets || []));
+  const liveDsIds = new Set(datasets.map((d) => d.id));
+  const [picked, setPicked] = useState(() => new Set((user?.datasets || []).filter((id) => liveDsIds.has(id))));
   const [gpicked, setGpicked] = useState(() => new Set(user?.groups || []));
   const [busy, setBusy] = useState(false);
 
@@ -142,7 +143,10 @@ function ResetPwModal({ user, onClose, onSaved, toast }) {
 // 授权知识库单元格：非 admin 可点开勾选（即时保存）；admin 恒显示「所有知识库」
 function DsCell({ user, datasets, onSaved, toast }) {
   const [open, setOpen] = useState(false);
-  const [picked, setPicked] = useState(() => new Set(user.datasets || []));
+  // 已删除的库不计入（2026-12-07 修：删库后账号 datasets 残留旧 id，计数虚高）
+  const liveIds = new Set(datasets.map((d) => d.id));
+  const validPicked = (arr) => new Set((arr || []).filter((id) => liveIds.has(id)));
+  const [picked, setPicked] = useState(() => validPicked(user.datasets));
   const [busy, setBusy] = useState(false);
   if (user.role === 'admin' || user.role === 'developer') return <span className="muted">所有知识库</span>;
   const toggle = (id) => setPicked((p) => {
@@ -166,8 +170,8 @@ function DsCell({ user, datasets, onSaved, toast }) {
   };
   return (
     <>
-      <button className="btn-link" onClick={() => { setPicked(new Set(user.datasets || [])); setOpen(true); }}>
-        {(user.datasets || []).length === 0 ? <span className="muted">未授权 · 点击设置</span> : `${user.datasets.length} 个库 · 点击修改`}
+      <button className="btn-link" onClick={() => { setPicked(validPicked(user.datasets)); setOpen(true); }}>
+        {validPicked(user.datasets).size === 0 ? <span className="muted">未授权 · 点击设置</span> : `${validPicked(user.datasets).size} 个库 · 点击修改`}
       </button>
       {open && (
         <Modal title={`授权知识库 · ${user.username}`} onClose={() => setOpen(false)} wide footer={
