@@ -107,14 +107,22 @@ export async function downloadDocument(dsId, docId, name) {
     throw new Error(msg);
   }
   const blob = await res.blob();
+  triggerBrowserDownload(blob, name || 'document');
+}
+
+// 统一浏览器下载触发（2026-12-07 修"下载列表里没有"）：
+// 同步派发 MouseEvent（部分内核对 .click() 的下载属性处理不稳）；
+// a 标签与 blob URL 长存活（120s），防大文件异步取流被掐成无名 download。
+export function triggerBrowserDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = name || 'document';
+  a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
   document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 120000);
 }
 
 // 取源文件 Blob（供打包 zip / 预览用，2026-12-07）
@@ -161,16 +169,7 @@ export async function downloadDocsZip(dsId, entries, zipName, onProgress) {
   const out = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
   // blob 显式带 zip MIME，防浏览器嗅探成 octet-stream 丢 .zip 后缀（2026-12-07）
   const zipBlob = new Blob([out], { type: 'application/zip' });
-  const url = URL.createObjectURL(zipBlob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = zipName.endsWith('.zip') ? zipName : `${zipName}.zip`;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  // 延迟释放：部分浏览器点击后异步取流，立即 revoke 会下成无名 download 文件
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  triggerBrowserDownload(zipBlob, zipName.endsWith('.zip') ? zipName : `${zipName}.zip`);
   return okN;
 }
 

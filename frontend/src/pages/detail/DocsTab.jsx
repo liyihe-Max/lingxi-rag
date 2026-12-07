@@ -425,11 +425,14 @@ export default function DocsTab({ ds }) {
   const downloadDocs = async (ids, zipBase = null) => {
     if (downloading) return;
     setDownloading(true);
+    // 点击立即显示进度（2026-12-07 用户拍板：不能等几秒才有反馈）
+    setDlProgress(ids.length === 1 ? '正在下载源文件…' : `开始下载 ${ids.length} 份源文件…`);
     try {
       if (ids.length === 1) {
         // 单文件直接下载
         const d = docs.find((x) => x.id === ids[0]);
         await api.downloadDocument(ds.id, ids[0], d?.name);
+        setDlProgress('');
         return;
       }
       // 多文件/文件夹：打包 zip 保留目录结构，命名带下载时间（2026-12-07 用户拍板）
@@ -458,6 +461,7 @@ export default function DocsTab({ ds }) {
       toast(`下载失败：${e.message}`, 'error');
     } finally {
       setDownloading(false);
+      setDlProgress('');
     }
   };
 
@@ -493,6 +497,12 @@ export default function DocsTab({ ds }) {
 
   return (
     <div>
+      {dlProgress && (
+        <div className="dl-progress-pill">
+          <Icon name="refresh" size={13} className="spin" />
+          <span>{dlProgress}</span>
+        </div>
+      )}
       {!isViewer && (
         <div
           className={`dropzone${drag ? ' drag' : ''}`}
@@ -596,7 +606,6 @@ export default function DocsTab({ ds }) {
                 <Icon name={downloading ? 'refresh' : 'download'} size={13} className={downloading ? 'spin' : ''} />批量下载
               </button>
             )}
-            {dlProgress && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{dlProgress}</span>}
             {canAcl && (
               <button className="btn btn-sm" onClick={() => setAclBatch(selected)}>
                 <Icon name="shield" size={13} />批量权限
