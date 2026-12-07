@@ -26,7 +26,7 @@ function DocAclModal({ ds, doc, acl, onClose, onSaved }) {
     setBusy(true);
     try {
       await api.setDocAcl({ dataset_id: ds.id, document_id: doc.id, mode, users, groups });
-      toast(mode === 'restricted' ? '已设为指定可见' : '已恢复继承库权限');
+      toast(mode === 'restricted' ? '已设为指定可见' : '已恢复继承上级权限');
       onSaved();
     } catch (e) { toast(`保存失败：${e.message}`, 'error'); setBusy(false); }
   };
@@ -40,7 +40,7 @@ function DocAclModal({ ds, doc, acl, onClose, onSaved }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
           <input type="radio" className="checkbox" checked={mode === 'inherit'} onChange={() => setMode('inherit')} />
-          继承库权限（库被授权者皆可见，现状默认）
+          继承上级权限（库或父目录被授权者皆可见，现状默认）
         </label>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
           <input type="radio" className="checkbox" checked={mode === 'restricted'} onChange={() => setMode('restricted')} />
@@ -114,7 +114,7 @@ function BatchAclModal({ ds, ids, onClose, onSaved }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
           <input type="radio" className="checkbox" checked={mode === 'inherit'} onChange={() => setMode('inherit')} />
-          全部恢复继承库权限
+          全部恢复继承上级权限
         </label>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, cursor: 'pointer' }}>
           <input type="radio" className="checkbox" checked={mode === 'restricted'} onChange={() => setMode('restricted')} />
@@ -245,7 +245,7 @@ export default function DocsTab({ ds }) {
       const collect = (dd) => { (byDir[dd] || []).forEach((f) => all.push(f)); dirs.filter((x) => x.startsWith(dd + '/')).forEach(collect); };
       children.forEach(collect);
       const done = all.filter((f) => docStatus(f) === 'done').length;
-      out.push({ kind: 'dir', dir, depth, files: files.length, total: all.length, done, children });
+      out.push({ kind: 'dir', dir, depth, files: files.length, total: all.length, done, children, allIds: all.map((f) => f.id) });
       if (expanded.has(dir)) {
         children.forEach((c) => emitDir(c, depth + 1));
         files.forEach((f) => out.push({ kind: 'file', doc: f, depth: depth + 1 }));
@@ -614,9 +614,14 @@ export default function DocsTab({ ds }) {
                   if (row.kind === 'dir') {
                     const pct = row.total ? Math.round((row.done / row.total) * 100) : 0;
                     const open = expanded.has(row.dir);
+                    const allDone = row.total > 0 && row.done === row.total;
+                    const dirChecked = row.allIds.length > 0 && row.allIds.every((id) => selected.includes(id));
                     return (
                       <tr key={'dir:' + row.dir} className="dir-row">
-                        <td />
+                        <td>
+                          <input type="checkbox" className="checkbox" checked={dirChecked} aria-label={`选择目录 ${row.dir}`}
+                            onChange={() => setSelected((p) => dirChecked ? p.filter((id) => !row.allIds.includes(id)) : [...new Set([...p, ...row.allIds])])} />
+                        </td>
                         <td>
                           <div className="file-cell" style={{ paddingLeft: row.depth * 18 }}>
                             <button className="dir-toggle" onClick={() => setExpanded((p) => { const n = new Set(p); if (n.has(row.dir)) n.delete(row.dir); else n.add(row.dir); return n; })} aria-label={open ? '收起' : '展开'}>
@@ -629,14 +634,16 @@ export default function DocsTab({ ds }) {
                             </div>
                           </div>
                         </td>
-                        <td className="nowrap muted">—</td>
+                        <td className="nowrap muted" />
                         <td>
-                          <div className="dir-progress" title={`已解析 ${row.done}/${row.total}`}>
-                            <div className="dir-progress-fill" style={{ width: `${pct}%` }} />
-                            <span>{pct}%</span>
-                          </div>
+                          {allDone ? <StatusBadge status="done" /> : (
+                            <div className="dir-progress" title={`已解析 ${row.done}/${row.total}`}>
+                              <div className="dir-progress-fill" style={{ width: `${pct}%` }} />
+                              <span>{pct}%</span>
+                            </div>
+                          )}
                         </td>
-                        <td className="mono">—</td>
+                        <td className="mono" />
                         {canAcl && (
                           <td>
                             <button className={`badge ${dirAcl[row.dir] ? 'badge-amber' : 'badge-gray'}`} style={{ cursor: 'pointer', border: 'none' }}
@@ -645,9 +652,20 @@ export default function DocsTab({ ds }) {
                             </button>
                           </td>
                         )}
-                        <td className="nowrap muted">—</td>
+                        <td className="nowrap muted" />
                         <td className="nowrap">
-                          {canAcl && <button className="btn-link" onClick={() => setDirEdit(row.dir)}>权限</button>}
+                          {!isViewer && allDone && (
+                            <button className="btn-link" onClick={() => parse(row.allIds)} title="重新解析目录内全部文档">重新解析</button>
+                          )}
+                          {!isViewer && !allDone && (
+                            <button className="btn-link" onClick={() => parse(row.allIds)}>解析</button>
+                          )}
+                          {canDownload && (
+                            <button className="btn-link" disabled={downloading} onClick={() => downloadDocs(row.allIds)}>下载</button>
+                          )}
+                          {!isViewer && (
+                            <button className="btn-link danger" onClick={() => setConfirmDel(row.allIds)}>删除</button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -675,7 +693,7 @@ export default function DocsTab({ ds }) {
                         <td>
                           <button className={`badge ${aclTable[doc.id] ? 'badge-amber' : 'badge-gray'}`} style={{ cursor: 'pointer', border: 'none' }}
                             title="点击设置文档可见范围" onClick={() => setAclEdit(doc)}>
-                            {aclTable[doc.id] ? '指定可见' : '继承库'}
+                            {aclTable[doc.id] ? '指定可见' : '继承上级'}
                           </button>
                         </td>
                       )}
