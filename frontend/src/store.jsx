@@ -108,6 +108,17 @@ export function StoreProvider({ children }) {
     setTimeout(() => setToasts((p) => p.filter((t) => t.id !== id)), 3600);
   }, []);
 
+  // 全局下载提示（2026-12-07 用户拍板）：顶部居中浅绿、固定 8 秒、切页不消失。
+  // 存 store 而非页面组件——切页组件卸载不影响；App 壳层渲染。
+  const [dlNotice, setDlNotice] = useState(null); // {id, text}
+  const dlNoticeTimer = useRef(null);
+  const showDlNotice = useCallback((text) => {
+    const id = uid('dl');
+    setDlNotice({ id, text });
+    if (dlNoticeTimer.current) clearTimeout(dlNoticeTimer.current);
+    dlNoticeTimer.current = setTimeout(() => setDlNotice(null), 8000);
+  }, []);
+
   // ---------- 上传解析方案（全局后台任务，2026-12-02 修 bug：切页弹窗丢失） ----------
   // 之前放在 DocsTab 组件里，切页组件卸载 → 弹窗和探测流程全丢。移到 store 后切页照常。
   // parsePlan = { dsId, dsName, dsParserId, cfg, items: [{doc, name, sug, chosen}], probing, applying }
@@ -1242,7 +1253,7 @@ export function StoreProvider({ children }) {
     genJob, genDone, consumeGenDone, startGenTestset, dismissGenJob, cancelGenJob,
     parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan,
     models, loadModels, saveConfig, loadConfig, testConnection,
-    toasts, toast, displayName,
+    toasts, toast, dlNotice, showDlNotice, displayName,
   };
 
   return <StoreCtx.Provider value={value}>{children}</StoreCtx.Provider>;

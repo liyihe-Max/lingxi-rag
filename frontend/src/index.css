@@ -948,3 +948,14 @@ table.data tbody tr:hover { background: #fafcff; }
   box-shadow: var(--shadow-lg); padding: 9px 16px;
   font-size: 12.5px; font-weight: 600; color: var(--primary);
 }
+
+/* 全局下载提示（2026-12-07 用户拍板）：顶部居中浅绿、8 秒、切页不消失（App 壳层渲染） */
+.dl-notice {
+  position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 1500;
+  display: flex; align-items: center; gap: 8px; max-width: min(680px, 90vw);
+  background: #e8f7ee; border: 1px solid #b7e4c7; color: #14532d;
+  border-radius: 999px; padding: 9px 18px; font-size: 13px; font-weight: 600;
+  box-shadow: 0 4px 16px rgba(20, 83, 45, 0.12);
+  animation: dl-notice-in .25s ease;
+}
+@keyframes dl-notice-in { from { opacity: 0; transform: translateX(-50%) translateY(-8px); } to { opacity: 1; transform: translateX(-50%) translateY(0); } }

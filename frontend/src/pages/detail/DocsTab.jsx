@@ -149,12 +149,11 @@ function BatchAclModal({ ds, ids, onClose, onSaved }) {
 }
 
 export default function DocsTab({ ds }) {
-  const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan } = useStore();
+  const { toast, parsePlan, startParsePlan, choosePlanParser, dismissParsePlan, applyParsePlan, showDlNotice } = useStore();
   const me = api.getSavedUser();
   const isViewer = me?.role === 'viewer';
   const canDownload = (me?.role === 'admin' || me?.role === 'developer') || (me?.role !== 'viewer' && me?.download !== false);
   const [downloading, setDownloading] = useState(false);
-  const [dlProgress, setDlProgress] = useState(''); // 下载/打包进度单行文案（2026-12-07 用户拍板：不要多条 toast）
   const [docs, setDocs] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -437,12 +436,12 @@ export default function DocsTab({ ds }) {
       });
       api.triggerZipDownload(ds.id, entries, zipName); // 同步 append+click
       setDownloading(true);
-      setDlProgress(`已开始下载 ${ids.length} 份（服务端打包中，浏览器下载列表可见进度）…`);
-      setTimeout(() => { setDownloading(false); setDlProgress(''); }, 8000);
+      showDlNotice(`已开始下载 ${ids.length} 份源文件（服务端打包中，进度见浏览器下载列表）`);
+      setTimeout(() => setDownloading(false), 8000);
       return;
     }
     setDownloading(true);
-    setDlProgress('正在下载源文件…');
+    showDlNotice('已开始下载源文件（进度见浏览器下载列表）');
     (async () => {
       try {
         const d = docs.find((x) => x.id === ids[0]);
@@ -451,7 +450,6 @@ export default function DocsTab({ ds }) {
         toast(`下载失败：${e.message}`, 'error');
       } finally {
         setDownloading(false);
-        setDlProgress('');
       }
     })();
   };
@@ -487,12 +485,6 @@ export default function DocsTab({ ds }) {
 
   return (
     <div>
-      {dlProgress && (
-        <div className="dl-progress-pill">
-          <Icon name="refresh" size={13} className="spin" />
-          <span>{dlProgress}</span>
-        </div>
-      )}
       {!isViewer && (
         <div
           className={`dropzone${drag ? ' drag' : ''}`}

@@ -167,7 +167,7 @@ export default function App() {
 }
 
 function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
-  const { route, navigate, toasts, toast, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch } = useStore();
+  const { route, navigate, toasts, toast, conn, boot, evalJob, evalTasks, genJob, genDone, labRunningBatch, openLabBatch, dlNotice } = useStore();
   const evalQueueLeft = (evalTasks || []).filter((t) => t.status === 'queued').length;
   const [sideOpen, setSideOpen] = useState(false);
   const [upgradeDismissed, setUpgradeDismissed] = useState(() => {
@@ -324,6 +324,12 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
       </div>
 
       <Toasts toasts={toasts} />
+      {dlNotice && (
+        <div className="dl-notice" key={dlNotice.id}>
+          <Icon name="download" size={14} />
+          <span>{dlNotice.text}</span>
+        </div>
+      )}
       {pwModal && <ChangePwModal onClose={closePw} toast={toast} />}
     </div>
   );
