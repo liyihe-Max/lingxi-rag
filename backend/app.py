@@ -135,6 +135,7 @@ import auth as AUTH
 import userdata as UDATA
 import acl as ACL
 import semcache as SC  # 第三阶段 P1 语义缓存（GPTCache 思路自实现）
+import llmlog as LLMLOG  # 第三阶段 P2 调用追踪/成本记账（Langfuse 思路轻量自实现）
 
 
 # ---------- 文档级 ACL 管理接口（2026-12-07） ----------
@@ -606,6 +607,35 @@ async def semcache_clear(request: Request):
     return {"ok": True}
 
 
+# ---- P2 成本看板接口（developer 独占）----
+@app.get("/rag/llm-stats")
+async def llm_stats(request: Request, days: int = 30):
+    if request.state.user["role"] != "developer":
+        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+    s = LLMLOG.stats(days=max(1, min(365, days)))
+    s["cache"] = SC.stats()  # 缓存命中率顺带接入看板
+    return {"ok": True, **s}
+
+
+@app.get("/rag/pricing")
+async def pricing_get(request: Request):
+    if request.state.user["role"] != "developer":
+        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+    return {"ok": True, "pricing": LLMLOG.get_pricing()}
+
+
+@app.post("/rag/pricing")
+async def pricing_set(request: Request):
+    """可编辑价格表：models 单价/折扣、daily_alert_cny。折扣手动维护（百炼无查询接口）。"""
+    if request.state.user["role"] != "developer":
+        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+    try:
+        patch = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    return {"ok": True, "pricing": LLMLOG.set_pricing(patch)}
+
+
 @app.on_event("startup")
 async def _semcache_warmup():
     if _SEMCACHE_ON:
@@ -719,13 +749,12 @@ def _sse_sc_native(entry: dict):
     yield "data:" + json.dumps({"code": 0, "message": "success", "data": True}, ensure_ascii=False) + "\n\n"
 
 
-def _native_tee_factory(question: str, key):
-    """原生链路边透传边收集（tee）：流正常结束（[DONE] 或 final:true）才回填缓存。
-    key=None（未算出指纹/多轮）返回 None → 调用方零改动直透传。"""
-    if key is None:
-        return None
+def _native_tee_factory(question: str, key, uid: str = "", prompt: str = ""):
+    """原生链路边透传边收集（tee）：流正常结束（[DONE] 或 final:true）才回填缓存+P2记账。
+    key=None（未算出指纹/多轮）仍创建 tee 用于 P2 记账（只是不回填缓存）。"""
     state = {"buf": b"", "answer": "", "ref": None, "done": False, "err": False,
-             "vec": None, "fp": key[0], "psig": key[1]}
+             "vec": None, "fp": key[0] if key else None, "psig": key[1] if key else None,
+             "t0": time.time(), "uid": uid, "prompt": prompt}
 
     async def tee(chunk: bytes):
         st = state
@@ -769,6 +798,16 @@ def _native_tee_factory(question: str, key):
 
     async def _do_store(fallback_ref=None):
         st = state
+        # P2 记账：原生回答估算（引擎流式不带 usage），无论缓存开关都记
+        try:
+            LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1",
+                                    st["prompt"] or question, st["answer"],
+                                    int((time.time() - st["t0"]) * 1000),
+                                    uid=st["uid"], ok=st["done"] and not st["err"])
+        except Exception:
+            pass
+        if not st["fp"]:
+            return  # 无缓存键（多轮/带历史追问）只记账不回填
         try:
             vec = await SC.embed(question)
             if vec is None:
@@ -845,15 +884,17 @@ def _client(base_url: str | None = None) -> httpx.AsyncClient:
 # 与 _client 相同 trust_env=False：外网请求也不走本机工具代理（间歇 502 的坑）。
 async def _bailian_chat(messages: list, model: str | None = None,
                         max_tokens: int = 2048, temperature: float = 0.0,
-                        timeout: float = 180.0) -> str:
+                        timeout: float = 180.0, purpose: str = "bailian") -> str:
     """调百炼 chat completions，返回文本内容。失败抛 RuntimeError（带 HTTP 状态与响应片段）。
     enable_thinking=False：qwen3.7-plus 默认带思考（实测 2 字回复烧 19 个思考 token），
-    复核/OCR 只要结论不要过程，关掉省额度；网关不认该参数时自动去掉重试一次。"""
+    复核/OCR 只要结论不要过程，关掉省额度；网关不认该参数时自动去掉重试一次。
+    P2 记账：取 API 真实 usage（可对账），estimated=False。"""
     if not BAILIAN["key"]:
         raise RuntimeError("百炼 API Key 未配置（proxy/.env 的 DASHSCOPE_API_KEY）")
     body = {"model": model or BAILIAN["review_model"], "messages": messages,
             "max_tokens": max_tokens, "temperature": temperature,
             "enable_thinking": False}
+    t0 = time.time()
     async with httpx.AsyncClient(base_url=BAILIAN["base"], trust_env=False,
                                  timeout=httpx.Timeout(timeout, connect=15.0)) as c:
         for attempt in (0, 1):
@@ -863,9 +904,20 @@ async def _bailian_chat(messages: list, model: str | None = None,
                 body.pop("enable_thinking", None)
                 continue
             break
+        ms = int((time.time() - t0) * 1000)
         if r.status_code != 200:
+            LLMLOG.record(purpose, body["model"], 0, 0, ms, ok=False, estimated=False)
             raise RuntimeError(f"百炼 {body['model']} HTTP {r.status_code}: {r.text[:200]}")
         d = r.json()
+        usage = d.get("usage") or {}
+        tin = int(usage.get("prompt_tokens") or 0)
+        tout = int(usage.get("completion_tokens") or 0)
+        if not tin and not tout:  # 网关偶发不带 usage → 估算兜底并标记
+            tin = LLMLOG.estimate_tokens(json.dumps(messages, ensure_ascii=False))
+            tout = LLMLOG.estimate_tokens(((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+            LLMLOG.record(purpose, body["model"], tin, tout, ms, ok=True, estimated=True)
+        else:
+            LLMLOG.record(purpose, body["model"], tin, tout, ms, ok=True, estimated=False)
         return ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
 
 
@@ -1141,7 +1193,8 @@ async def _ocr_image_bytes(png: bytes, mime: str = "image/png") -> str:
         {"type": "text", "text": _OCR_PROMPT},
     ]
     return await _bailian_chat([{"role": "user", "content": content}],
-                               model=BAILIAN["ocr_model"], max_tokens=4096, timeout=240.0)
+                               model=BAILIAN["ocr_model"], max_tokens=4096, timeout=240.0,
+                               purpose="ocr")
 
 async def _ocr_source_text(data: bytes, filename: str) -> str:
     """扫描件 PDF / 图片 → 逐页 OCR 文本。页数超上限时截断并在文末注明。"""
@@ -1201,7 +1254,7 @@ async def _blind_review_one(it: dict, passages: list, sem: asyncio.Semaphore) ->
         try:
             raw = await _bailian_chat(
                 [{"role": "user", "content": _BLIND_PROMPT.replace("{q}", it["question"]).replace("{src}", src[:12000])}],
-                max_tokens=1024)
+                max_tokens=1024, purpose="review_blind")
             d = _bailian_json(raw)
             blind = str((d or {}).get("answer") or "").strip()
             if not blind:
@@ -1210,7 +1263,7 @@ async def _blind_review_one(it: dict, passages: list, sem: asyncio.Semaphore) ->
             raw2 = await _bailian_chat(
                 [{"role": "user", "content": _JUDGE_PROMPT.replace("{q}", it["question"])
                     .replace("{a}", it["expected_answer"]).replace("{b}", blind)}],
-                max_tokens=256)
+                max_tokens=256, purpose="review_judge")
             d2 = _bailian_json(raw2)
             same = bool((d2 or {}).get("same"))
             it["review"] = {"status": "pass" if same else "fail", "blind_answer": blind[:300]}
@@ -1239,6 +1292,7 @@ async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix
     """单题型出题：调 chat 模型 → 容错解析 JSON 数组。返回 (items, error)。
     extra：附加约束（如按文档配额），拼在通用要求之后。"""
     prompt = _QTYPE_PROMPTS[qtype].format(n=n) + _QTYPE_COMMON + (extra or "") + f"文档原文：\n{material}"
+    t0 = time.time()
     try:
         r = await c.post(
             "/api/v1/chat/completions",
@@ -1246,13 +1300,17 @@ async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix
                   "stream": False, "temperature": 0.2},
             headers=headers, timeout=280.0,
         )
+        ms = int((time.time() - t0) * 1000)
         if r.status_code != 200:
+            LLMLOG.record_estimated("gen", "deepseek-ai/DeepSeek-V3.1", prompt, "", ms, ok=False)
             return [], f"{qtype} 出题模型返回 {r.status_code}: {r.text[:200]}"
         data = r.json()
         content = (data.get("data") or {}).get("answer") or ""
         if not content:
             content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        LLMLOG.record_estimated("gen", "deepseek-ai/DeepSeek-V3.1", prompt, content, ms)
     except Exception as ex:
+        LLMLOG.record_estimated("gen", "deepseek-ai/DeepSeek-V3.1", prompt, "", int((time.time() - t0) * 1000), ok=False)
         return [], f"{qtype} 出题失败: {ex}"
 
     raw = content.strip()
@@ -2683,6 +2741,7 @@ async def llm_grade(request: Request):
         "每项字段：index（从1开始的题号）、verdict（correct/partial/wrong）、reason（40字内的中文理由）。\n\n"
         + "\n\n".join(qs)
     )
+    t0 = time.time()
     try:
         async with _client(base) as c:
             r = await c.post(
@@ -2691,13 +2750,20 @@ async def llm_grade(request: Request):
                       "stream": False, "temperature": 0.0},
                 headers=headers, timeout=180.0,
             )
+        ms = int((time.time() - t0) * 1000)
         if r.status_code != 200:
+            LLMLOG.record_estimated("grade", "deepseek-ai/DeepSeek-V3.1", prompt, "", ms,
+                                    uid=request.state.user["id"], ok=False)
             return JSONResponse({"ok": False, "error": f"判分模型返回 {r.status_code}: {r.text[:200]}"}, status_code=502)
         data = r.json()
         content = (data.get("data") or {}).get("answer") or ""
         if not content:
             content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        LLMLOG.record_estimated("grade", "deepseek-ai/DeepSeek-V3.1", prompt, content, ms,
+                                uid=request.state.user["id"])
     except Exception as ex:
+        LLMLOG.record_estimated("grade", "deepseek-ai/DeepSeek-V3.1", prompt, "", int((time.time() - t0) * 1000),
+                                uid=request.state.user["id"], ok=False)
         return JSONResponse({"ok": False, "error": f"判分失败: {ex}"}, status_code=502)
 
     raw = content.strip()
@@ -2796,6 +2862,7 @@ async def _rewrite_query(c, headers, question: str, n: int = 3) -> tuple[list[st
         "6. 全部用简体中文（专有名词可保留原文）。\n\n"
         f"用户问题：{question}"
     )
+    t0 = time.time()
     try:
         r = await c.post(
             "/api/v1/chat/completions",
@@ -2803,13 +2870,17 @@ async def _rewrite_query(c, headers, question: str, n: int = 3) -> tuple[list[st
                   "stream": False, "temperature": 0.3},
             headers=headers, timeout=90.0,
         )
+        ms = int((time.time() - t0) * 1000)
         if r.status_code != 200:
+            LLMLOG.record_estimated("rewrite", "deepseek-ai/DeepSeek-V3.1", prompt, "", ms, ok=False)
             return [question], f"改写模型返回 {r.status_code}"
         data = r.json()
         content = (data.get("data") or {}).get("answer") or ""
         if not content:
             content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        LLMLOG.record_estimated("rewrite", "deepseek-ai/DeepSeek-V3.1", prompt, content, ms)
     except Exception as ex:
+        LLMLOG.record_estimated("rewrite", "deepseek-ai/DeepSeek-V3.1", prompt, "", int((time.time() - t0) * 1000), ok=False)
         return [question], f"改写失败: {ex}"
 
     seen, qs = {question.strip()}, [question.strip()]
@@ -3278,6 +3349,7 @@ async def rag_answer(request: Request):
                 yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
                 return
             client = _client()
+            gen_t0 = time.time()
             try:
                 req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
                                            json={"model": "model", "stream": True, "temperature": 0.1,
@@ -3286,7 +3358,8 @@ async def rag_answer(request: Request):
                 async for ln in up.aiter_lines():
                     if ln:
                         # tee：收集答案全文与最终引用（帧格式 code:0 data.answer 累计全文）
-                        if sc_key is not None and ln.startswith("data:"):
+                        # P2 记账也复用这份收集（无论缓存开关都收）
+                        if ln.startswith("data:"):
                             try:
                                 j = json.loads(ln[5:].strip())
                                 d = j.get("data")
@@ -3303,8 +3376,13 @@ async def rag_answer(request: Request):
                                 pass
                         yield ln + "\n\n"
                 await up.aclose()
+                LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1", prompt, sc_acc["answer"],
+                                        int((time.time() - gen_t0) * 1000), uid=request.state.user["id"],
+                                        ok=sc_acc["done"])
             except Exception as ex:
                 sc_acc["done"] = False  # 出错不回填
+                LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1", prompt, sc_acc["answer"],
+                                        int((time.time() - gen_t0) * 1000), uid=request.state.user["id"], ok=False)
                 yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
             finally:
                 await client.aclose()
@@ -3556,7 +3634,7 @@ async def proxy(path: str, request: Request):
                 q = ""
             if q:
                 uid = u["id"]
-                sc_tee = _native_tee_factory(q, sc_key)
+                sc_tee = _native_tee_factory(q, sc_key, uid=uid, prompt=q)
                 async def acl_streamer():
                     up = None
                     client = _client()
@@ -3594,7 +3672,7 @@ async def proxy(path: str, request: Request):
                         await client.aclose()
                 return StreamingResponse(acl_streamer(), media_type="text/event-stream")
         if ds_ids:
-            sc_tee = _native_tee_factory(sc_q, sc_key)
+            sc_tee = _native_tee_factory(sc_q, sc_key, uid=u["id"], prompt=sc_q)
             async def queued_streamer():
                 client = _client()
                 up = None

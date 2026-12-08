@@ -471,3 +471,8 @@ export const aclSync = (uid) => request('/rag/acl-sync', { method: 'POST', body:
 // ---------- 目录路径/目录权限（2026-12-07 文件夹上传） ----------
 export const getDocPaths = (dsId) => request(`/rag/doc-paths?dataset_id=${encodeURIComponent(dsId)}`);
 export const setDirAcl = (body) => request('/rag/dir-acl', { method: 'POST', body });
+
+// ---------- P2 成本看板（developer） ----------
+export const llmStats = (days = 30) => request(`/rag/llm-stats?days=${days}`, { timeout: 30000 });
+export const getPricing = () => request('/rag/pricing');
+export const setPricing = (body) => request('/rag/pricing', { method: 'POST', body });
