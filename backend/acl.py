@@ -30,6 +30,19 @@ _TTL = 300.0
 _DB = {"groups": [], "doc_acl": {}, "doc_paths": {}, "dir_acl": {}}
 _CACHE: dict = {}  # uid -> ds_id -> {docs, dirty, ts}
 
+# 全局版本号（第三阶段 P1 语义缓存）：任何权限真相/库内容变更出口都经
+# mark_dirty/_dirty_all，这里顺带递增。缓存指纹带版本号 → 变更后旧缓存整体不命中。
+_VERSION = 0
+
+
+def version() -> int:
+    return _VERSION
+
+
+def _bump():
+    global _VERSION
+    _VERSION += 1
+
 
 def _load():
     global _DB
@@ -160,6 +173,7 @@ def remove_doc(ds_id: str, doc_id: str):
 
 # ---------- 缓存与有权集 ----------
 def _dirty_all():
+    _bump()
     for uid in _CACHE:
         for ds in _CACHE[uid]:
             _CACHE[uid][ds]["dirty"] = True
@@ -168,6 +182,7 @@ def _dirty_all():
 def mark_dirty(uid: str | None = None, ds_id: str | None = None):
     """权限真相变更出口调用。uid=None 全账号；ds_id=None 全库。"""
     with _LOCK:
+        _bump()
         for u in _CACHE:
             if uid and u != uid:
                 continue

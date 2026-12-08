@@ -17,7 +17,7 @@ from __future__ import annotations  # py3.9 兼容（92 部署机）
   注意 host 用 0.0.0.0 而不是 127.0.0.1：
   bolt 预览跑在 WebContainer 里，它对 127.0.0.1 / localhost 的请求会被容器内部
   拦截路由（容器里没有 8400 服务，必然失败）。改用宿主机局域网 IP（如
-  <本机IP>:8400）浏览器才会真的打到本机代理。
+  192.168.17.124:8400）浏览器才会真的打到本机代理。
   安全由「完整 key 永不下发前端」保证，局域网内也拿不到凭据。
 """
 import os
@@ -49,7 +49,7 @@ _load_dotenv()
 
 # ---- 关键：绕开宿主机系统代理 ----
 # 本机环境里存在 HTTP_PROXY / HTTPS_PROXY = http://127.0.0.1:53853（工具沙箱注入）。
-# httpx 默认 trust_env=True 会读取这些变量，把发往内网 RAGFlow（<你的RAGFlow服务器IP>）的请求
+# httpx 默认 trust_env=True 会读取这些变量，把发往内网 RAGFlow（127.0.0.1）的请求
 # 交给那个代理，结果被中间层拦成 403（且 body 为空，看起来像鉴权失败，极易误判）。
 # 代理与 RAGFlow 同在内网，必须直连，所以这里显式清空代理相关环境变量。
 for _k in (
@@ -134,6 +134,7 @@ app = FastAPI(title="lingxi-rag-proxy", version="0.1.0")
 import auth as AUTH
 import userdata as UDATA
 import acl as ACL
+import semcache as SC  # 第三阶段 P1 语义缓存（GPTCache 思路自实现）
 
 
 # ---------- 文档级 ACL 管理接口（2026-12-07） ----------
@@ -552,6 +553,9 @@ async def _acquire_ds_locks(ds_ids: list[str]):
 # 会话 → 知识库映射缓存（原生会话问答排队用：completions 请求体里没有库信息，
 # 需要查会话绑定的 dataset_ids 才知道锁哪些库）。会话改绑库时由透传响应侧刷新。
 _CHAT_DS_CACHE: dict[str, list[str]] = {}
+# 会话配置缓存（P1 语义缓存 B 方案）：与绑库同一次 GET /chats 顺手存全量配置，
+# 参数签名用它算，不多发请求。会话 PUT / 库 PUT 时由透传响应侧失效。
+_CHAT_CFG_CACHE: dict = {}
 
 
 async def _chat_ds_ids(chat_id: str) -> list[str]:
@@ -568,6 +572,7 @@ async def _chat_ds_ids(chat_id: str) -> list[str]:
                     if c.get("id") == chat_id:
                         kb = c.get("kb_ids") or c.get("dataset_ids") or []
                         ids = [str(x) for x in kb if str(x).strip()]
+                        _CHAT_CFG_CACHE[chat_id] = c  # 同一次请求顺手存配置（P1 缓存参数签名用）
                         break
         finally:
             await client.aclose()
@@ -576,6 +581,208 @@ async def _chat_ds_ids(chat_id: str) -> list[str]:
     if ids:
         _CHAT_DS_CACHE[chat_id] = ids
     return ids
+
+
+# ---- P1 语义缓存：指纹/参数签名/回放（两条问答链路共用） ----
+_SEMCACHE_ON = os.environ.get("SEMCACHE_ENABLED", "1") != "0"
+
+
+@app.get("/rag/semcache-stats")
+async def semcache_stats(request: Request):
+    """缓存命中率/条目数（developer 独占，验收与 P2 看板素材）。"""
+    if request.state.user["role"] != "developer":
+        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+    return {"ok": True, "enabled": _SEMCACHE_ON, **SC.stats(),
+            "acl_version": ACL.version(),
+            "thresholds": {"cos": SC.COS_THRESHOLD, "rerank": SC.RERANK_THRESHOLD}}
+
+
+@app.post("/rag/semcache-clear")
+async def semcache_clear(request: Request):
+    """清空缓存（developer 独占，运维/验收用）。"""
+    if request.state.user["role"] != "developer":
+        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+    SC.clear()
+    return {"ok": True}
+
+
+@app.on_event("startup")
+async def _semcache_warmup():
+    if _SEMCACHE_ON:
+        asyncio.create_task(SC.warmup())  # bge-m3 冷加载 ~4s，启动预热不占用户首问
+
+
+async def _chat_full_cfg(chat_id: str):
+    """拉会话完整配置（llm/prompt/检索参数）并入 _CHAT_CFG_CACHE。失败返回 None。"""
+    try:
+        client = _client()
+        try:
+            r = await client.get("/api/v1/chats", params={"page": 1, "page_size": 100, "id": chat_id},
+                                 headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=15.0)
+            if r.status_code == 200:
+                for c in ((r.json().get("data") or {}).get("chats") or []):
+                    if c.get("id") == chat_id and (c.get("llm_id") or c.get("prompt_config")):
+                        _CHAT_CFG_CACHE[chat_id] = c
+                        return c
+        finally:
+            await client.aclose()
+    except Exception:
+        pass
+    return None
+
+
+def _enh_params(body: dict) -> dict:
+    """增强链路参数签名素材：影响答案生成的检索/生成参数（与 body 键一致）。"""
+    return {
+        "route": "enh",
+        "rewrite": bool(body.get("rewrite")),
+        "rewrite_n": int(body.get("rewrite_n") or 3),
+        "window": max(0, min(3, int(body.get("window") or 0))),
+        "top_n": max(1, min(30, int(body.get("top_n") or 12))),
+        "similarity_threshold": float(body.get("similarity_threshold") or 0),
+        "vector_similarity_weight": float(body.get("vector_similarity_weight") if body.get("vector_similarity_weight") is not None else 0.3),
+        "rerank_id": str(body.get("rerank_id") or ""),
+        "rerank": body.get("rerank") is not False,
+    }
+
+
+def _chat_params(cfg: dict) -> dict:
+    """原生链路参数签名素材：引擎会话的 LLM/提示词/检索配置。"""
+    return {
+        "route": "native",
+        "llm_id": str(cfg.get("llm_id") or ""),
+        "llm_setting": cfg.get("llm_setting") or {},
+        "prompt_config": cfg.get("prompt_config") or {},
+        "similarity_threshold": float(cfg.get("similarity_threshold") or 0),
+        "vector_similarity_weight": float(cfg.get("vector_similarity_weight") if cfg.get("vector_similarity_weight") is not None else 0.3),
+        "top_n": int(cfg.get("top_n") or 0),
+        "rerank_id": str(cfg.get("rerank_id") or ""),
+        "top_k": int(cfg.get("top_k") or 0),
+        "use_kg": bool(cfg.get("use_kg")),
+    }
+
+
+# 指代/承接标记（P1 缓存）：含这些词的问题依赖上文（"那转正后呢"），一律不查/不存缓存。
+# 自包含问题（"试用期最长几个月"）不依赖历史，可跨会话/账号共享——重复问秒回靠它。
+# 注意（2026-12-08 实测教训）："这份文档/这个制度"带名词是自包含的，不能拦——
+# 只拦句首指示词（那/这/还有…）与真指代（它/上述/刚才…）。
+# 诚实边界：句中隐性追问（"把这个展开"）可能漏拦，靠 rerank 精判+同卷验收兜底。
+_ANAPHORA_RE = re.compile(
+    r"^(那|这|还有|接着|继续|然后|另外|其次)|它|他们|她们|"
+    r"上面|上述|前面|刚才|刚刚|之前提到|你说的|你提到|呢[？?]?$")
+
+
+def _self_contained(q: str) -> bool:
+    return not _ANAPHORA_RE.search(str(q or ""))
+
+
+async def _semcache_key(u: dict, ds_ids: list, params: dict):
+    """算 (指纹, 参数签名)。任一依赖失败返回 None → 走原链路。
+    指纹 = 绑库 + 各库有权文档集（复用 ACL.allowed_docs）+ ACL 版本号。"""
+    try:
+        docs_by_ds = {}
+        for ds in ds_ids:
+            all_ids = await _ds_all_doc_ids(ds)
+            docs_by_ds[ds] = ACL.allowed_docs(u["id"], ds, all_ids, AUTH._DB["users"])
+        fp = SC.fingerprint(ds_ids, docs_by_ds, ACL.version())
+        psig = SC.params_sig(params)
+        return fp, psig
+    except Exception:
+        return None
+
+
+def _sse_sc_enh(entry: dict):
+    """增强链路缓存回放：与 /rag/answer 现有 SSE 帧格式一致（累计全文）。"""
+    reference = entry.get("reference") or {"chunks": [], "doc_aggs": []}
+    enh = dict(entry.get("enh") or {})
+    enh["cache"] = {"hit": True, "cos": entry.get("cos"), "rerank": entry.get("rerank")}
+    yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False, "queue": 0,
+                                                    "reference": reference, "enh": enh}}, ensure_ascii=False) + "\n\n"
+    yield "data:" + json.dumps({"code": 0, "data": {"answer": entry.get("answer") or "", "final": True,
+                                                    "reference": reference}}, ensure_ascii=False) + "\n\n"
+    yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
+
+
+def _sse_sc_native(entry: dict):
+    """原生链路缓存回放：OpenAI delta 格式（与 streamChat 解析口径一致）。"""
+    ref = entry.get("reference") or {}
+    ref_chunks = ref.get("chunks") if isinstance(ref, dict) else ref
+    yield _sse_queue_frame(0)
+    delta = {"content": entry.get("answer") or "", "reference": ref_chunks or []}
+    yield ("data:" + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) + "\n\n").encode("utf-8")
+    yield b"data:[DONE]\n\n"
+
+
+def _native_tee_factory(question: str, key):
+    """原生链路边透传边收集（tee）：流正常结束（[DONE] 或 final:true）才回填缓存。
+    key=None（未算出指纹/多轮）返回 None → 调用方零改动直透传。"""
+    if key is None:
+        return None
+    state = {"buf": b"", "answer": "", "ref": None, "done": False, "err": False,
+             "vec": None, "fp": key[0], "psig": key[1]}
+
+    async def tee(chunk: bytes):
+        st = state
+        st["buf"] += chunk
+        while b"\n" in st["buf"]:
+            ln, st["buf"] = st["buf"].split(b"\n", 1)
+            ln = ln.strip()
+            if not ln.startswith(b"data:"):
+                continue
+            payload = ln[5:].strip()
+            if payload == b"[DONE]":
+                st["done"] = True
+                continue
+            try:
+                j = json.loads(payload)
+            except Exception:
+                continue
+            # 两种上游格式都要认（实测受限改道/增强透传是 RAGFlow code/data 累计全文帧）：
+            # 1) OpenAI choices.delta（原生直透传）
+            # 2) {"code":0,"data":{"answer":累计全文,"final":bool,"reference":{...}}}
+            d = ((j.get("choices") or [{}])[0].get("delta")) or {}
+            if isinstance(d.get("content"), str):
+                st["answer"] += d["content"]
+            if isinstance(d.get("final_content"), str):
+                st["answer"] = d["final_content"]
+            if d.get("reference") is not None:
+                st["ref"] = d["reference"]
+            jd = j.get("data")
+            if isinstance(jd, dict):
+                if isinstance(jd.get("answer"), str) and jd["answer"]:
+                    st["answer"] = jd["answer"]  # 累计全文覆盖
+                if jd.get("reference") is not None:
+                    st["ref"] = jd["reference"]
+                if jd.get("final"):
+                    st["done"] = True
+            elif jd is True:
+                st["done"] = True
+            if j.get("code") not in (None, 0):
+                st["err"] = True  # 错误帧不回填
+        return chunk
+
+    async def _do_store(fallback_ref=None):
+        st = state
+        try:
+            vec = await SC.embed(question)
+            if vec is None:
+                return
+            ref = st["ref"] if st["ref"] is not None else fallback_ref
+            reference = ref if isinstance(ref, dict) else {"chunks": ref or [], "doc_aggs": []}
+            SC.store(question, vec, st["fp"], st["psig"], st["answer"], reference)
+        except Exception:
+            pass  # 回填失败静默
+
+    async def finish(fallback_ref=None):
+        st = state
+        if not st["done"] or st["err"] or not st["answer"].strip():
+            return
+        # 2026-12-08 实测坑：BaseHTTPMiddleware 在响应体发完后立刻取消 call_next
+        # 任务组——生成器收尾里再 await（embed HTTP 调用）必吃 CancelledError。
+        # 回填必须丢进独立 asyncio task，与响应生命周期解耦。
+        asyncio.create_task(_do_store(fallback_ref))
+
+    return tee, finish
 
 
 def _sse_queue_frame(ahead: int) -> bytes:
@@ -2983,7 +3190,21 @@ async def rag_answer(request: Request):
     top_n = max(1, min(30, int(body.get("top_n") or 12)))
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
+    # ---- P1 语义缓存：拿锁前查缓存，命中秒回不排队；未命中走原链路并回填 ----
+    sc_key = None
+    sc_hit = None
+    if _SEMCACHE_ON:
+        sc_key = await _semcache_key(request.state.user, ds_ids, _enh_params(body))
+        if sc_key is not None:
+            sc_hit = await SC.lookup(question, sc_key[0], sc_key[1])
+    if sc_hit is not None:
+        def cached_gen():
+            yield from _sse_sc_enh(sc_hit)
+        return StreamingResponse(cached_gen(), media_type="text/event-stream")
+
     async def gen():
+        # tee：边透传边收集答案全文+引用，流正常结束回填缓存（sc_key=None 时零开销）
+        sc_acc = {"answer": "", "ref": None, "done": False}
         # 同库排队：先拿锁（排队期间每 0.5s 发 queue 帧告知前方人数），拿到才开始检索+生成。
         # 检索也放进锁内——串行覆盖「检索+生成」全程，而不是只串行生成。
         async for ahead, got in _acquire_ds_locks(ds_ids):
@@ -3031,12 +3252,41 @@ async def rag_answer(request: Request):
                 up = await client.send(req, stream=True)
                 async for ln in up.aiter_lines():
                     if ln:
+                        # tee：收集答案全文与最终引用（帧格式 code:0 data.answer 累计全文）
+                        if sc_key is not None and ln.startswith("data:"):
+                            try:
+                                j = json.loads(ln[5:].strip())
+                                d = j.get("data")
+                                if isinstance(d, dict):
+                                    if isinstance(d.get("answer"), str) and d["answer"]:
+                                        sc_acc["answer"] = d["answer"]
+                                    if d.get("reference") is not None:
+                                        sc_acc["ref"] = d["reference"]
+                                    if d.get("final"):
+                                        sc_acc["done"] = True
+                                elif d is True:
+                                    sc_acc["done"] = True
+                            except Exception:
+                                pass
                         yield ln + "\n\n"
                 await up.aclose()
             except Exception as ex:
+                sc_acc["done"] = False  # 出错不回填
                 yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
             finally:
                 await client.aclose()
+            # 回填缓存（独立 task：BaseHTTPMiddleware 会在流结束后取消收尾协程，
+            # 生成器里直接 await embed 必吃 CancelledError——2026-12-08 实测坑）
+            if sc_key is not None and sc_acc["done"] and sc_acc["answer"].strip():
+                async def _sc_store_enh():
+                    try:
+                        vec = await SC.embed(question)
+                        if vec is not None:
+                            SC.store(question, vec, sc_key[0], sc_key[1], sc_acc["answer"],
+                                     sc_acc["ref"] or reference, meta)
+                    except Exception:
+                        pass
+                asyncio.create_task(_sc_store_enh())
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -3215,6 +3465,44 @@ async def proxy(path: str, request: Request):
     if request.method == "POST" and m_chat:
         chat_id = m_chat.group(1)
         ds_ids = await _chat_ds_ids(chat_id)
+        # ---- P1 语义缓存（原生链路，B 方案：参数签名+ACL 指纹，跨会话/账号共享）----
+        # 多轮追问不缓存：客户端带 >1 条消息，或引擎会话已有历史（历史托管在引擎，
+        # 缓存条目无上下文，回放会答非所问）。查/回填失败一律静默走原链路。
+        sc_key = None
+        sc_hit = None
+        sc_q = ""
+        if _SEMCACHE_ON and ds_ids:
+            try:
+                jb0 = json.loads(body) if body else {}
+                msgs0 = jb0.get("messages") or []
+                user_msgs = [m for m in msgs0 if m.get("role") == "user"]
+                sc_q = str(user_msgs[-1].get("content") or "").strip() if user_msgs else ""
+                multi_turn = len(msgs0) > 1
+                if sc_q and not multi_turn:
+                    # 追问判定（保守）：问题含指代/承接词（那/它/上述…）→ 一律跳过。
+                    # 自包含问题不需要历史也成立：原生链路是否拼历史不影响答案口径
+                    # （增强/受限改道链路本来就每问独立），可跨会话/账号共享缓存。
+                    if not _self_contained(sc_q):
+                        multi_turn = True
+                    cfg0 = _CHAT_CFG_CACHE.get(chat_id)
+                    if cfg0 is None:
+                        # 新建会话响应只有 id/kb_ids，没有 llm/prompt 配置——补拉一次
+                        # 完整配置（每会话仅一次），否则参数签名口径不齐永远不命中。
+                        cfg0 = await _chat_full_cfg(chat_id)
+                    if not cfg0:
+                        multi_turn = True  # 拿不到会话配置宁可跳过
+                    if not multi_turn:
+                        sc_key = await _semcache_key(u, ds_ids, _chat_params(cfg0))
+                        if sc_key is not None:
+                            sc_hit = await SC.lookup(sc_q, sc_key[0], sc_key[1])
+            except Exception as ex:
+                print(f"[semcache] native key/lookup error: {ex}", flush=True)
+                sc_key = None
+                sc_hit = None
+        if sc_hit is not None:
+            def cached_native():
+                yield from _sse_sc_native(sc_hit)
+            return StreamingResponse(cached_native(), media_type="text/event-stream")
         # 文档级 ACL 路由（2026-12-07）：绑库含文档级限制 → 改走代理基础链路
         # （引擎原生检索不认代理过滤；代理链路才能塞有权文档名单）。
         # 把请求体 messages 末条 user 内容取出，调 _retrieve_impl(ACL过滤)+生成，SSE 格式与原生一致。
@@ -3227,39 +3515,48 @@ async def proxy(path: str, request: Request):
                 q = ""
             if q:
                 uid = u["id"]
+                sc_tee = _native_tee_factory(q, sc_key)
                 async def acl_streamer():
-                    async for ahead, got in _acquire_ds_locks(ds_ids):
-                        if not got:
-                            yield _sse_queue_frame(ahead)
-                            continue
-                        yield _sse_queue_frame(0)
-                        retr = await _retrieve_impl({"question": q, "dataset_ids": ds_ids,
-                                                     "page_size": 20, "_acl_uid": uid})
-                        chunks = retr.get("chunks") or []
-                        reference = {"chunks": chunks, "doc_aggs": retr.get("doc_aggs") or []}
-                        yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
-                                                                        "reference": reference}}, ensure_ascii=False) + "\n\n"
-                        know = "\n\n".join(f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
-                                           for i, c in enumerate(chunks))
-                        prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{q}"
-                        client = _client()
-                        try:
+                    up = None
+                    client = _client()
+                    try:
+                        async for ahead, got in _acquire_ds_locks(ds_ids):
+                            if not got:
+                                yield _sse_queue_frame(ahead)
+                                continue
+                            yield _sse_queue_frame(0)
+                            retr = await _retrieve_impl({"question": q, "dataset_ids": ds_ids,
+                                                         "page_size": 20, "_acl_uid": uid})
+                            chunks = retr.get("chunks") or []
+                            reference = {"chunks": chunks, "doc_aggs": retr.get("doc_aggs") or []}
+                            yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
+                                                                            "reference": reference}}, ensure_ascii=False) + "\n\n"
+                            know = "\n\n".join(f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
+                                               for i, c in enumerate(chunks))
+                            prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{q}"
                             req2 = client.build_request("POST", "/api/v1/chat/completions",
                                                         headers=fwd_headers,
                                                         content=json.dumps({"model": "model", "stream": True,
                                                                             "messages": [{"role": "user", "content": prompt}]}).encode())
                             up = await client.send(req2, stream=True)
-                            try:
-                                async for chunk in up.aiter_raw():
-                                    yield chunk
-                            finally:
-                                await up.aclose()
-                        finally:
-                            await client.aclose()
+                            async for chunk in up.aiter_raw():
+                                if sc_tee is not None:
+                                    await sc_tee[0](chunk)
+                                yield chunk
+                        # 上游耗尽后回填（tee 兼容 code/data 与 OpenAI 两种帧；tee 里的
+                        # reference 若为空则用本分支检索出的 reference 兜底）
+                        if sc_tee is not None:
+                            await sc_tee[1](fallback_ref=reference)
+                    finally:
+                        if up is not None:
+                            await up.aclose()
+                        await client.aclose()
                 return StreamingResponse(acl_streamer(), media_type="text/event-stream")
         if ds_ids:
+            sc_tee = _native_tee_factory(sc_q, sc_key)
             async def queued_streamer():
                 client = _client()
+                up = None
                 try:
                     async for ahead, got in _acquire_ds_locks(ds_ids):
                         if not got:
@@ -3268,12 +3565,17 @@ async def proxy(path: str, request: Request):
                         yield _sse_queue_frame(0)
                         req = client.build_request(request.method, url, headers=fwd_headers, content=body)
                         up = await client.send(req, stream=True)
-                        try:
-                            async for chunk in up.aiter_raw():
-                                yield chunk
-                        finally:
-                            await up.aclose()
+                        async for chunk in up.aiter_raw():
+                            if sc_tee is not None:
+                                await sc_tee[0](chunk)
+                            yield chunk
+                    # 上游流自然耗尽后才回填（不能放 finally：客户端断开/GeneratorExit
+                    # 时 finally 里 await 会被吞，回填永远不执行——2026-12-08 实测坑）
+                    if sc_tee is not None:
+                        await sc_tee[1]()
                 finally:
+                    if up is not None:
+                        await up.aclose()
                     await client.aclose()
             return StreamingResponse(queued_streamer(), media_type="text/event-stream")
 
@@ -3396,6 +3698,7 @@ async def proxy(path: str, request: Request):
                     _CHAT_DS_CACHE[data["id"]] = [str(x) for x in kb]
             elif request.method == "PUT" and p.startswith("chats/"):
                 cid = p.split("/", 1)[1].strip("/")
+                _CHAT_CFG_CACHE.pop(cid, None)  # P1 缓存：会话参数变了，签名缓存失效重拉
                 try:
                     jb = json.loads(body) if body else {}
                     kb = jb.get("kb_ids") or jb.get("dataset_ids")
@@ -3403,6 +3706,14 @@ async def proxy(path: str, request: Request):
                         _CHAT_DS_CACHE[cid] = [str(x) for x in kb]
                 except Exception:
                     pass
+            elif request.method in ("POST", "PUT", "DELETE") and (
+                re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/chunks", p)
+                or re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}/documents/[0-9a-zA-Z_\-]{6,64}/chunks", p)
+                or (request.method == "PUT" and re.match(r"^datasets/[0-9a-zA-Z_\-]{6,64}$", p))
+            ):
+                # P1 缓存失效：重解析/停解析/切片增删改/库设置（embedding/分块参数）变更
+                # → bump ACL 版本号，相关旧缓存指纹不再匹配（宁可重算不冒答旧风险）。
+                ACL.mark_dirty(ds_id=p.split("/")[1])
             resp_headers.pop("content-length", None)
         except Exception:
             pass  # 过滤失败宁可原样返回也不吞响应（守卫已在请求侧兜底）
