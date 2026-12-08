@@ -422,6 +422,21 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
         if (data === '[DONE]') return;
         try {
           const j = JSON.parse(data);
+          // 双格式兼容（2026-12-08 修"缓存命中/受限改道秒回但空答案"）：
+          // 原生引擎直透传 = OpenAI choices.delta；代理受限改道/缓存回放 = RAGFlow code/data
+          // （answer 累计全文 + final）。此前只认 choices，code/data 帧被静默丢弃 → 空答案+0切片+拒答横幅。
+          if (j && typeof j.code === 'number' && j.data && typeof j.data === 'object') {
+            const d = j.data;
+            const ref = d.reference?.chunks;
+            onEvent({
+              delta: typeof d.answer === 'string' && !d.final ? d.answer : '',
+              finalContent: d.final && typeof d.answer === 'string' ? d.answer : null,
+              reference: Array.isArray(ref) ? ref.map((c) => ({ ...c, document_name: c.document_name || c.document_keyword })) : null,
+              cumulative: true,
+              queue: typeof d.queue === 'number' ? d.queue : null,
+            });
+            continue;
+          }
           const d = j.choices?.[0]?.delta || {};
           onEvent({
             delta: typeof d.content === 'string' ? d.content : '',
