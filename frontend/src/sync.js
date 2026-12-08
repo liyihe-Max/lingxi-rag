@@ -39,13 +39,28 @@ export async function pullUserData(uid) {
       const r = await apiGet(kind);
       const remote = r?.value;
       const localRaw = localStorage.getItem(lsKey);
-      if (remote != null && remote !== '' && JSON.stringify(remote) !== 'null') {
+      // 空数组/空对象不算"服务端有数据"（2026-12-08 修：新部署服务端初始 []
+      // 覆盖本地历史，跑分/考卷看起来"没了"）；本地有内容则合并后补推
+      const remoteEmpty = remote == null || remote === '' ||
+        (Array.isArray(remote) && remote.length === 0) ||
+        (typeof remote === 'object' && !Array.isArray(remote) && Object.keys(remote).length === 0);
+      if (!remoteEmpty) {
         // messages 按账号分桶：只覆盖本账号桶，保留其他账号本地桶
         if (kind === 'messages') {
           let all = {};
           try { all = JSON.parse(localRaw || '{}'); } catch { /* ignore */ }
           all[uid] = remote;
           localStorage.setItem(lsKey, JSON.stringify(all));
+        } else if (Array.isArray(remote) && localRaw) {
+          // 列表类按 id 合并（服务端优先同 id），防任一端历史被整表覆盖
+          let local = [];
+          try { local = JSON.parse(localRaw) || []; } catch { /* ignore */ }
+          const seen = new Map();
+          for (const x of local) if (x && x.id) seen.set(x.id, x);
+          for (const x of remote) if (x && x.id) seen.set(x.id, x);
+          const merged = [...seen.values()];
+          localStorage.setItem(lsKey, JSON.stringify(merged));
+          if (merged.length > remote.length) await apiPut(kind, merged).catch(() => {});
         } else {
           localStorage.setItem(lsKey, JSON.stringify(remote));
         }
