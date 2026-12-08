@@ -62,6 +62,8 @@ export function StoreProvider({ children }) {
       return mine;
     } catch { return {}; }
   }); // chatId -> []
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   useEffect(() => {
     const t = setTimeout(() => {
       try {
@@ -375,15 +377,39 @@ export function StoreProvider({ children }) {
         patchMsg(chatId, aiId, (m) => ({ ...m, content: text, progress: 100, meta: { ...m.meta, ms: Math.round(performance.now() - genT0) } }));
       };
       if (enh?.datasetIds?.length) {
+        // 增强链路补上下文（2026-12-08 用户拍板：增强=原生+扩窗+检索增强，其他不变）：
+        // 原生链路历史由引擎会话托管；增强链路代理自己组提示词，历史须随请求带上。
+        // 取本会话最近 6 轮已完成问答（不含本轮），检索仍只用本轮问句（与原生对齐）。
+        const prior = (messagesRef.current[chatId] || []).filter((m) => m.id !== aiId && !m.streaming);
+        const hist = [];
+        for (let i = 0; i < prior.length; i++) {
+          const m = prior[i];
+          if (m.role === 'user' && prior[i + 1]?.role === 'assistant' && (prior[i + 1].content || '').trim()) {
+            hist.push({ q: String(m.content || '').slice(0, 500), a: String(prior[i + 1].content || '').slice(0, 800) });
+            i++;
+          }
+        }
         await api.streamAnswer({
           question, dataset_ids: enh.datasetIds,
           rewrite: !!enh.rewrite, window: enh.window || 0,
           top_n: enh.topN || 12, similarity_threshold: enh.threshold ?? 0,
           vector_similarity_weight: Number((1 - (enh.kwWeight ?? 0.7)).toFixed(2)),
           ...(enh.rerankId ? { rerank_id: enh.rerankId } : {}),
+          ...(hist.length ? { history: hist.slice(-6) } : {}),
         }, onEv, ctrl.signal);
       } else {
-        await api.streamChat(chatId, question, onEv, ctrl.signal);
+        // 受限库会话被代理改道增强检索时，代理需要历史（引擎 openai 通道不落 session，
+        // 代理拉不到）——随请求带上最近 6 轮，原生引擎会忽略该未知字段，行为不变。
+        const prior = (messagesRef.current[chatId] || []).filter((m) => m.id !== aiId && !m.streaming);
+        const hist = [];
+        for (let i = 0; i < prior.length; i++) {
+          const m = prior[i];
+          if (m.role === 'user' && prior[i + 1]?.role === 'assistant' && (prior[i + 1].content || '').trim()) {
+            hist.push({ q: String(m.content || '').slice(0, 500), a: String(prior[i + 1].content || '').slice(0, 800) });
+            i++;
+          }
+        }
+        await api.streamChat(chatId, question, onEv, ctrl.signal, 200000, hist.slice(-6));
       }
       patchMsg(chatId, aiId, (m) => ({
         ...m,

@@ -3167,6 +3167,25 @@ _ENH_SYSTEM = (
 )
 
 
+def _hist_block(history) -> str:
+    """把前端带的最近≤6轮问答组块（2026-12-08 增强链路补上下文）。
+    非法/空返回 ""。每条问≤500字、答≤800字，防 token 膨胀。"""
+    if not isinstance(history, list) or not history:
+        return ""
+    lines = []
+    for h in history[-6:]:
+        if not isinstance(h, dict):
+            continue
+        q = str(h.get("q") or "").strip()[:500]
+        a = str(h.get("a") or "").strip()[:800]
+        if q and a:
+            lines.append(f"问：{q}\n答：{a}")
+    if not lines:
+        return ""
+    return ("以下是本会话的历史对话（仅供理解当前问题中的指代与上下文，"
+            "答案仍必须依据知识库内容）：\n" + "\n\n".join(lines) + "\n历史对话结束。\n\n")
+
+
 @app.post("/rag/answer")
 async def rag_answer(request: Request):
     """增强问答：增强检索 → 组装上下文 → 流式生成（SSE，与 RAGFlow 会话格式一致）。
@@ -3195,10 +3214,16 @@ async def rag_answer(request: Request):
     top_n = max(1, min(30, int(body.get("top_n") or 12)))
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
+    # ---- 上下文历史（2026-12-08 用户拍板：增强=原生+扩窗+检索增强，其他不变）----
+    # 原生链路历史由引擎会话托管；增强链路代理组提示词，历史由前端随请求带上（≤6轮）。
+    # 检索仍只用本轮问句（与原生对齐）；跑分/评测不带 history → 行为与旧版完全一致。
+    hist_block = _hist_block(body.get("history"))
+
     # ---- P1 语义缓存：拿锁前查缓存，命中秒回不排队；未命中走原链路并回填 ----
+    # 带历史的请求不查/不存缓存：答案依赖上下文，缓存条目无历史，回放会答非所问。
     sc_key = None
     sc_hit = None
-    if _SEMCACHE_ON:
+    if _SEMCACHE_ON and not hist_block:
         sc_key = await _semcache_key(request.state.user, ds_ids, _enh_params(body))
         if sc_key is not None:
             sc_hit = await SC.lookup(question, sc_key[0], sc_key[1])
@@ -3239,7 +3264,7 @@ async def rag_answer(request: Request):
             }
             meta = {"queries": retr.get("queries"), "fusion": retr.get("fusion"),
                     "expand": retr.get("expand"), "stages": retr.get("stages"), "retrieve_ms": retr.get("ms")}
-            prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{question}"
+            prompt = f"{_ENH_SYSTEM}\n{hist_block}以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{question}"
             # 首帧：引用 + 增强元信息（answer 为空，前端只取 reference）
             yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False, "queue": 0,
                                                             "reference": reference, "enh": meta}}, ensure_ascii=False) + "\n\n"
@@ -3512,10 +3537,17 @@ async def proxy(path: str, request: Request):
         # （引擎原生检索不认代理过滤；代理链路才能塞有权文档名单）。
         # 把请求体 messages 末条 user 内容取出，调 _retrieve_impl(ACL过滤)+生成，SSE 格式与原生一致。
         if ds_ids and ACL.any_restriction(ds_ids):
+            hist_block2 = ""
             try:
                 jb = json.loads(body) if body else {}
                 msgs = jb.get("messages") or []
                 q = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), "")
+                # 改道分支补上下文（2026-12-08）：引擎 openai 通道不落 session（实测
+                # GET sessions 为空），历史由前端随 body.history 带上；带历史不查/存缓存。
+                hist_block2 = _hist_block(jb.get("history"))
+                if hist_block2:
+                    sc_key = None
+                    sc_hit = None
             except Exception:
                 q = ""
             if q:
@@ -3538,7 +3570,7 @@ async def proxy(path: str, request: Request):
                                                                             "reference": reference}}, ensure_ascii=False) + "\n\n"
                             know = "\n\n".join(f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
                                                for i, c in enumerate(chunks))
-                            prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{q}"
+                            prompt = f"{_ENH_SYSTEM}\n{hist_block2}以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{q}"
                             req2 = client.build_request("POST", "/api/v1/chat/completions",
                                                         headers=fwd_headers,
                                                         content=json.dumps({"model": "model", "stream": True,
