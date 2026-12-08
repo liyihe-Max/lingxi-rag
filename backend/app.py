@@ -704,13 +704,18 @@ def _sse_sc_enh(entry: dict):
 
 
 def _sse_sc_native(entry: dict):
-    """原生链路缓存回放：OpenAI delta 格式（与 streamChat 解析口径一致）。"""
-    ref = entry.get("reference") or {}
-    ref_chunks = ref.get("chunks") if isinstance(ref, dict) else ref
+    """原生链路缓存回放：RAGFlow code/data 帧（与原生上游实测格式一致，
+    2026-12-08 修：此前发 OpenAI delta 格式，受限改道会话的前端解析不到致空答案）。"""
+    reference = entry.get("reference") or {"chunks": [], "doc_aggs": []}
+    if not isinstance(reference, dict):
+        reference = {"chunks": reference or [], "doc_aggs": []}
     yield _sse_queue_frame(0)
-    delta = {"content": entry.get("answer") or "", "reference": ref_chunks or []}
-    yield ("data:" + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) + "\n\n").encode("utf-8")
-    yield b"data:[DONE]\n\n"
+    yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
+                                                    "reference": reference}}, ensure_ascii=False) + "\n\n"
+    yield "data:" + json.dumps({"code": 0, "message": "success",
+                                "data": {"answer": entry.get("answer") or "", "final": True}},
+                               ensure_ascii=False) + "\n\n"
+    yield "data:" + json.dumps({"code": 0, "message": "success", "data": True}, ensure_ascii=False) + "\n\n"
 
 
 def _native_tee_factory(question: str, key):

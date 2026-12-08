@@ -29,7 +29,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import threading
 import time
 
@@ -46,12 +45,13 @@ EMBED_MODEL = os.environ.get("SEMCACHE_EMBED_MODEL", "bge-m3:latest")
 RERANK_URL = os.environ.get("SEMCACHE_RERANK_URL",
                             os.environ.get("RERANK_URL", "http://127.0.0.1:8402/v1/rerank"))
 RERANK_MODEL = os.environ.get("RERANK_MODEL", "bge-reranker-v2-m3")
-# 阈值标定（2026-12-08，31 组问题对全链实测）：
-# - cos 0.90：0.92 会漏"最长几个月↔最长可以约定多久"(0.9067)；0.90 全召回
-# - rerank 3.5：2.0 会误放"加班费怎么算↔周末加班费怎么算"(rr 3.16)；
-#   正例最低 rr 3.097（最长↔最长可以约定多久）与误放 3.16 几乎重叠，无法两全。
-#   取 3.5：0 误放（安全优先），代价是漏 1 个长改写正例（宁可重算不答错）。
-COS_THRESHOLD = float(os.environ.get("SEMCACHE_COS_THRESHOLD", "0.90"))
+# 阈值标定（2026-12-08，31 组问题对全链实测 + 用户拍板"余弦+rerank 就行，不死板"）：
+# - cos 0.85：只做粗筛（谁有资格进精判），不决定命中。0.90 会漏"去掉文档名前缀"
+#   类改写（实测 0.8789）；粗筛放宽的误放由 rerank 把关。
+# - rerank 3.5：命中唯一语义判据。实测数字变化对（3个月↔6个月 rr 2.758、
+#   5天↔10天 rr 1.753）与限定词变化对（周末加班费 rr 3.16）都低于 3.5，
+#   故数字闸/方向词闸按用户拍板移除——rerank 已覆盖这些区分。
+COS_THRESHOLD = float(os.environ.get("SEMCACHE_COS_THRESHOLD", "0.85"))
 RERANK_THRESHOLD = float(os.environ.get("SEMCACHE_RERANK_THRESHOLD", "3.5"))
 TTL_SECONDS = float(os.environ.get("SEMCACHE_TTL_SECONDS", str(7 * 86400)))
 MAX_ENTRIES = int(os.environ.get("SEMCACHE_MAX_ENTRIES", "500"))
@@ -106,41 +106,10 @@ def params_sig(params: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-# ---- 数字闸 ----
-_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
-
-
-def _nums(text: str) -> list:
-    return sorted(_NUM_RE.findall(str(text or "")))
-
-
-def nums_compatible(a: str, b: str) -> bool:
-    """阿拉伯数字多重集一致才放行（"3个月" vs "6个月" 拒绝）。中文数字交给 rerank。"""
-    return _nums(a) == _nums(b)
-
-
-# ---- 方向词闸（2026-12-08 实测标定：rerank 对"低于↔高于"给 5.59 高分，必须硬拦）----
-# 同组词落在不同侧 → 语义方向相反，拒绝命中。组词按业务域扩充（环境变量暂不开放，改代码加）。
-_OPPOSITE_GROUPS = [
-    ("低于", "高于"), ("不得低", "不得高"),
-    ("最长", "最短"), ("最多", "最少"), ("最大", "最小"),
-    ("上限", "下限"), ("最高", "最低"),
-    ("之前", "之后"), ("提前", "延后"),
-    ("离职", "入职"), ("辞职", "入职"),
-    ("注册", "实缴"),  # 注册资本 vs 实缴资本
-]
-
-
-def direction_compatible(a: str, b: str) -> bool:
-    """方向词一致性：两问句在同一组方向词上必须落同侧（或都不含）。"""
-    sa, sb = str(a or ""), str(b or "")
-    for w1, w2 in _OPPOSITE_GROUPS:
-        a1, a2 = w1 in sa, w2 in sa
-        b1, b2 = w1 in sb, w2 in sb
-        if (a1 and b2 and not b1) or (a2 and b1 and not b2):
-            return False
-        # 一侧含方向词另一侧完全不含 → 也拦（"加班费怎么算" vs "周末加班费怎么算"类限定差异交给 rerank）
-    return True
+# ---- 数字闸/方向词闸已移除（2026-12-08 用户拍板：余弦+rerank 就行，不死板）----
+# 实测依据：数字变化对 rerank 1.15~2.76、方向对（最长↔最短）-2.42，均被 3.5 线拦住。
+# 诚实边界：rerank 对"低于↔高于"给 5.59 高分（31 组标定唯一漏点），此口径下会误放——
+# 用户知情选择命中率优先。若日后 badcase 出现，可恢复方向词闸（git 历史里有）。
 
 
 # ---- 向量与相似度 ----
@@ -219,9 +188,7 @@ async def lookup(question: str, fp: str, psig: str):
     with _LOCK:
         cands = [e for e in _ENTRIES
                  if e.get("fp") == fp and e.get("params") == psig
-                 and now - float(e.get("ts") or 0) < TTL_SECONDS
-                 and nums_compatible(q, e.get("q"))
-                 and direction_compatible(q, e.get("q"))]
+                 and now - float(e.get("ts") or 0) < TTL_SECONDS]
     if not cands:
         with _LOCK:
             _STATS["miss"] += 1
