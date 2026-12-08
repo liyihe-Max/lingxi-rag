@@ -3221,10 +3221,12 @@ async def rag_answer(request: Request):
     hist_block = _hist_block(body.get("history"))
 
     # ---- P1 语义缓存：拿锁前查缓存，命中秒回不排队；未命中走原链路并回填 ----
-    # 带历史的请求不查/不存缓存：答案依赖上下文，缓存条目无历史，回放会答非所问。
+    # 缓存禁用口径（2026-12-08 二次修，用户实测同会话自包含问不命中）：
+    # 只有"带历史 且 问题含指代词"才禁用——真追问答案依赖上下文，回放会答非所问；
+    # 自包含问题带不带历史答案一致，照常查/存（与原生分支口径对齐）。
     sc_key = None
     sc_hit = None
-    if _SEMCACHE_ON and not hist_block:
+    if _SEMCACHE_ON and not (hist_block and not _self_contained(question)):
         sc_key = await _semcache_key(request.state.user, ds_ids, _enh_params(body))
         if sc_key is not None:
             sc_hit = await SC.lookup(question, sc_key[0], sc_key[1])
@@ -3544,9 +3546,10 @@ async def proxy(path: str, request: Request):
                 msgs = jb.get("messages") or []
                 q = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), "")
                 # 改道分支补上下文（2026-12-08）：引擎 openai 通道不落 session（实测
-                # GET sessions 为空），历史由前端随 body.history 带上；带历史不查/存缓存。
+                # GET sessions 为空），历史由前端随 body.history 带上。
+                # 缓存禁用口径同 /rag/answer：带历史 且 含指代词才禁；自包含问照常查/存。
                 hist_block2 = _hist_block(jb.get("history"))
-                if hist_block2:
+                if hist_block2 and not _self_contained(q):
                     sc_key = None
                     sc_hit = None
             except Exception:
