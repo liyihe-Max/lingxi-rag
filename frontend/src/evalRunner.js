@@ -207,9 +207,10 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
             top_n: enh.topN || 12, similarity_threshold: enh.threshold ?? 0,
             vector_similarity_weight: enh.vecWeight ?? 0.3,
             ...(enh.rerankId ? { rerank_id: enh.rerankId } : {}),
+            eval: true, // 跑分=评测活动（2026-12-09 用户拍板）：成本账归 eval，管理员视角不计
           }, onEv, signal);
         } else {
-          await api.streamChat(chatId, item.question, onEv, signal);
+          await api.streamChat(chatId, item.question, onEv, signal, 200000, [], true);
         }
       } catch (e) {
         if (signal?.aborted) break;

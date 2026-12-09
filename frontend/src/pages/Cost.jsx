@@ -113,6 +113,9 @@ export default function CostPage() {
   const cache = data?.cache || {};
   const hitRate = cache.lookup > 0 ? (cache.hit / cache.lookup) * 100 : 0;
   const pricing = data?.pricing || { models: {} };
+  // 角色口径（2026-12-09）：developer 全量账可编辑价格；admin 仅非评测账、价格只读
+  const canEdit = !!data?.can_edit_pricing;
+  const nonEval = data?.scope === 'non_eval';
 
   const startEdit = () => {
     setDraft(JSON.parse(JSON.stringify(pricing)));
@@ -145,7 +148,7 @@ export default function CostPage() {
       <div className="cost-head">
         <div>
           <h2 className="cost-title"><Icon name="chart" size={20} /> 调用追踪 · 成本看板</h2>
-          <p className="cost-sub">每次 LLM 调用的 token / 成本 / 耗时全记录。百炼取 API 真实用量可对账；引擎生成无 usage 返回，按字符估算（标 <span className="cost-est-tag">估</span>）。</p>
+          <p className="cost-sub">每次 LLM 调用的 token / 成本 / 耗时全记录。百炼取 API 真实用量可对账；引擎生成无 usage 返回，按字符估算（标 <span className="cost-est-tag">估</span>）。{nonEval && <span className="cost-scope-tag">管理员视角：不含质量评测产生的调用</span>}</p>
         </div>
         <div className="cost-head-actions">
           <select className="input cost-days" value={days} onChange={(e) => setDays(Number(e.target.value))} aria-label="统计范围">
@@ -241,7 +244,8 @@ export default function CostPage() {
               <h3>模型价格表</h3>
               <div className="cost-panel-actions">
                 <span className="cost-panel-note">¥ / 百万 token · 折扣手动维护（百炼无实时折扣接口）</span>
-                {!editing ? <button className="btn btn-sm" onClick={startEdit}><Icon name="edit" size={13} /> 编辑</button>
+                {!canEdit ? <span className="cost-readonly-tag">只读</span>
+                  : !editing ? <button className="btn btn-sm" onClick={startEdit}><Icon name="edit" size={13} /> 编辑</button>
                   : <><button className="btn btn-sm" onClick={() => setEditing(false)} disabled={saving}>取消</button>
                     <button className="btn btn-sm btn-primary" onClick={saveEdit} disabled={saving}>{saving ? '保存中…' : '保存'}</button></>}
               </div>

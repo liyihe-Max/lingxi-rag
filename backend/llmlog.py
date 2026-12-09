@@ -125,14 +125,27 @@ def cost_of(model: str, tin: int, tout: int) -> float:
     return round((tin * pi + tout * po) / 1_000_000 * disc, 6)
 
 
+# 评测类用途（2026-12-09 用户拍板角色口径）：出题/复核/判分/OCR 属质量评测活动，
+# 管理员视角的成本账不含这些；跑分问答由前端带 eval 标记归入此类。
+_EVAL_PURPOSES = {"gen", "grade", "review_blind", "review_judge", "ocr"}
+
+
+def is_eval_purpose(purpose: str) -> bool:
+    return str(purpose or "") in _EVAL_PURPOSES
+
+
 def record(purpose: str, model: str, tin: int, tout: int, ms: int,
-           uid: str = "", ok: bool = True, estimated: bool = False, extra: dict | None = None):
-    """异步落一条调用记录。失败静默（记账不该拖垮业务）。"""
+           uid: str = "", ok: bool = True, estimated: bool = False,
+           eval_call: bool | None = None, extra: dict | None = None):
+    """异步落一条调用记录。失败静默（记账不该拖垮业务）。
+    eval_call：None=按用途自动判定；跑分问答显式传 True。"""
     try:
+        ev = is_eval_purpose(purpose) if eval_call is None else bool(eval_call)
         rec = {
             "ts": time.time(), "purpose": purpose, "model": str(model or ""),
             "tin": int(tin), "tout": int(tout), "ms": int(ms),
             "uid": uid, "ok": bool(ok), "estimated": bool(estimated),
+            "eval": ev,
             "cost": cost_of(model, tin, tout),
         }
         if extra:
@@ -146,9 +159,10 @@ def record(purpose: str, model: str, tin: int, tout: int, ms: int,
 
 
 def record_estimated(purpose: str, model: str, prompt: str, answer: str, ms: int,
-                     uid: str = "", ok: bool = True, extra: dict | None = None):
+                     uid: str = "", ok: bool = True, eval_call: bool | None = None,
+                     extra: dict | None = None):
     record(purpose, model, estimate_tokens(prompt), estimate_tokens(answer), ms,
-           uid=uid, ok=ok, estimated=True, extra=extra)
+           uid=uid, ok=ok, estimated=True, eval_call=eval_call, extra=extra)
 
 
 def _read_all() -> list:
@@ -170,12 +184,16 @@ def _read_all() -> list:
     return out
 
 
-def stats(days: int = 30) -> dict:
-    """聚合：概览 + 按日 + 按模型 + 按用途 + 明细（最近200条）。"""
+def stats(days: int = 30, include_eval: bool = True) -> dict:
+    """聚合：概览 + 按日 + 按模型 + 按用途 + 明细（最近200条）。
+    include_eval=False：管理员视角，剔除评测类调用（历史无 eval 字段按用途反推）。"""
     recs = _read_all()
     now = time.time()
     cutoff = now - days * 86400
     recs = [r for r in recs if r.get("ts", 0) >= cutoff]
+    if not include_eval:
+        recs = [r for r in recs
+                if not (r.get("eval") if "eval" in r else is_eval_purpose(r.get("purpose")))]
     today = time.strftime("%Y-%m-%d", time.localtime(now))
 
     def _day(r):

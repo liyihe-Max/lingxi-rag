@@ -379,7 +379,7 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
 
 // ---------- 问答（SSE 流式，核心） ----------
 // onEvent({ delta, finalContent, reference })；signal 用于停止生成；超时 ≥180s。
-export async function streamChat(chatId, question, onEvent, signal, timeout = 200000, history = []) {
+export async function streamChat(chatId, question, onEvent, signal, timeout = 200000, history = [], evalCall = false) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   const onAbort = () => ctrl.abort();
@@ -396,6 +396,8 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
         // 受限库改道分支的历史来源（2026-12-08）：引擎 openai 通道不落 session，
         // 代理改道时拉不到历史，由前端带上；原生引擎忽略该未知字段，行为不变。
         ...(history.length ? { history } : {}),
+        // 跑分标记（2026-12-09）：评测活动成本账归 eval，管理员视角不计；引擎忽略未知字段。
+        ...(evalCall ? { eval: true } : {}),
       }),
       signal: ctrl.signal,
     });

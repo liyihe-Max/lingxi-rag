@@ -607,28 +607,34 @@ async def semcache_clear(request: Request):
     return {"ok": True}
 
 
-# ---- P2 成本看板接口（developer 独占）----
+# ---- P2 成本看板接口（2026-12-09 角色口径：developer+admin 可见）----
+# developer 全量账（含评测）；admin 仅非评测账（他没有质量评测页，不该看到评测烧的钱）。
+# 价格表：developer+admin 可读，仅 developer 可编辑（折扣是全局计费口径）。
 @app.get("/rag/llm-stats")
 async def llm_stats(request: Request, days: int = 30):
-    if request.state.user["role"] != "developer":
-        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
-    s = LLMLOG.stats(days=max(1, min(365, days)))
-    s["cache"] = SC.stats()  # 缓存命中率顺带接入看板
+    role = request.state.user["role"]
+    if role not in ("developer", "admin"):
+        return JSONResponse({"ok": False, "error": "仅开发者/管理员"}, status_code=403)
+    s = LLMLOG.stats(days=max(1, min(365, days)), include_eval=(role == "developer"))
+    s["cache"] = SC.stats()  # 缓存命中率顺带接入看板（问答侧，与评测无关）
+    s["scope"] = "all" if role == "developer" else "non_eval"
+    s["can_edit_pricing"] = role == "developer"
     return {"ok": True, **s}
 
 
 @app.get("/rag/pricing")
 async def pricing_get(request: Request):
-    if request.state.user["role"] != "developer":
-        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+    if request.state.user["role"] not in ("developer", "admin"):
+        return JSONResponse({"ok": False, "error": "仅开发者/管理员"}, status_code=403)
     return {"ok": True, "pricing": LLMLOG.get_pricing()}
 
 
 @app.post("/rag/pricing")
 async def pricing_set(request: Request):
-    """可编辑价格表：models 单价/折扣、daily_alert_cny。折扣手动维护（百炼无查询接口）。"""
+    """可编辑价格表：models 单价/折扣、daily_alert_cny。折扣手动维护（百炼无查询接口）。
+    仅 developer 可编辑（admin 只读）。"""
     if request.state.user["role"] != "developer":
-        return JSONResponse({"ok": False, "error": "仅开发者"}, status_code=403)
+        return JSONResponse({"ok": False, "error": "仅开发者可编辑价格表"}, status_code=403)
     try:
         patch = await request.json()
     except Exception:
@@ -749,12 +755,12 @@ def _sse_sc_native(entry: dict):
     yield "data:" + json.dumps({"code": 0, "message": "success", "data": True}, ensure_ascii=False) + "\n\n"
 
 
-def _native_tee_factory(question: str, key, uid: str = "", prompt: str = ""):
+def _native_tee_factory(question: str, key, uid: str = "", prompt: str = "", eval_call: bool = False):
     """原生链路边透传边收集（tee）：流正常结束（[DONE] 或 final:true）才回填缓存+P2记账。
     key=None（未算出指纹/多轮）仍创建 tee 用于 P2 记账（只是不回填缓存）。"""
     state = {"buf": b"", "answer": "", "ref": None, "done": False, "err": False,
              "vec": None, "fp": key[0] if key else None, "psig": key[1] if key else None,
-             "t0": time.time(), "uid": uid, "prompt": prompt}
+             "t0": time.time(), "uid": uid, "prompt": prompt, "eval": bool(eval_call)}
 
     async def tee(chunk: bytes):
         st = state
@@ -803,7 +809,8 @@ def _native_tee_factory(question: str, key, uid: str = "", prompt: str = ""):
             LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1",
                                     st["prompt"] or question, st["answer"],
                                     int((time.time() - st["t0"]) * 1000),
-                                    uid=st["uid"], ok=st["done"] and not st["err"])
+                                    uid=st["uid"], ok=st["done"] and not st["err"],
+                                    eval_call=st["eval"])
         except Exception:
             pass
         if not st["fp"]:
@@ -3378,11 +3385,12 @@ async def rag_answer(request: Request):
                 await up.aclose()
                 LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1", prompt, sc_acc["answer"],
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"],
-                                        ok=sc_acc["done"])
+                                        ok=sc_acc["done"], eval_call=bool(body.get("eval")))
             except Exception as ex:
                 sc_acc["done"] = False  # 出错不回填
                 LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1", prompt, sc_acc["answer"],
-                                        int((time.time() - gen_t0) * 1000), uid=request.state.user["id"], ok=False)
+                                        int((time.time() - gen_t0) * 1000), uid=request.state.user["id"], ok=False,
+                                        eval_call=bool(body.get("eval")))
                 yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
             finally:
                 await client.aclose()
@@ -3634,7 +3642,8 @@ async def proxy(path: str, request: Request):
                 q = ""
             if q:
                 uid = u["id"]
-                sc_tee = _native_tee_factory(q, sc_key, uid=uid, prompt=q)
+                sc_tee = _native_tee_factory(q, sc_key, uid=uid, prompt=q,
+                                             eval_call=bool(jb.get("eval")))
                 async def acl_streamer():
                     up = None
                     client = _client()
@@ -3672,7 +3681,11 @@ async def proxy(path: str, request: Request):
                         await client.aclose()
                 return StreamingResponse(acl_streamer(), media_type="text/event-stream")
         if ds_ids:
-            sc_tee = _native_tee_factory(sc_q, sc_key, uid=u["id"], prompt=sc_q)
+            try:
+                _eval_flag = bool((json.loads(body) if body else {}).get("eval"))
+            except Exception:
+                _eval_flag = False
+            sc_tee = _native_tee_factory(sc_q, sc_key, uid=u["id"], prompt=sc_q, eval_call=_eval_flag)
             async def queued_streamer():
                 client = _client()
                 up = None

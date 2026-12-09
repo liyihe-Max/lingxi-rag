@@ -17,14 +17,14 @@ const NAV = [
   { id: 'chat', label: '智能问答', icon: 'chat' },
   { id: 'eval', label: '质量评测', icon: 'chart', badge: 'Pro', devOnly: true },
   { id: 'retrieval', label: '检索调试台', icon: 'search', devOnly: true },
-  { id: 'cost', label: '成本看板', icon: 'bolt', badge: 'Pro', devOnly: true },
+  { id: 'cost', label: '成本看板', icon: 'bolt', badge: 'Pro', adminOnly: true },
   { id: 'settings', label: '模型设置', icon: 'settings', adminOnly: true },
 ];
 
 // 页面权限（2026-12-04 用户拍板）：质量评测+检索调试台仅开发者（内置 admin 账号）；
 // 模型设置仅管理员及以上。菜单隐藏 + 路由拦截双保险；后端同款校验兜底。
-const ADMIN_PAGES = new Set(['settings']);
-const DEV_PAGES = new Set(['eval', 'retrieval', 'cost']);
+const ADMIN_PAGES = new Set(['settings', 'cost']);
+const DEV_PAGES = new Set(['eval', 'retrieval']);
 
 const TITLES = { datasets: '知识库管理', detail: '知识库详情', chat: '智能问答', eval: '质量评测', retrieval: '检索调试台', cost: '成本看板', settings: '模型设置' };
 
@@ -321,7 +321,7 @@ function AppShell({ authUser, onLogout, onChangePw, pwModal, closePw }) {
           {route.page === 'chat' && <ChatPage />}
           {isDev && route.page === 'eval' && <EvalPage />}
           {isDev && route.page === 'retrieval' && <RetrievalLabPage />}
-          {isDev && route.page === 'cost' && <CostPage />}
+          {isAdmin && route.page === 'cost' && <CostPage />}
           {isAdmin && route.page === 'settings' && <SettingsPage />}
         </div>
       </div>
