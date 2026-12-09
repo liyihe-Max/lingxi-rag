@@ -187,12 +187,12 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
     let answer = '';
     let refs = [];
     let error = null;
+    let enhMeta = null; // 2026-12-09 修：声明必须在 try 外——原先在 try 内 let，rec 引用时 TDZ/作用域外抛 "enhMeta is not defined"
     // 偶发快速失败（并发会话/瞬时网络）自动重试 1 次，间隔 3s；用户主动停止不重试
     for (let attempt = 0; attempt < 2; attempt++) {
-      answer = ''; refs = []; error = null;
+      answer = ''; refs = []; error = null; enhMeta = null;
       const tA = Date.now();
       try {
-        let enhMeta = null; // 2026-12-04：改写版本/RRF/扩窗过程信息只在评测页展示（问答页已移除）
         const onEv = (ev) => {
           // 增强链路 delta 是累计全文（cumulative），原生链路是增量
           if (ev.delta) answer = ev.cumulative ? ev.delta : answer + ev.delta;
