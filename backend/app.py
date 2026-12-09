@@ -547,18 +547,22 @@ async def rag_users_kick(request: Request):
 # （增强 /rag/answer + 原生会话 completions）统一进一把全局锁，严格 FIFO 串行。
 # 排队中的请求每 0.5s 发一帧 queue 状态（前方人数），轮到后发 queue:0 再开始生成。
 # 历史：最初按知识库粒度加锁（同库串行、异库并行），现升级为全局一把锁。
-_GLOBAL_LOCK = asyncio.Lock()
+# 并发限流（2026-12-09 A+D 用户拍板）：全局串行改信号量4——最多4路问答真并行，
+# 超出排队。显存实测余量4.3G（10并发峰值7.97G/12G），ollama NUM_PARALLEL=4 配套。
+_CONC_LIMIT = int(os.environ.get("RAG_CONCURRENCY", "4"))
+_GLOBAL_LOCK = asyncio.Semaphore(_CONC_LIMIT)
 _QUEUE_WAITERS = 0  # 排队中（含正在拿锁）的总人数
 
 
 async def _acquire_ds_locks(ds_ids: list[str]):
-    """全局串行：yield (前方人数, 是否已拿到)。退出时自动释放。
-    参数 ds_ids 保留签名兼容（不再按库区分）。FIFO 由 asyncio.Lock 唤醒顺序保证。"""
+    """并发限流（信号量 _CONC_LIMIT）：yield (前方人数, 是否已拿到)。退出时自动释放。
+    参数 ds_ids 保留签名兼容（不再按库区分）。FIFO 由 asyncio.Semaphore 唤醒顺序保证。
+    缓存命中路径不调用本函数（D：秒回不占并发额度）。"""
     global _QUEUE_WAITERS
     _QUEUE_WAITERS += 1
     held = False
     try:
-        while _GLOBAL_LOCK.locked():
+        while _GLOBAL_LOCK._value <= 0:  # 无空位：排队并播报前方人数
             yield max(0, _QUEUE_WAITERS - 1), False
             await asyncio.sleep(0.5)
         await _GLOBAL_LOCK.acquire()
