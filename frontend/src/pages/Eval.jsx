@@ -173,6 +173,7 @@ function NewTaskModal({ onClose }) {
   const [preview, setPreview] = React.useState(null);  // { name, items } 考卷预览
   const [enhRewrite, setEnhRewrite] = React.useState(false); // P1-4 查询改写（默认关＝基线）
   const [enhWindow, setEnhWindow] = React.useState(0);       // P1-5 上下文扩窗（0=关）
+  const [useCache, setUseCache] = React.useState(false);     // 2026-12-09 用户要求：跑分默认不吃缓存（考试要真跑）
   const fileRef = React.useRef(null);
   const uploadTarget = React.useRef(null);
   // 跑分前防线（2026-12-02 报障根因一）：选中的库若有未解析文档，考题必然零召回全错。
@@ -295,7 +296,7 @@ function NewTaskModal({ onClose }) {
     const specs = picked.map((id) => {
       const ds = list.find((d) => d.id === id);
       const key = choice[id] || 'builtin';
-      const spec = { cat: ds.name, datasetId: ds.id, enhRewrite, enhWindow };
+      const spec = { cat: ds.name, datasetId: ds.id, enhRewrite, enhWindow, useCache };
       if (key !== 'builtin') {
         const c = customs.find((x) => x.id === key);
         spec.testsetId = key;
@@ -432,6 +433,16 @@ function NewTaskModal({ onClose }) {
         {(enhRewrite || enhWindow > 0)
           ? <span className="badge badge-blue" style={{ alignSelf: 'center' }}>增强模式（走代理增强问答，每题略慢）</span>
           : <span className="badge badge-gray" style={{ alignSelf: 'center' }}>基线模式（与历史成绩同口径）</span>}
+      </div>
+      <div className="rl-enh" style={{ marginTop: 10 }}>
+        <span className="rl-label">语义缓存</span>
+        <label className="rl-param rl-param-toggle" title="开启后同问题命中缓存秒回（1s/题），测的是缓存回放；关闭则每题真实调用模型，测当前模型真实水平。考试建议关">
+          <span>跑分吃缓存 <span className="muted" style={{ fontSize: 11 }}>默认关＝每题真跑</span></span>
+          <Toggle on={useCache} onChange={setUseCache} label="跑分启用语义缓存" />
+        </label>
+        {useCache
+          ? <span className="badge badge-amber" style={{ alignSelf: 'center' }}>缓存模式（命中秒回，非实时成绩）</span>
+          : <span className="badge badge-green" style={{ alignSelf: 'center' }}>真跑模式（每题真实调用）</span>}
       </div>
       <p style={{ margin: '8px 0 0', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
         多个任务<b>按加入顺序串行执行</b>（一个跑完自动跑下一个），全程后台运行，结果永久保存在本机浏览器，可随时删除。
@@ -1673,6 +1684,8 @@ function TaskReport({ task, onRerun }) {
               <span className="badge badge-blue" style={{ marginTop: 4, marginLeft: 6 }}
                 title="本次是同卷同参数重测，可与上一条任务的成绩直接对比（改解析器/检索逻辑前后的效果）">重测</span>
             )}
+            <span className={`badge ${task.answerModel === 'local' ? 'badge-green' : 'badge-blue'}`} style={{ marginTop: 4, marginLeft: 6 }} title="本次跑分使用的回答模型环境">{task.answerModel === 'local' ? '内网模型' : '云端模型'}</span>
+            {task.useCache && <span className="badge badge-amber" style={{ marginTop: 4, marginLeft: 6 }} title="命中语义缓存秒回，非实时成绩">缓存</span>}
             <span className="ev-verdict" style={{ background: verdict.bg, color: verdict.fg }}>{verdict.txt}</span>
             {/* 重新测试：改完逻辑一键同卷重跑（旧记录保留做 A/B）；未跑完的另给「继续跑分」补剩余题 */}
             <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1926,6 +1939,8 @@ function TaskCard({ task, active, onSelect, onDelete }) {
           <div className="ev-task-sub">{fmtTs(task.createdAt)} · {total} 题{task.testsetName ? ` · ${paperName(task)}` : ''}</div>
           {enhLabel(task) && <span className="badge badge-blue" style={{ marginTop: 3 }} title="本次跑分启用了检索增强，与基线任务同卷对比即为 A/B">{enhLabel(task)}</span>}
           {task.rerunOf && <span className="badge badge-gray" style={{ marginTop: 3, marginLeft: enhLabel(task) ? 6 : 0 }} title="同卷同参数重测，可与上一条成绩直接对比">重测</span>}
+          <span className={`badge ${task.answerModel === 'local' ? 'badge-green' : 'badge-blue'}`} style={{ marginTop: 3, marginLeft: 6 }} title="本次跑分使用的回答模型环境">{task.answerModel === 'local' ? '内网模型' : '云端模型'}</span>
+          {task.useCache && <span className="badge badge-amber" style={{ marginTop: 3, marginLeft: 6 }} title="本次跑分命中语义缓存秒回，非实时成绩">缓存</span>}
         </div>
         <span style={{ marginLeft: 'auto' }}>{statusBadge}</span>
       </div>

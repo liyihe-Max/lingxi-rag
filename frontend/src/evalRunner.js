@@ -170,7 +170,7 @@ export function gradeOne(item, answer, refs) {
 // shouldYield(): 返回 true 表示用户正在智能问答等回答，跑分让路（题间等待，不打断已发出的题）
 // enh: 开启增强问答时传 { datasetIds, rewrite, window, rerankId, topN }，
 //      走代理 /rag/answer（增强检索 → 生成），否则走原生会话 streamChat（基线）。
-export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, shouldYield, enh }) {
+export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, shouldYield, enh, useCache = false }) {
   const results = [];
   const yieldWait = async () => {
     // 每 2s 检查一次；用户问答结束立即继续；停止信号可随时中断
@@ -208,9 +208,10 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
             vector_similarity_weight: enh.vecWeight ?? 0.3,
             ...(enh.rerankId ? { rerank_id: enh.rerankId } : {}),
             eval: true, // 跑分=评测活动（2026-12-09 用户拍板）：成本账归 eval，管理员视角不计
+            use_cache: !!useCache, // 缓存开关（默认关＝每题真跑）
           }, onEv, signal);
         } else {
-          await api.streamChat(chatId, item.question, onEv, signal, 200000, [], true);
+          await api.streamChat(chatId, item.question, onEv, signal, 200000, [], true, !!useCache);
         }
       } catch (e) {
         if (signal?.aborted) break;

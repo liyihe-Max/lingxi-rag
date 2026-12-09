@@ -3363,9 +3363,11 @@ async def rag_answer(request: Request):
     # 自包含问题带不带历史答案一致，照常查/存（与原生分支口径对齐）。
     sc_key = None
     sc_hit = None
+    # 跑分缓存开关（2026-12-09 用户要求）：eval 且 use_cache=false → 不查但仍回填（真跑结果供后续命中）
+    _skip_lookup = bool(body.get("eval")) and body.get("use_cache") is False
     if _SEMCACHE_ON and not (hist_block and not _self_contained(question)):
         sc_key = await _semcache_key(request.state.user, ds_ids, _enh_params(body))
-        if sc_key is not None:
+        if sc_key is not None and not _skip_lookup:
             sc_hit = await SC.lookup(question, sc_key[0], sc_key[1])
     if sc_hit is not None:
         def cached_gen():
@@ -3657,6 +3659,12 @@ async def proxy(path: str, request: Request):
         sc_key = None
         sc_hit = None
         sc_q = ""
+        # 跑分缓存开关（2026-12-09）：eval 且 use_cache=false → 不查但仍回填
+        try:
+            _jb_nc = json.loads(body) if body else {}
+            _skip_lookup_n = bool(_jb_nc.get("eval")) and _jb_nc.get("use_cache") is False
+        except Exception:
+            _skip_lookup_n = False
         if _SEMCACHE_ON and ds_ids:
             try:
                 jb0 = json.loads(body) if body else {}
@@ -3679,7 +3687,7 @@ async def proxy(path: str, request: Request):
                         multi_turn = True  # 拿不到会话配置宁可跳过
                     if not multi_turn:
                         sc_key = await _semcache_key(u, ds_ids, _chat_params(cfg0))
-                        if sc_key is not None:
+                        if sc_key is not None and not _skip_lookup_n:
                             sc_hit = await SC.lookup(sc_q, sc_key[0], sc_key[1])
             except Exception as ex:
                 print(f"[semcache] native key/lookup error: {ex}", flush=True)

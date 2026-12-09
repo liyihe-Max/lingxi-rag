@@ -38,7 +38,9 @@ export function StoreProvider({ children }) {
   const [route, setRoute] = useState({ page: 'datasets', datasetId: null, tab: 'docs' });
   // 连接状态：checking | ok | down（真实探活，绝不回退模拟数据）
   const [conn, setConn] = useState({ status: 'checking', error: '' });
-  const [config, setConfig] = useState(null); // { base_url, api_key_masked, has_key }
+  const [config, setConfig] = useState(null); // { base_url, api_key_masked, has_key, answer_model }
+  const configRef = useRef(config);
+  configRef.current = config;
   const [datasets, setDatasets] = useState([]);
   const [datasetsLoading, setDatasetsLoading] = useState(false);
   const [datasetsError, setDatasetsError] = useState('');
@@ -618,6 +620,7 @@ export function StoreProvider({ children }) {
           const sum = await runEval({
             chatId: tempChatIdLocal, items, signal: ctrl.signal,
             shouldYield: () => generatingRef.current,
+            useCache: !!task.useCache, // 2026-12-09：跑分默认不吃缓存
             enh: useEnh ? {
               datasetIds: [ds.id], rewrite: !!task.enhRewrite, window: task.enhWindow || 0,
               rerankId: task.useRerank !== false ? RERANK_ID : null,
@@ -689,6 +692,10 @@ export function StoreProvider({ children }) {
       threshold: s.threshold != null ? Number(s.threshold) : null,
       // 重测溯源：记录「重跑自哪个任务」，便于把两次成绩当同卷 A/B 看
       rerunOf: s.rerunOf || null,
+      // 语义缓存开关（2026-12-09 用户要求）：默认关＝每题真跑；开＝命中秒回
+      useCache: !!s.useCache,
+      // 回答模型环境快照（2026-12-09 用户要求）：卡片标注内网/云端
+      answerModel: (configRef.current?.answer_model) || 'cloud',
       status: 'queued', rows: [], summary: null, error: null,
       createdAt: now + i, startedAt: null, finishedAt: null,
       total: s.testsetItems?.length || s.total || 20,
@@ -722,6 +729,7 @@ export function StoreProvider({ children }) {
       useRerank: t.useRerank !== false,
       enhRewrite: !!t.enhRewrite, enhWindow: Number(t.enhWindow) || 0,
       topN: t.topN ?? null, threshold: t.threshold ?? null,
+      useCache: !!t.useCache,
       rerunOf: t.id,
     }]);
     return ids?.[0] || null;

@@ -379,7 +379,7 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
 
 // ---------- 问答（SSE 流式，核心） ----------
 // onEvent({ delta, finalContent, reference })；signal 用于停止生成；超时 ≥180s。
-export async function streamChat(chatId, question, onEvent, signal, timeout = 200000, history = [], evalCall = false) {
+export async function streamChat(chatId, question, onEvent, signal, timeout = 200000, history = [], evalCall = false, useCache = true) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   const onAbort = () => ctrl.abort();
@@ -398,6 +398,8 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
         ...(history.length ? { history } : {}),
         // 跑分标记（2026-12-09）：评测活动成本账归 eval，管理员视角不计；引擎忽略未知字段。
         ...(evalCall ? { eval: true } : {}),
+        // 跑分缓存开关（2026-12-09 用户要求）：默认不吃缓存每题真跑
+        ...(evalCall && !useCache ? { use_cache: false } : {}),
       }),
       signal: ctrl.signal,
     });
