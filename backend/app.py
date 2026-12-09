@@ -2990,29 +2990,39 @@ async def _one_retrieval(c, headers, question: str, ds_ids: list, body: dict, us
 
 
 async def _rerank_direct(query: str, chunks: list[dict], top_n: int) -> tuple[list[dict], str | None]:
-    """直连本机 rerank 给融合候选统一打分。失败则退回 RRF 顺序（不阻断）。"""
+    """直连本机 rerank 给融合候选统一打分。失败则退回 RRF 顺序（不阻断）。
+    分批精排全量（2026-12-09 修复）：单批上限 RERANK_MAX_DOCS，超出的候选不再静默丢弃——
+    每批都打分，跨批分数同模型同 query 可比，合并后统一排序取 top_n。"""
     if not chunks:
         return [], None
-    docs = [str(ch.get("content") or "")[:1500] for ch in chunks[:RERANK_MAX_DOCS]]
+    scored: list[tuple[float, int]] = []
+    errs: list[str] = []
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0), trust_env=False) as rc:
-            r = await rc.post(RERANK_URL, json={
-                "model": RERANK_MODEL, "query": query, "documents": docs, "top_n": min(top_n, len(docs)),
-            })
-        if r.status_code != 200:
-            return chunks[:top_n], f"rerank 返回 {r.status_code}"
-        results = (r.json() or {}).get("results") or []
+            for s in range(0, len(chunks), RERANK_MAX_DOCS):
+                batch = chunks[s:s + RERANK_MAX_DOCS]
+                docs = [str(ch.get("content") or "")[:1500] for ch in batch]
+                r = await rc.post(RERANK_URL, json={
+                    "model": RERANK_MODEL, "query": query, "documents": docs, "top_n": len(docs),
+                })
+                if r.status_code != 200:
+                    errs.append(f"rerank 批{s // RERANK_MAX_DOCS + 1} 返回 {r.status_code}")
+                    continue
+                for it in (r.json() or {}).get("results") or []:
+                    i = it.get("index")
+                    if isinstance(i, int) and 0 <= i < len(batch):
+                        scored.append((float(it.get("relevance_score") or 0.0), s + i))
     except Exception as ex:
-        return chunks[:top_n], f"rerank 不可达: {ex}"
+        errs.append(f"rerank 不可达: {ex}")
+    if not scored:
+        return chunks[:top_n], ("；".join(errs) or None)
+    scored.sort(key=lambda x: -x[0])
     out = []
-    for it in results:
-        i = it.get("index")
-        if not isinstance(i, int) or not (0 <= i < len(chunks)):
-            continue
-        ch = dict(chunks[i])
-        ch["rerank_score"] = it.get("relevance_score")
+    for score, gi in scored[:top_n]:
+        ch = dict(chunks[gi])
+        ch["rerank_score"] = score
         out.append(ch)
-    return (out or chunks[:top_n]), None
+    return out, ("；".join(errs) or None)
 
 
 async def _doc_chunk_order(c, headers, ds_id: str, doc_id: str) -> list[str]:
