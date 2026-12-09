@@ -2,6 +2,10 @@
   <img src="docs/screenshots/banner.png" alt="灵犀 RAG — 可溯源·可评测·数据不出内网的中文知识库问答系统" width="100%">
 </p>
 
+> ⚠️ **测试数据免责声明**：仓库自带知识库文档与测试题（`data/datasets/` 五个库、`data/testsets/`）
+> 含第三方版权素材，**仅限学习研究、不可商用**；代码本身 MIT 可商用。
+> 详见 [License / 使用限制](#license--使用限制) 与 [非商业使用声明](data/datasets/NONCOMMERCIAL-NOTICE.md)。
+
 <p align="center">
   <a href="docs/AGENT_SETUP_PROMPT.md"><b>🤖 一键部署提示词</b></a> ·
   <a href="docs/USAGE.md"><b>📖 图文使用指南</b></a> ·
@@ -303,14 +307,20 @@ Issue、PR、建议都欢迎。如果这个项目对你有帮助，**点个 Star
 
 | 范围 | 许可 | 能否商用 |
 | --- | --- | --- |
-| 代码（backend / frontend / deploy / 评测引擎）与自建测试题 | **MIT** | ✅ 可以，保留版权声明即可 |
+| 代码（backend / frontend / deploy / 评测引擎） | **MIT** | ✅ 可以，保留版权声明即可 |
 | `data/datasets/` 下五个知识库（产品技术 / 法律法规 / 经营分析数据库 / 客服FAQ问答库 / 企业规章制度） | 第三方版权，**仅限非商用** | ❌ 不可以 |
 | `data/datasets/bank-rag-benchmark/` | **CC BY 4.0** | ✅ 可以，需署名 |
+| `data/testsets/` 自建测试题 | 题目文本 MIT，但**题干/答案引用第三方文档原文** | ⚠️ 随对应知识库限制：引用第三方原文部分**不可商用** |
 
 **为什么五个库单独限制**：这些白皮书、年报、企业制度、银行 FAQ、法律法规文本都是从互联网公开
 渠道收集的第三方资料，版权归华为云、各上市公司、各银行、法规出版方等原始权利人所有。
 作者不拥有其版权，无权授权任何人商用，只声明本项目把它们用于学习研究、不用于商业目的。
 需要商用请自行向原始权利人取得许可。
+
+**测试数据不可商用免责声明**：凡随仓库分发的测试知识库文档、测试题中引用的第三方原文，
+均仅供个人学习、技术研究与系统效果评测；不得用于商业产品、收费服务、对外 SaaS、
+企业内部商业系统、投标交付、商业培训，亦不得用于模型训练/微调/蒸馏。
+仓库作者不拥有第三方素材版权，本声明不构成再授权；商用须自行向原始权利人取得许可。
 
 完整条款见 [LICENSE](LICENSE)，素材清单与来源见 [NOTICE.md](NOTICE.md) 和
 [data/datasets/NONCOMMERCIAL-NOTICE.md](data/datasets/NONCOMMERCIAL-NOTICE.md)。

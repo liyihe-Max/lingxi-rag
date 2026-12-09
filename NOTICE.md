@@ -5,7 +5,7 @@
 | 范围 | 内容 | 许可 | 能否商用 |
 | --- | --- | --- | --- |
 | 代码 | `backend/`、`frontend/`、`deploy/`、评测引擎、脚本 | **MIT**（见 [LICENSE](LICENSE)） | ✅ 可以，保留版权声明即可 |
-| 评测集 | `data/testsets/` 自建 100 道测试题 | 同代码，MIT | ✅ 可以 |
+| 评测集 | `data/testsets/` 自建测试题 | 题目文本 MIT；**引用第三方原文部分随对应库限非商用** | ⚠️ 引用部分不可商用 |
 | 五个知识库 | 产品技术、法律法规、经营分析数据库、客服FAQ问答库、企业规章制度 | 第三方版权，**仅限非商用**（见 [NONCOMMERCIAL-NOTICE.md](data/datasets/NONCOMMERCIAL-NOTICE.md)） | ❌ 不可以 |
 | bank-rag-benchmark | 100 份 PDF + 450 条测试案例 | **CC BY 4.0**（见目录内 LICENSE） | ✅ 可以，需署名 |
 
