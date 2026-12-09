@@ -1684,7 +1684,7 @@ function TaskReport({ task, onRerun }) {
               <span className="badge badge-blue" style={{ marginTop: 4, marginLeft: 6 }}
                 title="本次是同卷同参数重测，可与上一条任务的成绩直接对比（改解析器/检索逻辑前后的效果）">重测</span>
             )}
-            <span className={`badge ${task.answerModel === 'local' ? 'badge-green' : 'badge-blue'}`} style={{ marginTop: 4, marginLeft: 6 }} title="本次跑分使用的回答模型环境">{task.answerModel === 'local' ? '内网模型' : '云端模型'}</span>
+            <span className={`badge ${task.answerModel === 'local' ? 'badge-green' : 'badge-blue'}`} style={{ marginTop: 4, marginLeft: 6 }} title="本次跑分使用的回答模型环境（老任务实际均为云端模型）">{task.answerModel === 'local' ? '内网模型' : '云端模型'}</span>
             {task.useCache && <span className="badge badge-amber" style={{ marginTop: 4, marginLeft: 6 }} title="命中语义缓存秒回，非实时成绩">缓存</span>}
             <span className="ev-verdict" style={{ background: verdict.bg, color: verdict.fg }}>{verdict.txt}</span>
             {/* 重新测试：改完逻辑一键同卷重跑（旧记录保留做 A/B）；未跑完的另给「继续跑分」补剩余题 */}
@@ -1939,7 +1939,7 @@ function TaskCard({ task, active, onSelect, onDelete }) {
           <div className="ev-task-sub">{fmtTs(task.createdAt)} · {total} 题{task.testsetName ? ` · ${paperName(task)}` : ''}</div>
           {enhLabel(task) && <span className="badge badge-blue" style={{ marginTop: 3 }} title="本次跑分启用了检索增强，与基线任务同卷对比即为 A/B">{enhLabel(task)}</span>}
           {task.rerunOf && <span className="badge badge-gray" style={{ marginTop: 3, marginLeft: enhLabel(task) ? 6 : 0 }} title="同卷同参数重测，可与上一条成绩直接对比">重测</span>}
-          <span className={`badge ${task.answerModel === 'local' ? 'badge-green' : 'badge-blue'}`} style={{ marginTop: 3, marginLeft: 6 }} title="本次跑分使用的回答模型环境">{task.answerModel === 'local' ? '内网模型' : '云端模型'}</span>
+          <span className={`badge ${task.answerModel === 'local' ? 'badge-green' : 'badge-blue'}`} style={{ marginTop: 3, marginLeft: 6 }} title="本次跑分使用的回答模型环境（标注功能上线前的老任务实际均为云端模型，直接标云端）">{task.answerModel === 'local' ? '内网模型' : '云端模型'}</span>
           {task.useCache && <span className="badge badge-amber" style={{ marginTop: 3, marginLeft: 6 }} title="本次跑分命中语义缓存秒回，非实时成绩">缓存</span>}
         </div>
         <span style={{ marginLeft: 'auto' }}>{statusBadge}</span>

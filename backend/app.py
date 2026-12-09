@@ -854,7 +854,7 @@ def _native_tee_factory(question: str, key, uid: str = "", prompt: str = "", eva
         st = state
         # P2 记账：原生回答估算（引擎流式不带 usage），无论缓存开关都记
         try:
-            LLMLOG.record_estimated("answer", answer_llm_id(eval_call=st["eval"]),
+            LLMLOG.record_estimated("answer", answer_llm_id(),
                                     st["prompt"] or question, st["answer"],
                                     int((time.time() - st["t0"]) * 1000),
                                     uid=st["uid"], ok=st["done"] and not st["err"],
@@ -3420,7 +3420,7 @@ async def rag_answer(request: Request):
             gen_t0 = time.time()
             try:
                 req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
-                                           json={"model": "model", "llm_id": answer_llm_id(eval_call=bool(body.get("eval"))),
+                                           json={"model": "model", "llm_id": answer_llm_id(),
                                                  "stream": True, "temperature": 0.1,
                                                  "messages": [{"role": "user", "content": prompt}]})
                 up = await client.send(req, stream=True)
@@ -3445,12 +3445,12 @@ async def rag_answer(request: Request):
                                 pass
                         yield ln + "\n\n"
                 await up.aclose()
-                LLMLOG.record_estimated("answer", answer_llm_id(eval_call=bool(body.get("eval"))), prompt, sc_acc["answer"],
+                LLMLOG.record_estimated("answer", answer_llm_id(), prompt, sc_acc["answer"],
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"],
                                         ok=sc_acc["done"], eval_call=bool(body.get("eval")))
             except Exception as ex:
                 sc_acc["done"] = False  # 出错不回填
-                LLMLOG.record_estimated("answer", answer_llm_id(eval_call=bool(body.get("eval"))), prompt, sc_acc["answer"],
+                LLMLOG.record_estimated("answer", answer_llm_id(), prompt, sc_acc["answer"],
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"], ok=False,
                                         eval_call=bool(body.get("eval")))
                 yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
@@ -3652,7 +3652,7 @@ async def proxy(path: str, request: Request):
             _eval_req = bool((json.loads(body) if body else {}).get("eval"))
         except Exception:
             _eval_req = False
-        await _sync_chat_llm(chat_id, answer_llm_id(eval_call=_eval_req))
+        await _sync_chat_llm(chat_id, answer_llm_id())  # 跑分回答也跟随全局开关（2026-12-09 用户拍板）
         # ---- P1 语义缓存（原生链路，B 方案：参数签名+ACL 指纹，跨会话/账号共享）----
         # 多轮追问不缓存：客户端带 >1 条消息，或引擎会话已有历史（历史托管在引擎，
         # 缓存条目无上下文，回放会答非所问）。查/回填失败一律静默走原链路。
@@ -3740,7 +3740,7 @@ async def proxy(path: str, request: Request):
                             req2 = client.build_request("POST", "/api/v1/chat/completions",
                                                         headers=fwd_headers,
                                                         content=json.dumps({"model": "model",
-                                                                            "llm_id": answer_llm_id(eval_call=bool(jb.get("eval"))),
+                                                                            "llm_id": answer_llm_id(),
                                                                             "stream": True,
                                                                             "messages": [{"role": "user", "content": prompt}]}).encode())
                             up = await client.send(req2, stream=True)
