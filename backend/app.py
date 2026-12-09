@@ -65,6 +65,9 @@ def _load_config() -> dict:
     cfg = {
         "base_url": os.environ.get("RAGFLOW_BASE", "http://127.0.0.1:18080"),
         "api_key": os.environ.get("RAGFLOW_API_KEY", ""),
+        # P4 全局回答模型（2026-12-09 用户拍板）：cloud=公网 DeepSeek / local=内网 Ollama。
+        # 评测类（出题/判分/复核/OCR/跑分）固定公网，不受此开关影响。
+        "answer_model": "cloud",
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -73,9 +76,25 @@ def _load_config() -> dict:
                 cfg["base_url"] = saved["base_url"].rstrip("/")
             if saved.get("api_key"):
                 cfg["api_key"] = saved["api_key"]
+            if saved.get("answer_model") in ("cloud", "local"):
+                cfg["answer_model"] = saved["answer_model"]
         except Exception:
             pass
     return cfg
+
+
+# 回答模型 id 常量（与引擎注册名严格一致）
+ANSWER_MODELS = {
+    "cloud": "deepseek-ai/DeepSeek-V3.1@sf-baseline@SILICONFLOW",
+    "local": "qwen3-8b-nothink@localollama@Ollama",
+}
+
+
+def answer_llm_id(eval_call: bool = False) -> str:
+    """当前回答模型 id。评测类调用固定公网（用户拍板：开发者评测要更准）。"""
+    if eval_call:
+        return ANSWER_MODELS["cloud"]
+    return ANSWER_MODELS.get(CFG.get("answer_model") or "cloud", ANSWER_MODELS["cloud"])
 
 def _save_config(cfg: dict):
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -648,6 +667,35 @@ async def _semcache_warmup():
         asyncio.create_task(SC.warmup())  # bge-m3 冷加载 ~4s，启动预热不占用户首问
 
 
+_CHAT_LLM_SYNCED: dict = {}  # chat_id -> 已同步的 llm_id（P4：避免每问都 PUT）
+
+
+async def _sync_chat_llm(chat_id: str, want_llm: str):
+    """P4 全局回答模型同步：会话 llm_id 与目标不一致则 PUT 引擎更新。
+    失败静默（不阻断问答）；成功后更新配置缓存，缓存参数签名随之变化。"""
+    if not want_llm or _CHAT_LLM_SYNCED.get(chat_id) == want_llm:
+        return
+    try:
+        cfg = _CHAT_CFG_CACHE.get(chat_id) or await _chat_full_cfg(chat_id)
+        cur = str((cfg or {}).get("llm_id") or "")
+        if cur == want_llm:
+            _CHAT_LLM_SYNCED[chat_id] = want_llm
+            return
+        client = _client()
+        try:
+            r = await client.put(f"/api/v1/chats/{chat_id}", json={"llm_id": want_llm},
+                                 headers={"Authorization": f"Bearer {CFG['api_key']}"}, timeout=15.0)
+            if r.status_code == 200 and (r.json().get("code") == 0):
+                _CHAT_LLM_SYNCED[chat_id] = want_llm
+                if cfg is not None:
+                    cfg["llm_id"] = want_llm
+                    _CHAT_CFG_CACHE[chat_id] = cfg
+        finally:
+            await client.aclose()
+    except Exception:
+        pass
+
+
 async def _chat_full_cfg(chat_id: str):
     """拉会话完整配置（llm/prompt/检索参数）并入 _CHAT_CFG_CACHE。失败返回 None。"""
     try:
@@ -806,7 +854,7 @@ def _native_tee_factory(question: str, key, uid: str = "", prompt: str = "", eva
         st = state
         # P2 记账：原生回答估算（引擎流式不带 usage），无论缓存开关都记
         try:
-            LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1",
+            LLMLOG.record_estimated("answer", answer_llm_id(eval_call=st["eval"]),
                                     st["prompt"] or question, st["answer"],
                                     int((time.time() - st["t0"]) * 1000),
                                     uid=st["uid"], ok=st["done"] and not st["err"],
@@ -968,6 +1016,8 @@ async def get_config():
         "base_url": CFG["base_url"],
         "api_key_masked": _mask(CFG["api_key"]),
         "has_key": bool(CFG["api_key"]),
+        "answer_model": CFG.get("answer_model") or "cloud",
+        "answer_models": ANSWER_MODELS,
     }
 
 
@@ -993,12 +1043,18 @@ async def set_config(request: Request):
             CFG["base_url"] = url
     if "api_key" in body:
         CFG["api_key"] = str(body["api_key"] or "").strip()
+    if "answer_model" in body:
+        am = str(body["answer_model"] or "").strip()
+        if am not in ("cloud", "local"):
+            return JSONResponse({"ok": False, "error": "answer_model 只能是 cloud / local"}, status_code=400)
+        CFG["answer_model"] = am
 
     try:
         _save_config(CFG)
     except Exception as ex:
         return JSONResponse({"ok": False, "error": f"写入配置文件失败: {ex}"}, status_code=500)
-    return {"ok": True, "base_url": CFG["base_url"], "api_key_masked": _mask(CFG["api_key"])}
+    return {"ok": True, "base_url": CFG["base_url"], "api_key_masked": _mask(CFG["api_key"]),
+            "answer_model": CFG.get("answer_model") or "cloud"}
 
 
 @app.post("/rag/test")
@@ -1303,7 +1359,8 @@ async def _gen_one_type(c, headers, qtype: str, n: int, material: str, id_prefix
     try:
         r = await c.post(
             "/api/v1/chat/completions",
-            json={"model": "model", "messages": [{"role": "user", "content": prompt}],
+            json={"model": "model", "llm_id": ANSWER_MODELS["cloud"],  # 出题固定公网（评测类）
+                  "messages": [{"role": "user", "content": prompt}],
                   "stream": False, "temperature": 0.2},
             headers=headers, timeout=280.0,
         )
@@ -2753,7 +2810,8 @@ async def llm_grade(request: Request):
         async with _client(base) as c:
             r = await c.post(
                 "/api/v1/chat/completions",
-                json={"model": "model", "messages": [{"role": "user", "content": prompt}],
+                json={"model": "model", "llm_id": ANSWER_MODELS["cloud"],  # 判分固定公网（评测类）
+                      "messages": [{"role": "user", "content": prompt}],
                       "stream": False, "temperature": 0.0},
                 headers=headers, timeout=180.0,
             )
@@ -2873,21 +2931,22 @@ async def _rewrite_query(c, headers, question: str, n: int = 3) -> tuple[list[st
     try:
         r = await c.post(
             "/api/v1/chat/completions",
-            json={"model": "model", "messages": [{"role": "user", "content": prompt}],
+            json={"model": "model", "llm_id": answer_llm_id(),  # 改写跟随全局回答模型
+                  "messages": [{"role": "user", "content": prompt}],
                   "stream": False, "temperature": 0.3},
             headers=headers, timeout=90.0,
         )
         ms = int((time.time() - t0) * 1000)
         if r.status_code != 200:
-            LLMLOG.record_estimated("rewrite", "deepseek-ai/DeepSeek-V3.1", prompt, "", ms, ok=False)
+            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", ms, ok=False)
             return [question], f"改写模型返回 {r.status_code}"
         data = r.json()
         content = (data.get("data") or {}).get("answer") or ""
         if not content:
             content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        LLMLOG.record_estimated("rewrite", "deepseek-ai/DeepSeek-V3.1", prompt, content, ms)
+        LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, ms)
     except Exception as ex:
-        LLMLOG.record_estimated("rewrite", "deepseek-ai/DeepSeek-V3.1", prompt, "", int((time.time() - t0) * 1000), ok=False)
+        LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", int((time.time() - t0) * 1000), ok=False)
         return [question], f"改写失败: {ex}"
 
     seen, qs = {question.strip()}, [question.strip()]
@@ -3359,7 +3418,8 @@ async def rag_answer(request: Request):
             gen_t0 = time.time()
             try:
                 req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
-                                           json={"model": "model", "stream": True, "temperature": 0.1,
+                                           json={"model": "model", "llm_id": answer_llm_id(eval_call=bool(body.get("eval"))),
+                                                 "stream": True, "temperature": 0.1,
                                                  "messages": [{"role": "user", "content": prompt}]})
                 up = await client.send(req, stream=True)
                 async for ln in up.aiter_lines():
@@ -3383,12 +3443,12 @@ async def rag_answer(request: Request):
                                 pass
                         yield ln + "\n\n"
                 await up.aclose()
-                LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1", prompt, sc_acc["answer"],
+                LLMLOG.record_estimated("answer", answer_llm_id(eval_call=bool(body.get("eval"))), prompt, sc_acc["answer"],
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"],
                                         ok=sc_acc["done"], eval_call=bool(body.get("eval")))
             except Exception as ex:
                 sc_acc["done"] = False  # 出错不回填
-                LLMLOG.record_estimated("answer", "deepseek-ai/DeepSeek-V3.1", prompt, sc_acc["answer"],
+                LLMLOG.record_estimated("answer", answer_llm_id(eval_call=bool(body.get("eval"))), prompt, sc_acc["answer"],
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"], ok=False,
                                         eval_call=bool(body.get("eval")))
                 yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
@@ -3584,6 +3644,13 @@ async def proxy(path: str, request: Request):
     if request.method == "POST" and m_chat:
         chat_id = m_chat.group(1)
         ds_ids = await _chat_ds_ids(chat_id)
+        # ---- P4 全局回答模型同步（2026-12-09）：存量会话 llm_id 跟随全局开关 ----
+        # 跑分（body.eval=true）固定公网；其余按 CFG.answer_model。不一致则 PATCH 引擎会话。
+        try:
+            _eval_req = bool((json.loads(body) if body else {}).get("eval"))
+        except Exception:
+            _eval_req = False
+        await _sync_chat_llm(chat_id, answer_llm_id(eval_call=_eval_req))
         # ---- P1 语义缓存（原生链路，B 方案：参数签名+ACL 指纹，跨会话/账号共享）----
         # 多轮追问不缓存：客户端带 >1 条消息，或引擎会话已有历史（历史托管在引擎，
         # 缓存条目无上下文，回放会答非所问）。查/回填失败一律静默走原链路。
@@ -3664,7 +3731,9 @@ async def proxy(path: str, request: Request):
                             prompt = f"{_ENH_SYSTEM}\n{hist_block2}以下是知识库内容：\n{know or '（无检索结果）'}\n以上是知识库内容。\n\n问题：{q}"
                             req2 = client.build_request("POST", "/api/v1/chat/completions",
                                                         headers=fwd_headers,
-                                                        content=json.dumps({"model": "model", "stream": True,
+                                                        content=json.dumps({"model": "model",
+                                                                            "llm_id": answer_llm_id(eval_call=bool(jb.get("eval"))),
+                                                                            "stream": True,
                                                                             "messages": [{"role": "user", "content": prompt}]}).encode())
                             up = await client.send(req2, stream=True)
                             async for chunk in up.aiter_raw():

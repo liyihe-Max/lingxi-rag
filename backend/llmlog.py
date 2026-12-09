@@ -39,6 +39,11 @@ _DEFAULT_PRICING = {
             "input": 2.0, "output": 8.0, "cached_input": 0.4,
             "discount": 0.8, "billing": "token_plan",
         },
+        "qwen3-8b-nothink": {
+            "label": "内网 qwen3-8b-nothink（92 Ollama·本地回答）",
+            "input": 0.0, "output": 0.0, "cached_input": 0.0,
+            "discount": 1.0, "billing": "local_free",
+        },
     },
     # 当日估算花费告警阈值（¥）；百炼余额无接口 → 用当日花费超阈值提醒
     "daily_alert_cny": float(os.environ.get("LLMLOG_DAILY_ALERT", "20")),

@@ -8,6 +8,51 @@ import UsersAdmin from './UsersAdmin.jsx';
 
 const TYPE_LABEL = { chat: ['Chat', 'badge-blue'], embedding: ['Embedding', 'badge-green'], rerank: ['Rerank', 'badge-amber'] };
 
+// P4 全局回答模型切换（2026-12-09 用户拍板）：公网/内网二选一，全库问答+增强同步；
+// 评测类（出题/判分/复核/跑分）固定公网不受影响。
+function AnswerModelCard() {
+  const { config, loadConfig, toast } = useStore();
+  const [switching, setSwitching] = useState(false);
+  const cur = config?.answer_model || 'cloud';
+  const models = config?.answer_models || {};
+  const switchTo = async (v) => {
+    if (v === cur || switching) return;
+    setSwitching(true);
+    try {
+      await api.postConfig({ answer_model: v });
+      await loadConfig();
+      toast(v === 'local' ? '已切换到内网回答模型（全库问答同步生效）' : '已切换到公网回答模型', 'success');
+    } catch (e) {
+      toast(`切换失败：${e.message}`, 'error');
+    } finally {
+      setSwitching(false);
+    }
+  };
+  const OPTS = [
+    { v: 'cloud', title: '公网模型', desc: 'DeepSeek-V3.1（硅基流动）· 准确率基准', icon: 'link' },
+    { v: 'local', title: '内网模型', desc: 'qwen3-8b-nothink（92 本地）· 数据不出内网 · 零调用成本', icon: 'shield' },
+  ];
+  return (
+    <div className="card card-pad" style={{ marginBottom: 16 }}>
+      <h3 className="card-title"><Icon name="bolt" size={16} />回答模型（全局）</h3>
+      <p className="card-sub">切换后所有会话问答与增强链路同步生效；质量评测（出题/判分/复核/跑分）固定用公网模型保证准确</p>
+      <div className="answer-model-opts">
+        {OPTS.map((o) => (
+          <button key={o.v} className={`answer-model-opt${cur === o.v ? ' active' : ''}`} onClick={() => switchTo(o.v)} disabled={switching}>
+            <Icon name={o.icon} size={16} />
+            <span className="answer-model-title">{o.title}</span>
+            <span className="answer-model-desc">{o.desc}</span>
+            {cur === o.v && <span className="answer-model-check"><Icon name="check" size={13} />使用中</span>}
+          </button>
+        ))}
+      </div>
+      <p className="muted" style={{ fontSize: 11.5, marginTop: 8 }}>
+        当前：{cur === 'local' ? (models.local || '内网') : (models.cloud || '公网')}
+      </p>
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const { conn, config, saveConfig, loadConfig, testConnection, models, loadModels, toast, boot } = useStore();
   const [baseUrl, setBaseUrl] = useState(API_BASE);
@@ -147,6 +192,8 @@ export default function SettingsPage() {
               </div>
             )}
           </div>
+
+          <AnswerModelCard />
 
           <div className="card card-pad">
             <h3 className="card-title"><Icon name="shield" size={16} />安全说明</h3>
