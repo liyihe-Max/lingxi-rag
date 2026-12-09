@@ -242,9 +242,9 @@ export default function SettingsPage() {
           <div className="card card-pad">
             <h3 className="card-title"><Icon name="info" size={16} />默认检索参数</h3>
             <p className="card-sub" style={{ margin: 0, lineHeight: 1.9 }}>
-              · top_n = <b>20</b> · 相似度阈值 = <b>0</b> · 关键词权重 = <b>0.7</b>（参数调优最终结论，实测依据）<br />
+              · top_n：原生链路 = <b>20</b> · 检索增强链路 = <b>8</b>（2026-12-09 内网精喂实测）· 相似度阈值 = <b>0</b> · 关键词权重 = <b>0.7</b><br />
               · 切片：<b>128 token / 0 重叠</b>（实测最优，加重叠会降分）<br />
-              · 生成模型：DeepSeek-V3.1（云端），长答案单题可能 30-60 秒
+              · 生成模型：跟随上方「回答模型」全局开关（云端 DeepSeek-V3.1 / 内网 qwen3-8b-nothink）
             </p>
           </div>
         </div>
