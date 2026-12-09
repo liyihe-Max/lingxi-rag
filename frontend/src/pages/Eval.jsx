@@ -434,7 +434,13 @@ function NewTaskModal({ onClose }) {
           ? <span className="badge badge-blue" style={{ alignSelf: 'center' }}>增强模式（走代理增强问答，每题略慢）</span>
           : <span className="badge badge-gray" style={{ alignSelf: 'center' }}>基线模式（与历史成绩同口径）</span>}
       </div>
-      <div className="rl-enh" style={{ marginTop: 10 }}>
+      <p style={{ margin: '8px 0 0', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
+        多个任务<b>按加入顺序串行执行</b>（一个跑完自动跑下一个），全程后台运行，结果永久保存在本机浏览器，可随时删除。
+        {queuedCount > 0 && <> 当前队列中还有 <b>{queuedCount}</b> 个任务。</>}
+        跑分使用独立临时会话，智能问答提问时自动让路。
+      </p>
+      {/* 语义缓存开关放弹窗最底部（2026-12-09 用户要求）：库列表长，滚到底才见开关，避免漏看 */}
+      <div className="rl-enh" style={{ marginTop: 12 }}>
         <span className="rl-label">语义缓存</span>
         <label className="rl-param rl-param-toggle" title="开启后同问题命中缓存秒回（1s/题），测的是缓存回放；关闭则每题真实调用模型，测当前模型真实水平。考试建议关">
           <span>跑分吃缓存 <span className="muted" style={{ fontSize: 11 }}>默认关＝每题真跑</span></span>
@@ -444,11 +450,6 @@ function NewTaskModal({ onClose }) {
           ? <span className="badge badge-amber" style={{ alignSelf: 'center' }}>缓存模式（命中秒回，非实时成绩）</span>
           : <span className="badge badge-green" style={{ alignSelf: 'center' }}>真跑模式（每题真实调用）</span>}
       </div>
-      <p style={{ margin: '8px 0 0', fontSize: 12.5, color: 'var(--text-3)', lineHeight: 1.7 }}>
-        多个任务<b>按加入顺序串行执行</b>（一个跑完自动跑下一个），全程后台运行，结果永久保存在本机浏览器，可随时删除。
-        {queuedCount > 0 && <> 当前队列中还有 <b>{queuedCount}</b> 个任务。</>}
-        跑分使用独立临时会话，智能问答提问时自动让路。
-      </p>
       {preview && (
         <TestsetPreviewModal
           name={preview.name} items={preview.items} testsetId={preview.id}
