@@ -722,7 +722,7 @@ def _enh_params(body: dict) -> dict:
         "rewrite": bool(body.get("rewrite")),
         "rewrite_n": int(body.get("rewrite_n") or 3),
         "window": max(0, min(3, int(body.get("window") or 0))),
-        "top_n": max(1, min(30, int(body.get("top_n") or 12))),
+        "top_n": max(1, min(30, int(body.get("top_n") or 8))),
         "similarity_threshold": float(body.get("similarity_threshold") or 0),
         "vector_similarity_weight": float(body.get("vector_similarity_weight") if body.get("vector_similarity_weight") is not None else 0.3),
         "rerank_id": str(body.get("rerank_id") or ""),
@@ -3349,7 +3349,7 @@ async def rag_answer(request: Request):
     if not key:
         return JSONResponse({"ok": False, "error": "API Key 未配置"}, status_code=400)
 
-    top_n = max(1, min(30, int(body.get("top_n") or 12)))
+    top_n = max(1, min(30, int(body.get("top_n") or 8)))
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
     # ---- 上下文历史（2026-12-08 用户拍板：增强=原生+扩窗+检索增强，其他不变）----

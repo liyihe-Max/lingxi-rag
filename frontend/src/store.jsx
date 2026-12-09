@@ -394,7 +394,7 @@ export function StoreProvider({ children }) {
         await api.streamAnswer({
           question, dataset_ids: enh.datasetIds,
           rewrite: !!enh.rewrite, window: enh.window || 0,
-          top_n: enh.topN || 12, similarity_threshold: enh.threshold ?? 0,
+          top_n: enh.topN || 8, similarity_threshold: enh.threshold ?? 0,
           vector_similarity_weight: Number((1 - (enh.kwWeight ?? 0.7)).toFixed(2)),
           ...(enh.rerankId ? { rerank_id: enh.rerankId } : {}),
           ...(hist.length ? { history: hist.slice(-6) } : {}),
@@ -624,7 +624,7 @@ export function StoreProvider({ children }) {
             enh: useEnh ? {
               datasetIds: [ds.id], rewrite: !!task.enhRewrite, window: task.enhWindow || 0,
               rerankId: task.useRerank !== false ? RERANK_ID : null,
-              topN: task.topN ?? 12, threshold: task.threshold ?? 0,
+              topN: task.topN ?? 8, threshold: task.threshold ?? 0,
             } : null,
             onProgress: (rec) => patchTask(task.id, (t) => ({
               ...t,

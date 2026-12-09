@@ -204,7 +204,7 @@ export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, 
           await api.streamAnswer({
             question: item.question, dataset_ids: enh.datasetIds,
             rewrite: !!enh.rewrite, window: enh.window || 0,
-            top_n: enh.topN || 12, similarity_threshold: enh.threshold ?? 0,
+            top_n: enh.topN || 8, similarity_threshold: enh.threshold ?? 0,
             vector_similarity_weight: enh.vecWeight ?? 0.3,
             ...(enh.rerankId ? { rerank_id: enh.rerankId } : {}),
             eval: true, // 跑分=评测活动（2026-12-09 用户拍板）：成本账归 eval，管理员视角不计
