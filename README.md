@@ -1,3 +1,14 @@
+<p align="center">
+  <img src="docs/screenshots/banner.png" alt="灵犀 RAG — 可溯源·可评测·数据不出内网的中文知识库问答系统" width="100%">
+</p>
+
+<p align="center">
+  <a href="docs/AGENT_SETUP_PROMPT.md"><b>🤖 一键部署提示词</b></a> ·
+  <a href="docs/USAGE.md"><b>📖 图文使用指南</b></a> ·
+  <a href="#快速开始"><b>🚀 快速开始</b></a> ·
+  <a href="#实测数据"><b>📊 实测数据</b></a>
+</p>
+
 # 灵犀 RAG · 中文知识库问答系统
 
 一套**可溯源、可评测、数据不出内网**的中文 RAG（检索增强生成）知识库问答系统。开箱自带 6 个真实知识库、100 份银行制度文档、100 道封存测试题，以及一套能跑分的在线评测引擎。
@@ -149,6 +160,10 @@ OCR 可能"编字"（幻觉），故 OCR 来源的体检结论一律注明**「O
 ---
 
 ## 快速开始
+
+> **不想手动装？** 把 [一键部署提示词](docs/AGENT_SETUP_PROMPT.md) 整段复制给你的 AI 编程智能体
+> （Claude Code / Cursor / WorkBuddy 等），它会在你本机自动完成下面全部步骤并做端到端验收。
+> 界面怎么用见 [图文使用指南](docs/USAGE.md)。
 
 ### 前置依赖
 - Docker（跑 RAGFlow）
