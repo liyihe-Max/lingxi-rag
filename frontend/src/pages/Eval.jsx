@@ -345,6 +345,7 @@ function NewTaskModal({ onClose }) {
         </div>
       )}
 
+      <div className="nt-scroll">
       <div className="field">
         <label>选择知识库（来自后端实时列表，可多选）</label>
         {conn.status !== 'ok' ? (
@@ -415,6 +416,8 @@ function NewTaskModal({ onClose }) {
           </div>
         )}
       </div>
+      </div>
+      <div className="nt-fixed">
       <div className="rl-enh" style={{ marginTop: 12 }}>
         <span className="rl-label">检索增强（A/B 对比用）</span>
         <label className="rl-param rl-param-toggle" title="每题先让大模型改写成 3 个检索版本，分别检索后 RRF 融合再统一重排。主攻同义改写类">
@@ -449,6 +452,7 @@ function NewTaskModal({ onClose }) {
         {useCache
           ? <span className="badge badge-amber" style={{ alignSelf: 'center' }}>缓存模式（命中秒回，非实时成绩）</span>
           : <span className="badge badge-green" style={{ alignSelf: 'center' }}>真跑模式（每题真实调用）</span>}
+      </div>
       </div>
       {preview && (
         <TestsetPreviewModal

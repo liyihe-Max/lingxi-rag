@@ -1049,3 +1049,9 @@ table.data tbody tr:hover { background: #fafcff; }
 .answer-model-title { font-size: 13.5px; font-weight: 700; color: var(--text); }
 .answer-model-desc { font-size: 11.5px; color: var(--text-2); line-height: 1.5; }
 .answer-model-check { display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; font-size: 11px; font-weight: 700; color: var(--primary); background: #fff; border: 1px solid var(--primary-border); padding: 1px 8px; border-radius: 99px; }
+
+/* 新建跑分弹窗：库列表滚动、底部设置固定（2026-12-09 用户要求） */
+.nt-scroll { overflow-y: auto; min-height: 120px; max-height: 46vh; padding-right: 4px; }
+.nt-fixed { flex-shrink: 0; border-top: 1px solid var(--border); margin-top: 10px; padding-top: 2px; background: var(--bg); }
+.modal-body:has(.nt-scroll) { display: flex; flex-direction: column; overflow: hidden; }
+.modal-body:has(.nt-scroll) .nt-scroll { flex: 1; max-height: none; }
