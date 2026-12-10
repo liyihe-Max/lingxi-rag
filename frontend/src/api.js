@@ -204,7 +204,7 @@ export const deleteDatasets = (ids) =>
 
 // ---------- 文档 ----------
 export const listDocuments = (dsId, page = 1, size = 30, keywords = '') =>
-  request(`/api/v1/datasets/${dsId}/documents?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`);
+  request(`/api/v1/datasets/${dsId}/documents?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`, { timeout: 30000 });
 
 export const uploadDocuments = (dsId, files, paths = null) => {
   const fd = new FormData();
@@ -227,7 +227,8 @@ export const parseDocuments = (dsId, documentIds) =>
 // 引擎对 RUNNING 中的文档拒绝重复提交（"stop it and wait for a terminal state"），
 // 重新解析前需先停旧任务。停止是异步的：RUNNING → STOPPING → STOPPED（约 30s）。
 export const stopParseDocuments = (dsId, documentIds) =>
-  request(`/api/v1/datasets/${dsId}/chunks`, { method: 'DELETE', body: { document_ids: documentIds, delete: false }, timeout: 20000 });
+  // 超时按份数动态（2026-12-10 审计：实测停14份RUNNING=10s，固定20s大批量会误报）
+  request(`/api/v1/datasets/${dsId}/chunks`, { method: 'DELETE', body: { document_ids: documentIds, delete: false }, timeout: 30000 + documentIds.length * 1000 });
 
 export const deleteDocuments = (dsId, ids) =>
   request(`/api/v1/datasets/${dsId}/documents`, { method: 'DELETE', body: { ids }, timeout: 300000 });
@@ -235,7 +236,7 @@ export const deleteDocuments = (dsId, ids) =>
 // 单文档配置更新（P1-5b：按文档改解析模板/切片参数，改完需重新解析才生效）
 // 实测（2026-12-02）：PUT 404，正确端点是 PATCH 且必须带 parse_type:1
 export const updateDocument = (dsId, docId, body) =>
-  request(`/api/v1/datasets/${dsId}/documents/${docId}`, { method: 'PATCH', body: { parse_type: 1, ...body }, timeout: 20000 });
+  request(`/api/v1/datasets/${dsId}/documents/${docId}`, { method: 'PATCH', body: { parse_type: 1, ...body }, timeout: 60000 });
 
 // ---------- 切片 ----------
 export const listChunks = (dsId, docId, page = 1, size = 30, keywords = '') =>
@@ -297,7 +298,8 @@ export const genTestsetUpload = (files, { count, qtypes, category }) => {
   fd.append('count', String(count || 20));
   fd.append('qtypes', JSON.stringify(qtypes || ['fact']));
   if (category) fd.append('category', category);
-  return request('/rag/gen-testset-upload', { method: 'POST', formData: fd, timeout: 120000 });
+  // 超时按份数动态（2026-12-10 审计：≤10份×30MB，固定120s大文件会误报）
+  return request('/rag/gen-testset-upload', { method: 'POST', formData: fd, timeout: 60000 + files.length * 30000 });
 };
 export const genTestsetStatus = (jobId) =>
   request(`/rag/gen-testset-status?job_id=${encodeURIComponent(jobId)}`, { timeout: 10000 });
@@ -320,7 +322,10 @@ export const llmGrade = (items) =>
 // body: {question, dataset_ids, rewrite, window, top_n, rerank_id, ...}
 export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
+  // 空闲超时语义（2026-12-10 审计）：每收到一帧重置计时器——排队/长生成只要有心跳就不掐断；
+  // 连续 timeout 无任何帧才判超时（默认240s空闲，远宽于旧"总时长240s"）。
+  let timer = setTimeout(() => ctrl.abort(), timeout);
+  const bump = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), timeout); };
   const onAbort = () => ctrl.abort();
   signal?.addEventListener('abort', onAbort);
   try {
@@ -341,6 +346,7 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      bump();
       buf += decoder.decode(value, { stream: true });
       const lines = buf.split('\n');
       buf = lines.pop();
@@ -371,7 +377,7 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
   } catch (e) {
     if (e.name === 'AbortError') {
       if (signal?.aborted) return;
-      throw new Error('生成超时（240s），请重试');
+      throw new Error('生成超时（240s 无响应），请重试');
     }
     if (e instanceof TypeError) throw new Error('无法连接后端代理：请确认薄代理已启动');
     throw e;
@@ -385,7 +391,9 @@ export async function streamAnswer(body, onEvent, signal, timeout = 240000) {
 // onEvent({ delta, finalContent, reference })；signal 用于停止生成；超时 ≥180s。
 export async function streamChat(chatId, question, onEvent, signal, timeout = 200000, history = [], evalCall = false, useCache = true) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
+  // 空闲超时语义（2026-12-10 审计）：每帧重置，排队/长生成有心跳就不掐断
+  let timer = setTimeout(() => ctrl.abort(), timeout);
+  const bump = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), timeout); };
   const onAbort = () => ctrl.abort();
   signal?.addEventListener('abort', onAbort);
   try {
@@ -420,6 +428,7 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      bump();
       buf += decoder.decode(value, { stream: true });
       const lines = buf.split('\n');
       buf = lines.pop();
@@ -458,7 +467,7 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
   } catch (e) {
     if (e.name === 'AbortError') {
       if (signal?.aborted) return; // 用户主动停止：保留已生成内容
-      throw new Error('生成超时（200s），请重试');
+      throw new Error('生成超时（200s 无响应），请重试');
     }
     if (e instanceof TypeError) throw new Error('无法连接后端代理：请确认薄代理已启动');
     throw e;
