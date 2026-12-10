@@ -204,7 +204,14 @@ export const deleteDatasets = (ids) =>
 
 // ---------- 文档 ----------
 export const listDocuments = (dsId, page = 1, size = 30, keywords = '') =>
-  request(`/api/v1/datasets/${dsId}/documents?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`, { timeout: 30000 });
+  // 60s + 失败自动重试1次（2026-12-10：偶发30s超时误报"文档加载失败"清空列表，实测正常0.2-0.5s）
+  request(`/api/v1/datasets/${dsId}/documents?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`, { timeout: 60000 })
+    .catch((e) => {
+      if (/超时|HTTP 5/.test(String(e.message))) {
+        return request(`/api/v1/datasets/${dsId}/documents?page=${page}&page_size=${size}${keywords ? `&keywords=${encodeURIComponent(keywords)}` : ''}`, { timeout: 60000 });
+      }
+      throw e;
+    });
 
 export const uploadDocuments = (dsId, files, paths = null) => {
   const fd = new FormData();
