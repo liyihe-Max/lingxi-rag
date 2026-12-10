@@ -542,6 +542,14 @@ export function StoreProvider({ children }) {
   const [evalTasks, setEvalTasks] = React.useState(loadTasks);
   const evalTasksRef = useRef(evalTasks);
   evalTasksRef.current = evalTasks;
+  // 服务端同步拉取完成后重读 localStorage（2026-12-10 修：新浏览器/清缓存后
+  // pullUserData 异步合并进 localStorage，但 store 初始化早已读空 → 跑分卡片"没了"）。
+  const reloadEvalTasks = useCallback(() => { setEvalTasks(loadTasks()); }, []); // eslint-disable-line
+  useEffect(() => {
+    const h = () => reloadEvalTasks();
+    window.addEventListener('lingxi-userdata-pulled', h);
+    return () => window.removeEventListener('lingxi-userdata-pulled', h);
+  }, [reloadEvalTasks]);
   const evalAbortRef = useRef(null);
   const evalPumpRef = useRef(false); // 队列执行器是否在跑
   const generatingRef = useRef(false); // 智能问答是否在生成（跑分让路依据）

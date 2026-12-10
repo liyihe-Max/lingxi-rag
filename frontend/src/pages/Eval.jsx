@@ -2455,12 +2455,18 @@ export default function EvalPage() {
                 key={t.id}
                 task={t}
                 active={selected?.id === t.id}
-                onSelect={() => setSelectedId(t.id)}
+                onSelect={() => {
+                  setSelectedId(t.id);
+                  // 点卡片自动滚到详情报告（2026-12-10 用户要求）：等报告挂载后滚入视野
+                  setTimeout(() => {
+                    document.getElementById('ev-task-report')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }, 60);
+                }}
                 onDelete={() => setConfirmDel(t)}
               />
             ))}
           </div>
-          {selected && <TaskReport key={selected.id + selected.status} task={selected} onRerun={(nid) => setSelectedId(nid)} />}
+          {selected && <div id="ev-task-report" style={{ scrollMarginTop: 12 }}><TaskReport key={selected.id + selected.status} task={selected} onRerun={(nid) => setSelectedId(nid)} /></div>}
         </>
       )}
 
