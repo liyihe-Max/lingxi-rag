@@ -543,7 +543,11 @@ export default function DocsTab({ ds }) {
         for (const d of list) {
           const s = docStatus(d);
           if (s === 'done' && d.chunk_count) st.done += 1;
-          else if (s === 'done') { st.pending += 1; ids.push(d.id); names.push(d.name); }
+          else if (s === 'done') {
+            // 解析完成但0切片=源文件无文本内容（空表/纯图幻灯片，2026-12-10 实测17份）。
+            // 重解析永远0切片，不算"未解析"（否则一键解析死循环），单列"空内容"。
+            st.empty = (st.empty || 0) + 1;
+          }
           else if (s === 'parsing') st.parsing += 1;
           else if (s === 'queued') st.queued += 1;
           else if (s === 'failed') st.failed += 1;
@@ -833,6 +837,9 @@ export default function DocsTab({ ds }) {
                 <span style={{ color: 'var(--primary)' }}>解析中 {libProgress.parsing}</span>
                 <span style={{ color: 'var(--text-2)' }}>排队 {libProgress.queued}</span>
                 <span style={{ color: 'var(--warning, #b45309)' }}>未解析 {libProgress.pending}</span>
+                {(libProgress.empty || 0) > 0 && (
+                  <span className="muted" title="源文件无文本内容（空表格/纯图片幻灯片），解析完成但0切片，重解析无效">空内容 {libProgress.empty}</span>
+                )}
                 {libProgress.failed > 0 && <span style={{ color: 'var(--danger)' }}>失败 {libProgress.failed}</span>}
                 <span className="muted">共 {libProgress.total} 份</span>
                 <span style={{ marginLeft: 'auto', fontWeight: 700 }}>
