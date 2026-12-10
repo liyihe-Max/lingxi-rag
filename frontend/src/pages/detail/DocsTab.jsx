@@ -403,7 +403,29 @@ export default function DocsTab({ ds }) {
         try {
           await api.parseDocuments(ds.id, chunk);
         } catch (eb) {
-          errs.push(`第${i / BATCH + 1}批：${eb.message}`);
+          // 批内混有 RUNNING 文档时引擎整批拒绝（2026-12-10 用户报障）：
+          // 从报错认出卡住 id → 停旧任务 → 轮询终态 → 重试该批；认不出才记错。
+          const msg = String(eb.message || eb);
+          const stuck = chunk.filter((id) => msg.includes(id));
+          if (/RUNNING/i.test(msg) && /stop/i.test(msg) && stuck.length) {
+            try {
+              await api.stopParseDocuments(ds.id, stuck);
+              let landed = false;
+              for (let k = 0; k < 15; k++) {
+                await new Promise((r) => setTimeout(r, 4000));
+                const list = await load(page, q, true);
+                const still = list.filter((d) => stuck.includes(d.id)
+                  && ['RUNNING', 'STOPPING', 'SCHEDULED'].includes(String(d.ingestion_status || '').toUpperCase()));
+                if (!still.length) { landed = true; break; }
+              }
+              if (landed) { await api.parseDocuments(ds.id, chunk); }
+              else errs.push(`第${i / BATCH + 1}批：旧任务停止超时`);
+            } catch (e2) {
+              errs.push(`第${i / BATCH + 1}批：${e2.message}`);
+            }
+          } else {
+            errs.push(`第${i / BATCH + 1}批：${msg}`);
+          }
         }
         if (ids.length > BATCH) showDlNotice(`正在提交解析 ${Math.min(i + BATCH, ids.length)}/${ids.length} 份…`);
       }
@@ -507,26 +529,40 @@ export default function DocsTab({ ds }) {
   // 实测有 11 篇文档 chunk_count=0 / run=null 从未提交解析，静默混在列表里，
   // 直到跑分才发现这些文档的题全错。原 Banner 只统计「本页」且无补救入口，故改为全库统计 + 一键补解析。
   const [unparsed, setUnparsed] = useState(null); // {total, ids, names}
+  const [libProgress, setLibProgress] = useState(null); // {total, done, parsing, queued, pending, failed} 全库解析进度
   const scanUnparsed = useCallback(async () => {
     try {
       const ids = [], names = [];
       let tot = 0;
+      // 全库解析进度（2026-12-10 用户要求页底显示）：顺带统计各状态份数
+      const st = { done: 0, parsing: 0, queued: 0, pending: 0, failed: 0 };
       for (let p = 1; p <= 20; p++) {
         const data = await api.listDocuments(ds.id, p, 100, '');
         const list = Array.isArray(data?.docs) ? data.docs : [];
         tot = Number(data?.total) || list.length;
         for (const d of list) {
-          if (docStatus(d) === 'pending' || (docStatus(d) === 'done' && !d.chunk_count)) {
-            ids.push(d.id); names.push(d.name);
-          }
+          const s = docStatus(d);
+          if (s === 'done' && d.chunk_count) st.done += 1;
+          else if (s === 'done') { st.pending += 1; ids.push(d.id); names.push(d.name); }
+          else if (s === 'parsing') st.parsing += 1;
+          else if (s === 'queued') st.queued += 1;
+          else if (s === 'failed') st.failed += 1;
+          else { st.pending += 1; ids.push(d.id); names.push(d.name); }
         }
         if (ids.length + 1 > 2000 || list.length < 100 || p * 100 >= tot) break;
       }
       setUnparsed({ total: tot, ids, names });
+      setLibProgress({ total: tot, ...st });
     } catch { setUnparsed(null); }
   }, [ds.id]);
 
   useEffect(() => { scanUnparsed(); }, [scanUnparsed, total, activeCount]);
+  // 有解析中/排队中时全库进度也每 5s 刷新（页底进度条跟着动）
+  useEffect(() => {
+    if (!activeCount) return undefined;
+    const t = setInterval(() => { scanUnparsed(); }, 5000);
+    return () => clearInterval(t);
+  }, [activeCount, scanUnparsed]);
 
   return (
     <div>
@@ -788,6 +824,29 @@ export default function DocsTab({ ds }) {
               </tbody>
             </table>
           </div>
+          {/* 页底全库解析进度（2026-12-10 用户要求）：已完成/解析中/排队/未解析/失败 + 进度条 */}
+          {libProgress && libProgress.total > 0 && (
+            <div className="card" style={{ padding: '10px 14px', marginTop: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', fontSize: 12.5 }}>
+                <b>全库解析进度</b>
+                <span style={{ color: 'var(--success)' }}>已完成 {libProgress.done}</span>
+                <span style={{ color: 'var(--primary)' }}>解析中 {libProgress.parsing}</span>
+                <span style={{ color: 'var(--text-2)' }}>排队 {libProgress.queued}</span>
+                <span style={{ color: 'var(--warning, #b45309)' }}>未解析 {libProgress.pending}</span>
+                {libProgress.failed > 0 && <span style={{ color: 'var(--danger)' }}>失败 {libProgress.failed}</span>}
+                <span className="muted">共 {libProgress.total} 份</span>
+                <span style={{ marginLeft: 'auto', fontWeight: 700 }}>
+                  {Math.round((libProgress.done / libProgress.total) * 100)}%
+                </span>
+              </div>
+              <div style={{ height: 6, background: 'var(--bg-2, #e5e7eb)', borderRadius: 3, marginTop: 8, overflow: 'hidden' }}>
+                <div style={{
+                  height: '100%', borderRadius: 3, background: 'var(--success)',
+                  width: `${(libProgress.done / libProgress.total) * 100}%`, transition: 'width .5s',
+                }} />
+              </div>
+            </div>
+          )}
           <Pagination page={page} pageSize={PAGE_SIZE} total={total} onChange={setPage} />
         </>
       )}
