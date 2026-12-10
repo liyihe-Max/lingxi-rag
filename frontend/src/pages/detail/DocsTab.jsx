@@ -394,8 +394,21 @@ export default function DocsTab({ ds }) {
   const parse = async (ids) => {
     showDlNotice(`正在提交 ${ids.length} 份文档解析任务…`);
     try {
-      await api.parseDocuments(ds.id, ids);
-      toast(`已提交 ${ids.length} 份文档解析任务`);
+      // 分批提交（2026-12-10 修：517份一次提交引擎同步处理~195s被nginx掐断502/前端20s超时）。
+      // 每批50份串行提交；单批失败不阻断其余批次，最后汇总报错。
+      const BATCH = 50;
+      const errs = [];
+      for (let i = 0; i < ids.length; i += BATCH) {
+        const chunk = ids.slice(i, i + BATCH);
+        try {
+          await api.parseDocuments(ds.id, chunk);
+        } catch (eb) {
+          errs.push(`第${i / BATCH + 1}批：${eb.message}`);
+        }
+        if (ids.length > BATCH) showDlNotice(`正在提交解析 ${Math.min(i + BATCH, ids.length)}/${ids.length} 份…`);
+      }
+      if (errs.length) toast(`部分批次提交失败（${errs.length}）：${errs[0]}`, 'error');
+      else toast(`已提交 ${ids.length} 份文档解析任务`);
       setSelected((p) => p.filter((id) => !ids.includes(id)));
       await load(page, q, true);
     } catch (e) {

@@ -195,12 +195,14 @@ export function StoreProvider({ children }) {
     }
     if (failed.length) toast(`部分文档解析器设置失败（${failed.length} 份），其余继续：${failed[0]}`, 'error');
     if (okIds.length) {
-      try {
-        await api.parseDocuments(plan.dsId, okIds);
-        toast(`已提交 ${okIds.length} 份文档解析任务`);
-      } catch (e) {
-        toast(`提交解析失败：${e.message}`, 'error');
+      // 分批50份串行提交（2026-12-10：大批一次提交引擎~195s被nginx掐502）
+      const errs = [];
+      for (let i = 0; i < okIds.length; i += 50) {
+        try { await api.parseDocuments(plan.dsId, okIds.slice(i, i + 50)); }
+        catch (e) { errs.push(e.message); }
       }
+      if (errs.length) toast(`部分批次提交失败（${errs.length}）：${errs[0]}`, 'error');
+      else toast(`已提交 ${okIds.length} 份文档解析任务`);
     }
     setParsePlan(null);
     return { ok: okIds.length, failed };

@@ -220,7 +220,8 @@ export const uploadDocuments = (dsId, files, paths = null) => {
 };
 
 export const parseDocuments = (dsId, documentIds) =>
-  request(`/api/v1/datasets/${dsId}/chunks`, { method: 'POST', body: { document_ids: documentIds }, timeout: 20000 });
+  // 超时按份数动态（2026-12-10）：引擎同步建任务约0.4s/份，50份批~20s，留余量60s+0.5s/份
+  request(`/api/v1/datasets/${dsId}/chunks`, { method: 'POST', body: { document_ids: documentIds }, timeout: 60000 + documentIds.length * 500 });
 
 // 停止解析（2026-12-03 实测）：DELETE /chunks 带 delete:false 只停任务不删切片。
 // 引擎对 RUNNING 中的文档拒绝重复提交（"stop it and wait for a terminal state"），
