@@ -192,7 +192,9 @@ function NewTaskModal({ onClose }) {
             const docs = Array.isArray(data?.docs) ? data.docs : [];
             for (const d of docs) {
               const st = docStatus(d);
-              if (st === 'pending' || (st === 'done' && !d.chunk_count)) names.push(d.name);
+              // 空内容（解析完成但0切片=源文件无文本，2026-12-10）不算未解析：
+              // 重解析永远0切片，拦跑分无意义；与知识库页 scanUnparsed 同口径。
+              if (st === 'pending') names.push(d.name);
             }
             if (docs.length < 100 || p * 100 >= (Number(data?.total) || 0)) break;
           }
