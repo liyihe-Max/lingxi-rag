@@ -213,7 +213,10 @@ export const uploadDocuments = (dsId, files, paths = null) => {
     // 文件夹上传：保留相对路径（代理存 doc_id→路径 映射，2026-12-07）
     if (paths && paths[i]) fd.append('paths', paths[i]);
   });
-  return request(`/api/v1/datasets/${dsId}/documents`, { method: 'POST', formData: fd, timeout: 120000 });
+  // 上传超时按文件数动态（2026-12-10 用户拍板）：基础60s + 每份0.5s。
+  // 实测516份/168MB服务端需~136s，固定120s会误报"上传失败"（服务端实际入库成功）。
+  const timeout = 60000 + files.length * 500;
+  return request(`/api/v1/datasets/${dsId}/documents`, { method: 'POST', formData: fd, timeout });
 };
 
 export const parseDocuments = (dsId, documentIds) =>
