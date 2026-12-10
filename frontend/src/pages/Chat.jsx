@@ -9,7 +9,8 @@ import { FB_REASONS, saveFeedback, removeFeedback, getFeedbackByMsg, fbReasonLab
 
 
 // 源文件预览（2026-12-04 用户拍板：溯源弹窗点文件名预览源文件）
-function SourcePreviewModal({ cite, onClose }) {
+// 2026-12-10 导出复用：知识库"空内容"文档点名字直接打开源文件核对
+export function SourcePreviewModal({ cite, onClose }) {
   const { toast } = useStore();
   const [state, setState] = useState({ loading: true });
   const name = cite.document_name || cite.document_keyword || '未知文档';
@@ -57,7 +58,16 @@ function SourcePreviewModal({ cite, onClose }) {
         <pre style={{ maxHeight: '62vh', overflow: 'auto', fontSize: 12.5, lineHeight: 1.7, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 8, padding: 12, margin: 0 }}>{state.text}</pre>
       ) : isOffice ? (
         <div style={{ textAlign: 'center', padding: 24 }}>
-          <p className="muted" style={{ fontSize: 13 }}>Office 格式浏览器无法直接预览，请下载后查看；或关闭本窗查看切片原文。</p>
+          <p className="muted" style={{ fontSize: 13 }}>Office 格式浏览器无法内嵌预览。用本机 Office/WPS 直接打开，或下载后查看。</p>
+          {state.url && (
+            <button className="btn btn-primary" style={{ marginTop: 10 }} onClick={() => {
+              // 新标签打开 blob URL：浏览器按扩展名交给本机 Office/WPS（2026-12-10 用户要求"直接打开源文件"）
+              const w = window.open(state.url, '_blank');
+              if (!w) toast('弹窗被拦截，请改用「下载源文件」', 'error');
+            }}>
+              <Icon name="link" size={13} />用本机 Office 打开
+            </button>
+          )}
         </div>
       ) : (
         <div style={{ textAlign: 'center', padding: 24 }}>

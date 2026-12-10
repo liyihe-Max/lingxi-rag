@@ -4,6 +4,7 @@ import { useStore } from '../../store.jsx';
 import * as api from '../../api.js';
 import { docStatus, isActiveDoc, fmtSize, fmtDateStr, parserLabel, PARSERS, displayName } from '../../lib.js';
 import { Confirm, Pagination, StatusBadge, FileIcon, SearchBox, Banner, Modal, Loading } from '../../ui.jsx';
+import { SourcePreviewModal } from '../Chat.jsx';
 
 const ACCEPT = '.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.txt,.png,.jpg,.jpeg';
 const PAGE_SIZE = 30;
@@ -172,6 +173,7 @@ export default function DocsTab({ ds }) {
   const canAcl = me?.role === 'admin' || me?.role === 'developer';
   const [aclTable, setAclTable] = useState({});
   const [aclEdit, setAclEdit] = useState(null); // doc 对象
+  const [rawPreview, setRawPreview] = useState(null); // 空内容文档源文件预览 cite 对象
   const [aclBatch, setAclBatch] = useState(null); // [docIds] 批量权限
   const loadAcl = useCallback(async () => {
     if (!canAcl) return;
@@ -790,7 +792,20 @@ export default function DocsTab({ ds }) {
                         <div className="file-cell" style={{ paddingLeft: row.depth * 18 }}>
                           <FileIcon name={doc.name} />
                           <div>
-                            <div className="file-name">{doc.name}</div>
+                            {/* 空内容文档（解析完成但0切片）：点名字打开源文件核对（2026-12-10 用户要求） */}
+                            {st === 'done' && !doc.chunk_count && canDownload ? (
+                              <button
+                                className="file-name btn-link"
+                                style={{ padding: 0, textAlign: 'left' }}
+                                title="解析完成但0切片：源文件无文本内容。点击打开源文件核对"
+                                onClick={() => setRawPreview({ dataset_id: ds.id, document_id: doc.id, document_name: doc.name })}
+                              >{doc.name}</button>
+                            ) : (
+                              <div className="file-name">{doc.name}</div>
+                            )}
+                            {st === 'done' && !doc.chunk_count && (
+                              <div className="file-sub muted">空内容 · 点名字打开源文件</div>
+                            )}
                             {st === 'failed' && doc.progress_msg && (
                               <div className="file-sub" style={{ color: 'var(--error)' }}>{String(doc.progress_msg).slice(-120)}</div>
                             )}
@@ -858,6 +873,7 @@ export default function DocsTab({ ds }) {
         </>
       )}
 
+      {rawPreview && <SourcePreviewModal cite={rawPreview} onClose={() => setRawPreview(null)} />}
       {aclEdit && (
         <DocAclModal ds={ds} doc={aclEdit} acl={aclTable[aclEdit.id]} onClose={() => setAclEdit(null)}
           onSaved={() => { setAclEdit(null); loadAcl(); }} />
