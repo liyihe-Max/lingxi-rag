@@ -2977,7 +2977,10 @@ async def _one_retrieval(c, headers, question: str, ds_ids: list, body: dict, us
         "similarity_threshold": float(body.get("similarity_threshold") or 0.1),
         "vector_similarity_weight": float(body.get("vector_similarity_weight") if body.get("vector_similarity_weight") is not None else 0.3),
         "top_k": int(body.get("top_k") or 1024),
-        "highlight": bool(body.get("highlight", True)),
+        # 高亮默认关（2026-12-10 用户拍板）：ES 对 1024 候选回传全文+分词标记是大库检索慢的主因
+        # （500库实测单路 12.8s→0.6s、4路并发 7.2s→0.4s，top8 完全一致零质量损）。
+        # 对齐同事 0.25.1 版默认（highlight 缺省 False）；检索调试台显式传 true 保留标红。
+        "highlight": bool(body.get("highlight", False)),
     }
     if body.get("document_ids"):
         payload["document_ids"] = body["document_ids"]
