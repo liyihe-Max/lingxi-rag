@@ -170,7 +170,7 @@ export function gradeOne(item, answer, refs) {
 // shouldYield(): 返回 true 表示用户正在智能问答等回答，跑分让路（题间等待，不打断已发出的题）
 // enh: 开启增强问答时传 { datasetIds, rewrite, window, rerankId, topN }，
 //      走代理 /rag/answer（增强检索 → 生成），否则走原生会话 streamChat（基线）。
-export async function runEval({ chatId, items, onProgress, signal, gapMs = 800, shouldYield, enh, useCache = false }) {
+export async function runEval({ chatId, items, onProgress, signal, gapMs = 200, shouldYield, enh, useCache = false }) {
   const results = [];
   const yieldWait = async () => {
     // 每 2s 检查一次；用户问答结束立即继续；停止信号可随时中断

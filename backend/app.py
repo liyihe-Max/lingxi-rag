@@ -88,6 +88,11 @@ ANSWER_MODELS = {
     "cloud": "deepseek-ai/DeepSeek-V3.1@sf-baseline@SILICONFLOW",
     "local": "qwen3-8b-nothink@localollama@Ollama",
 }
+# 内网 Ollama 直连地址（2026-12-10 性能修复）：引擎 Ollama 通道默认 num_ctx=2048，
+# 装不下跑分/问答 ~2000+ token 上下文 → 截断+分块 prefill，且与它请求参数不一致时
+# 触发 llama-server 重启（实测 2.3s/次）。直连带 num_ctx4096+num_batch2048 实测 5.9s→1.9s。
+OLLAMA_BASE = os.environ.get("OLLAMA_BASE", "http://127.0.0.1:11434")
+OLLAMA_GEN_OPTIONS = {"num_ctx": 4096, "num_batch": 2048, "temperature": 0.1}
 
 
 def answer_llm_id(eval_call: bool = False) -> str:
@@ -2933,22 +2938,39 @@ async def _rewrite_query(c, headers, question: str, n: int = 3) -> tuple[list[st
     )
     t0 = time.time()
     try:
-        r = await c.post(
-            "/api/v1/chat/completions",
-            json={"model": "model", "llm_id": answer_llm_id(),  # 改写跟随全局回答模型
-                  "messages": [{"role": "user", "content": prompt}],
-                  "stream": False, "temperature": 0.3},
-            headers=headers, timeout=90.0,
-        )
-        ms = int((time.time() - t0) * 1000)
-        if r.status_code != 200:
-            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", ms, ok=False)
-            return [question], f"改写模型返回 {r.status_code}"
-        data = r.json()
-        content = (data.get("data") or {}).get("answer") or ""
-        if not content:
-            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, ms)
+        if answer_llm_id() == ANSWER_MODELS["local"]:
+            # 内网改写也直连 Ollama（2026-12-10）：与生成同参数，避免引擎 2048 通道
+            # 与直连 4096 交替触发 llama-server 重启；改写 prompt 短，num_ctx 2048 足够。
+            async with httpx.AsyncClient(base_url=OLLAMA_BASE, timeout=httpx.Timeout(90.0, connect=10.0),
+                                         trust_env=False) as oc:
+                rr = await oc.post("/api/chat", json={
+                    "model": ANSWER_MODELS["local"].split("@")[0],
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False, "options": {"num_ctx": 2048, "num_batch": 2048, "temperature": 0.3},
+                })
+            ms = int((time.time() - t0) * 1000)
+            if rr.status_code != 200:
+                LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", ms, ok=False)
+                return [question], f"改写模型返回 {rr.status_code}"
+            content = ((rr.json().get("message") or {}).get("content") or "")
+            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, ms)
+        else:
+            r = await c.post(
+                "/api/v1/chat/completions",
+                json={"model": "model", "llm_id": answer_llm_id(),  # 改写跟随全局回答模型
+                      "messages": [{"role": "user", "content": prompt}],
+                      "stream": False, "temperature": 0.3},
+                headers=headers, timeout=90.0,
+            )
+            ms = int((time.time() - t0) * 1000)
+            if r.status_code != 200:
+                LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", ms, ok=False)
+                return [question], f"改写模型返回 {r.status_code}"
+            data = r.json()
+            content = (data.get("data") or {}).get("answer") or ""
+            if not content:
+                content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, ms)
     except Exception as ex:
         LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", int((time.time() - t0) * 1000), ok=False)
         return [question], f"改写失败: {ex}"
@@ -3299,6 +3321,45 @@ async def _retrieve_impl(body: dict):
     }
 
 
+async def _ollama_gen_stream(prompt: str, reference: dict):
+    """内网回答模型直连 Ollama 流式生成（2026-12-10 性能修复）。
+
+    引擎 Ollama 通道默认 num_ctx=2048：跑分/问答上下文 ~2000+ token 装不下 →
+    截断+分块 prefill（实测同 prompt 5.9s vs 直连 4096 1.9s），且参数切换触发
+    llama-server 重启 2.3s。直连带 num_ctx4096+num_batch2048 一次摊开。
+    产出帧与引擎 code/data 累计全文格式一致，前端/跑分零改动。
+    """
+    acc = ""
+    async with httpx.AsyncClient(base_url=OLLAMA_BASE, timeout=httpx.Timeout(300.0, connect=10.0),
+                                 trust_env=False) as oc:
+        req = oc.build_request("POST", "/api/chat", json={
+            "model": ANSWER_MODELS["local"].split("@")[0],
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True, "options": OLLAMA_GEN_OPTIONS,
+        })
+        up = await oc.send(req, stream=True)
+        try:
+            async for ln in up.aiter_lines():
+                if not ln.strip():
+                    continue
+                try:
+                    j = json.loads(ln)
+                except Exception:
+                    continue
+                msg = j.get("message") or {}
+                piece = msg.get("content") or ""
+                if piece:
+                    acc += piece
+                    yield "data:" + json.dumps({"code": 0, "data": {
+                        "answer": acc, "final": False, "queue": 0}}, ensure_ascii=False)
+                if j.get("done"):
+                    yield "data:" + json.dumps({"code": 0, "data": {
+                        "answer": acc, "final": True, "reference": reference}}, ensure_ascii=False)
+                    yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False)
+        finally:
+            await up.aclose()
+
+
 _ENH_SYSTEM = (
     "你是一个专业的中文知识库问答助手。请严格依据下面的知识库内容回答问题，"
     # 2026-12-03 用户要求：不要"依据知识库原文：…解答：…"两段式，直接给答案（与前端 ZH_PROMPT_CONFIG 同口径）
@@ -3425,18 +3486,13 @@ async def rag_answer(request: Request):
                                                                 "reference": reference}}, ensure_ascii=False) + "\n\n"
                 yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
                 return
-            client = _client()
             gen_t0 = time.time()
+            llm_id = answer_llm_id(bool(body.get("eval")))
             try:
-                req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
-                                           json={"model": "model", "llm_id": answer_llm_id(),
-                                                 "stream": True, "temperature": 0.1,
-                                                 "messages": [{"role": "user", "content": prompt}]})
-                up = await client.send(req, stream=True)
-                async for ln in up.aiter_lines():
-                    if ln:
-                        # tee：收集答案全文与最终引用（帧格式 code:0 data.answer 累计全文）
-                        # P2 记账也复用这份收集（无论缓存开关都收）
+                if llm_id == ANSWER_MODELS["local"]:
+                    # 内网模型直连 Ollama（2026-12-10）：绕开引擎 2048 小案板，
+                    # 帧格式转成与引擎一致的 code/data 累计全文，前端零改动。
+                    async for ln in _ollama_gen_stream(prompt, reference):
                         if ln.startswith("data:"):
                             try:
                                 j = json.loads(ln[5:].strip())
@@ -3444,8 +3500,6 @@ async def rag_answer(request: Request):
                                 if isinstance(d, dict):
                                     if isinstance(d.get("answer"), str) and d["answer"]:
                                         sc_acc["answer"] = d["answer"]
-                                    if d.get("reference") is not None:
-                                        sc_acc["ref"] = d["reference"]
                                     if d.get("final"):
                                         sc_acc["done"] = True
                                 elif d is True:
@@ -3453,7 +3507,35 @@ async def rag_answer(request: Request):
                             except Exception:
                                 pass
                         yield ln + "\n\n"
-                await up.aclose()
+                else:
+                    client = _client()
+                    req = client.build_request("POST", "/api/v1/chat/completions", headers=headers,
+                                               json={"model": "model", "llm_id": llm_id,
+                                                     "stream": True, "temperature": 0.1,
+                                                     "messages": [{"role": "user", "content": prompt}]})
+                    up = await client.send(req, stream=True)
+                    async for ln in up.aiter_lines():
+                        if ln:
+                            # tee：收集答案全文与最终引用（帧格式 code:0 data.answer 累计全文）
+                            # P2 记账也复用这份收集（无论缓存开关都收）
+                            if ln.startswith("data:"):
+                                try:
+                                    j = json.loads(ln[5:].strip())
+                                    d = j.get("data")
+                                    if isinstance(d, dict):
+                                        if isinstance(d.get("answer"), str) and d["answer"]:
+                                            sc_acc["answer"] = d["answer"]
+                                        if d.get("reference") is not None:
+                                            sc_acc["ref"] = d["reference"]
+                                        if d.get("final"):
+                                            sc_acc["done"] = True
+                                    elif d is True:
+                                        sc_acc["done"] = True
+                                except Exception:
+                                    pass
+                            yield ln + "\n\n"
+                    await up.aclose()
+                    await client.aclose()
                 LLMLOG.record_estimated("answer", answer_llm_id(), prompt, sc_acc["answer"],
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"],
                                         ok=sc_acc["done"], eval_call=bool(body.get("eval")))
@@ -3463,8 +3545,6 @@ async def rag_answer(request: Request):
                                         int((time.time() - gen_t0) * 1000), uid=request.state.user["id"], ok=False,
                                         eval_call=bool(body.get("eval")))
                 yield "data:" + json.dumps({"code": 500, "message": f"生成失败: {ex}"}, ensure_ascii=False) + "\n\n"
-            finally:
-                await client.aclose()
             # 回填缓存（独立 task：BaseHTTPMiddleware 会在流结束后取消收尾协程，
             # 生成器里直接 await embed 必吃 CancelledError——2026-12-08 实测坑）
             if sc_key is not None and sc_acc["done"] and sc_acc["answer"].strip():
