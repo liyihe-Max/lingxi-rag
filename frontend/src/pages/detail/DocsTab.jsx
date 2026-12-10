@@ -857,14 +857,15 @@ export default function DocsTab({ ds }) {
                 )}
                 {libProgress.failed > 0 && <span style={{ color: 'var(--danger)' }}>失败 {libProgress.failed}</span>}
                 <span className="muted">共 {libProgress.total} 份</span>
+                {/* 进度分母剔除空内容（2026-12-10 用户拍板：空内容无文本不可解析，不算进度缺口） */}
                 <span style={{ marginLeft: 'auto', fontWeight: 700 }}>
-                  {Math.round((libProgress.done / libProgress.total) * 100)}%
+                  {Math.round((libProgress.done / Math.max(1, libProgress.total - (libProgress.empty || 0))) * 100)}%
                 </span>
               </div>
               <div style={{ height: 6, background: 'var(--bg-2, #e5e7eb)', borderRadius: 3, marginTop: 8, overflow: 'hidden' }}>
                 <div style={{
                   height: '100%', borderRadius: 3, background: 'var(--success)',
-                  width: `${(libProgress.done / libProgress.total) * 100}%`, transition: 'width .5s',
+                  width: `${(libProgress.done / Math.max(1, libProgress.total - (libProgress.empty || 0))) * 100}%`, transition: 'width .5s',
                 }} />
               </div>
             </div>
