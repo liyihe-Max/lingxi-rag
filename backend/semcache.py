@@ -225,8 +225,13 @@ def store(question: str, vec: list, fp: str, psig: str,
     ans = str(answer or "").strip()
     if not q or not ans or not vec:
         return False
-    if "未找到相关内容" in ans[:40]:
-        return False  # 拒答不缓存：文档补齐后应能重答
+    # 拒答不缓存：文档补齐/截断修复后应能重答（2026-12-11 扩充变体：
+    # 旧只认"未找到相关内容"，"没有直接提到/没有关于/无法提供"等变体漏网被缓存，
+    # 修复后仍回放旧拒答掩盖新答案）
+    _head = ans[:60]
+    if any(w in _head for w in ("未找到相关内容", "没有直接提到", "没有关于", "无法提供",
+                                "没有提供", "未提及", "没有找到", "没有提到")):
+        return False
     now = time.time()
     with _LOCK:
         # 同键同题去重（更新答案与时间）

@@ -93,6 +93,19 @@ ANSWER_MODELS = {
 # 触发 llama-server 重启（实测 2.3s/次）。直连带 num_ctx4096+num_batch2048 实测 5.9s→1.9s。
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE", "http://127.0.0.1:11434")
 OLLAMA_GEN_OPTIONS = {"num_ctx": 4096, "num_batch": 2048, "temperature": 0.1}
+# 上下文自适应（2026-12-11 修"源文件有答案却答未找到"）：num_ctx 固定 4096 时，
+# top_n=20 的长上下文（~2.9万字≈2万token）被 Ollama 静默截断到 4096，排在后面的
+# 价格切片整段丢失 → 模型答"未找到"。按 prompt 估算 token 选最小够用的 ctx 档，
+# 避免小问题也开大 ctx 拖慢 decode（8192 时 54→33 tok/s 实测）。
+OLLAMA_CTX_LADDER = (4096, 8192, 16384, 32768)
+
+
+def _pick_ctx(prompt: str) -> int:
+    est = int(len(prompt) * 0.7) + 512  # 中文≈0.7 token/字 + 输出余量
+    for c in OLLAMA_CTX_LADDER:
+        if est <= c:
+            return c
+    return OLLAMA_CTX_LADDER[-1]
 
 
 def answer_llm_id(eval_call: bool = False) -> str:
@@ -3330,12 +3343,13 @@ async def _ollama_gen_stream(prompt: str, reference: dict):
     产出帧与引擎 code/data 累计全文格式一致，前端/跑分零改动。
     """
     acc = ""
+    opts = {**OLLAMA_GEN_OPTIONS, "num_ctx": _pick_ctx(prompt)}
     async with httpx.AsyncClient(base_url=OLLAMA_BASE, timeout=httpx.Timeout(300.0, connect=10.0),
                                  trust_env=False) as oc:
         req = oc.build_request("POST", "/api/chat", json={
             "model": ANSWER_MODELS["local"].split("@")[0],
             "messages": [{"role": "user", "content": prompt}],
-            "stream": True, "options": OLLAMA_GEN_OPTIONS,
+            "stream": True, "options": opts,
         })
         up = await oc.send(req, stream=True)
         try:
@@ -3434,7 +3448,7 @@ async def rag_answer(request: Request):
     sc_key = None
     sc_hit = None
     # 跑分缓存开关（2026-12-09 用户要求）：eval 且 use_cache=false → 不查但仍回填（真跑结果供后续命中）
-    _skip_lookup = bool(body.get("eval")) and body.get("use_cache") is False
+    _skip_lookup = body.get("use_cache") is False  # 2026-12-11：use_cache=false 一律不查（含问答页）
     if _SEMCACHE_ON and not (hist_block and not _self_contained(question)):
         sc_key = await _semcache_key(request.state.user, ds_ids, _enh_params(body))
         if sc_key is not None and not _skip_lookup:
@@ -3751,7 +3765,9 @@ async def proxy(path: str, request: Request):
         # 跑分缓存开关（2026-12-09）：eval 且 use_cache=false → 不查但仍回填
         try:
             _jb_nc = json.loads(body) if body else {}
-            _skip_lookup_n = bool(_jb_nc.get("eval")) and _jb_nc.get("use_cache") is False
+            # use_cache=false 一律不查缓存（2026-12-11：此前仅 eval 生效，
+            # 问答页带 use_cache=false 仍命中旧"未找到"缓存回放，修复后答案被旧缓存掩盖）
+            _skip_lookup_n = _jb_nc.get("use_cache") is False
         except Exception:
             _skip_lookup_n = False
         if _SEMCACHE_ON and ds_ids:
@@ -3852,6 +3868,11 @@ async def proxy(path: str, request: Request):
             except Exception:
                 _eval_flag = False
             sc_tee = _native_tee_factory(sc_q, sc_key, uid=u["id"], prompt=sc_q, eval_call=_eval_flag)
+            # 内网模型原生长上下文改道（2026-12-11 修"源文件有答案却答未找到"）：
+            # 引擎 Ollama 通道 num_ctx=2048，top_n=20 的 ~2万字上下文被静默截断，
+            # 排在后面的价格/答案切片整段丢失。改道代理检索+直连 Ollama（ctx 自适应），
+            # 与增强链路同口径；公网模型仍透传引擎。
+            _native_local = (answer_llm_id(_eval_flag) == ANSWER_MODELS["local"])
             async def queued_streamer():
                 client = _client()
                 up = None
@@ -3861,6 +3882,39 @@ async def proxy(path: str, request: Request):
                             yield _sse_queue_frame(ahead)
                             continue
                         yield _sse_queue_frame(0)
+                        if _native_local:
+                            _cfg = _CHAT_CFG_CACHE.get(chat_id) or await _chat_full_cfg(chat_id) or {}
+                            _tn = max(1, min(30, int(_cfg.get("top_n") or 20)))
+                            retr = await _retrieve_impl({"question": sc_q, "dataset_ids": ds_ids,
+                                                         "page_size": _tn, "top_n": _tn,
+                                                         "similarity_threshold": _cfg.get("similarity_threshold") or 0,
+                                                         "vector_similarity_weight": 1 - float(_cfg.get("keywords_similarity_weight") or 0.7),
+                                                         "rerank_id": _cfg.get("rerank_id") or None,
+                                                         "_acl_uid": u["id"]})
+                            chunks = retr.get("chunks") or []
+                            feed = [c for c in chunks if not c.get("merged_into")][:_tn]
+                            reference = {"chunks": [
+                                {"id": c.get("id"), "content": str(c.get("content") or "")[:600],
+                                 "document_id": c.get("document_id"), "document_name": c.get("document_keyword"),
+                                 "dataset_id": c.get("dataset_id"), "similarity": c.get("similarity"),
+                                 "positions": c.get("positions")} for c in feed],
+                                "doc_aggs": retr.get("doc_aggs") or []}
+                            yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
+                                                                            "queue": 0, "reference": reference}}, ensure_ascii=False) + "\n\n"
+                            if not feed:
+                                _ans = "知识库中未找到相关内容"
+                                yield "data:" + json.dumps({"code": 0, "data": {"answer": _ans, "final": True,
+                                                                                "reference": reference}}, ensure_ascii=False) + "\n\n"
+                                yield "data:" + json.dumps({"code": 0, "data": True}, ensure_ascii=False) + "\n\n"
+                                break  # 出锁循环走统一收尾回填（return 会跳过回填）
+                            know = "\n\n".join(f"[ID:{i}] （来源：{c.get('document_keyword') or '未知文档'}）\n{str(c.get('content') or '')[:2500]}"
+                                               for i, c in enumerate(feed))
+                            prompt = f"{_ENH_SYSTEM}\n以下是知识库内容：\n{know}\n以上是知识库内容。\n\n问题：{sc_q}"
+                            async for ln in _ollama_gen_stream(prompt, reference):
+                                if sc_tee is not None:
+                                    await sc_tee[0](ln.encode() + b"\n\n")
+                                yield ln + "\n\n"
+                            break  # 出锁循环走统一收尾回填
                         req = client.build_request(request.method, url, headers=fwd_headers, content=body)
                         up = await client.send(req, stream=True)
                         async for chunk in up.aiter_raw():
