@@ -2949,57 +2949,72 @@ async def _rewrite_query(c, headers, question: str, n: int = 3) -> tuple[list[st
         "6. 全部用简体中文（专有名词可保留原文）。\n\n"
         f"用户问题：{question}"
     )
-    t0 = time.time()
-    try:
+    # 2026-12-11 稳改写：temperature 0.3→0.1（实测 0.3 时约 1/4 概率把 3 条合并成 1 行
+    # → 融合 4 路变 2 路 → 边缘切片落榜拒答）；解析不足 n 条时自动补采一次兜底。
+    async def _call(temp: float) -> str:
         if answer_llm_id() == ANSWER_MODELS["local"]:
-            # 内网改写也直连 Ollama（2026-12-10）：与生成同参数，避免引擎 2048 通道
-            # 与直连 4096 交替触发 llama-server 重启；改写 prompt 短，num_ctx 2048 足够。
+            # 内网改写直连 Ollama（2026-12-10）：避免引擎 2048 通道与直连 4096 交替
+            # 触发 llama-server 重启；改写 prompt 短，num_ctx 2048 足够。
             async with httpx.AsyncClient(base_url=OLLAMA_BASE, timeout=httpx.Timeout(90.0, connect=10.0),
                                          trust_env=False) as oc:
                 rr = await oc.post("/api/chat", json={
                     "model": ANSWER_MODELS["local"].split("@")[0],
                     "messages": [{"role": "user", "content": prompt}],
-                    "stream": False, "options": {"num_ctx": 2048, "num_batch": 2048, "temperature": 0.3},
+                    "stream": False, "options": {"num_ctx": 2048, "num_batch": 2048, "temperature": temp},
                 })
-            ms = int((time.time() - t0) * 1000)
             if rr.status_code != 200:
-                LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", ms, ok=False)
-                return [question], f"改写模型返回 {rr.status_code}"
-            content = ((rr.json().get("message") or {}).get("content") or "")
-            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, ms)
-        else:
-            r = await c.post(
-                "/api/v1/chat/completions",
-                json={"model": "model", "llm_id": answer_llm_id(),  # 改写跟随全局回答模型
-                      "messages": [{"role": "user", "content": prompt}],
-                      "stream": False, "temperature": 0.3},
-                headers=headers, timeout=90.0,
-            )
-            ms = int((time.time() - t0) * 1000)
-            if r.status_code != 200:
-                LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", ms, ok=False)
-                return [question], f"改写模型返回 {r.status_code}"
-            data = r.json()
-            content = (data.get("data") or {}).get("answer") or ""
-            if not content:
-                content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, ms)
+                raise RuntimeError(f"改写模型返回 {rr.status_code}")
+            return ((rr.json().get("message") or {}).get("content") or "")
+        r = await c.post(
+            "/api/v1/chat/completions",
+            json={"model": "model", "llm_id": answer_llm_id(),  # 改写跟随全局回答模型
+                  "messages": [{"role": "user", "content": prompt}],
+                  "stream": False, "temperature": temp},
+            headers=headers, timeout=90.0,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"改写模型返回 {r.status_code}")
+        data = r.json()
+        content = (data.get("data") or {}).get("answer") or ""
+        if not content:
+            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return content
+
+    def _parse(content: str) -> list[str]:
+        seen, qs = {question.strip()}, [question.strip()]
+        for ln in str(content).splitlines():
+            q = ln.strip().lstrip("0123456789.、)）-• ").strip().strip('"“”')
+            if not q or len(q) < 4 or len(q) > 200:
+                continue
+            if q in seen:
+                continue
+            seen.add(q)
+            qs.append(q)
+            if len(qs) >= n + 1:
+                break
+        return qs[: n + 1]
+
+    t0 = time.time()
+    try:
+        content = await _call(0.1)
+        LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, content, int((time.time() - t0) * 1000))
     except Exception as ex:
         LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, "", int((time.time() - t0) * 1000), ok=False)
         return [question], f"改写失败: {ex}"
-
-    seen, qs = {question.strip()}, [question.strip()]
-    for ln in str(content).splitlines():
-        q = ln.strip().lstrip("0123456789.、)）-• ").strip().strip('"“”')
-        if not q or len(q) < 4 or len(q) > 200:
-            continue
-        if q in seen:
-            continue
-        seen.add(q)
-        qs.append(q)
-        if len(qs) >= n + 1:
-            break
-    return qs[: n + 1], None
+    qs = _parse(content)
+    if len(qs) < n + 1:
+        # 补采一次（换温度 0.4 增加多样性），合并去重；仍不足则按现有路数走（不阻断）
+        t1 = time.time()
+        try:
+            more = await _call(0.4)
+            LLMLOG.record_estimated("rewrite", answer_llm_id(), prompt, more, int((time.time() - t1) * 1000))
+            seen = set(qs)
+            for q in _parse(more)[1:]:
+                if q not in seen and len(qs) < n + 1:
+                    seen.add(q); qs.append(q)
+        except Exception:
+            pass  # 补采失败静默：已有路数保底
+    return qs, None
 
 
 async def _one_retrieval(c, headers, question: str, ds_ids: list, body: dict, use_rerank: bool):
