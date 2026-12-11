@@ -421,11 +421,21 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
           {!msg.streaming && !msg.error && (
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
-              <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s
-                {(msg.meta?.queueMs || 0) >= 500 && (
-                  <span className="muted" style={{ marginLeft: 4 }} title="回答耗时不含排队；此处补记排队等待">（含排队 {Math.round((msg.meta.queueMs) / 100) / 10} s）</span>
-                )}
-              </span>
+              {(msg.meta?.cached || ((msg.meta?.ms || 0) > 0 && (msg.meta.ms < 500))) ? (
+                // 缓存回放（2026-12-11 用户拍板）：命中后仅几十毫秒即返回，
+                // 展示秒数会显示成 0 s 误导用户 → 只标命中，不给时间。
+                // 兜底条件 ms<500：改动前的存量历史消息 meta 无 cached 标记，
+                // 但真跑不可能 0.5s 出完答案，按回放展示（否则刷新后仍是 0 s）。
+                <span title="该问题此前已问过，直接回放上次答案，未重新检索与生成">
+                  <Icon name="bolt" size={12} style={{ verticalAlign: -2 }} /> 缓存命中
+                </span>
+              ) : (
+                <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s
+                  {(msg.meta?.queueMs || 0) >= 500 && (
+                    <span className="muted" style={{ marginLeft: 4 }} title="回答耗时不含排队；此处补记排队等待">（含排队 {Math.round((msg.meta.queueMs) / 100) / 10} s）</span>
+                  )}
+                </span>
+              )}
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
               {canFeedback && (

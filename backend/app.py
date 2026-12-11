@@ -817,10 +817,12 @@ def _sse_sc_native(entry: dict):
     if not isinstance(reference, dict):
         reference = {"chunks": reference or [], "doc_aggs": []}
     yield _sse_queue_frame(0)
-    yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False,
+    # cache: True 供前端区分「回放」与「真跑」（2026-12-11：回放仅几十毫秒，
+    # 若按回答耗时展示会显示 0s 误导用户）
+    yield "data:" + json.dumps({"code": 0, "data": {"answer": "", "final": False, "cache": True,
                                                     "reference": reference}}, ensure_ascii=False) + "\n\n"
     yield "data:" + json.dumps({"code": 0, "message": "success",
-                                "data": {"answer": entry.get("answer") or "", "final": True}},
+                                "data": {"answer": entry.get("answer") or "", "final": True, "cache": True}},
                                ensure_ascii=False) + "\n\n"
     yield "data:" + json.dumps({"code": 0, "message": "success", "data": True}, ensure_ascii=False) + "\n\n"
 

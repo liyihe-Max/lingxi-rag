@@ -458,6 +458,9 @@ export async function streamChat(chatId, question, onEvent, signal, timeout = 20
               reference: Array.isArray(ref) ? ref.map((c) => ({ ...c, document_name: c.document_name || c.document_keyword })) : null,
               cumulative: true,
               queue: typeof d.queue === 'number' ? d.queue : null,
+              // 缓存回放标记（2026-12-11）：代理回放帧带 cache:true，
+              // 前端据此显示「缓存命中」而不是把毫秒级的回放耗时当成回答耗时
+              cache: d.cache === true ? true : null,
             });
             continue;
           }

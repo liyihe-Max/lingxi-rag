@@ -352,7 +352,7 @@ export function StoreProvider({ children }) {
       patchMsg(chatId, aiId, (m) => (m.streaming && !m.content ? { ...m, progress: prog } : m));
     }, 120);
     try {
-      const onEv = ({ delta, cumulative, finalContent, reference, enh: enhMeta, queue }) => {
+      const onEv = ({ delta, cumulative, finalContent, reference, enh: enhMeta, queue, cache }) => {
         if (queue != null) {
           // 排队时不累计耗时（否则等待时间全算进回答耗时）；轮到后只重计一次
           // （bug 修复：增强链路每帧都带 queue:0，原先每帧重置 genT0 导致耗时只剩最后一帧间隔）
@@ -375,6 +375,12 @@ export function StoreProvider({ children }) {
         }
         if (enhMeta) {
           patchMsg(chatId, aiId, (m) => ({ ...m, enhMeta }));
+        }
+        // 缓存回放标记（2026-12-11）：原生链路看 cache，增强链路看 enh.cache.hit。
+        // 回放只有几十毫秒，不代表真实回答耗时 → 气泡改显「缓存命中」，不显示秒数。
+        const isCached = cache === true || enhMeta?.cache?.hit === true;
+        if (isCached) {
+          patchMsg(chatId, aiId, (m) => ({ ...m, meta: { ...m.meta, cached: true } }));
         }
         if (finalContent != null) {
           acc = finalContent; // 最终全文覆盖，防止拼接口吃字
