@@ -36,7 +36,7 @@ export const LLM_ID = 'deepseek-ai/DeepSeek-V3.1@sf-baseline@SILICONFLOW';
 export const RERANK_ID = 'bge-reranker-v2-m3@localrerank@Xinference';
 
 // 参数调优最终结论（实测依据），默认值照抄
-export const CHAT_DEFAULTS = { top_n: 20, similarity_threshold: 0, keywords_similarity_weight: 0.7 };
+export const CHAT_DEFAULTS = { top_n: 8, similarity_threshold: 0, keywords_similarity_weight: 0.7 }; // 2026-12-11 用户拍板：问答默认 top_n=8 与评测同口径（20 的长上下文 prefill 慢且 borderline 题口径不一）
 
 // 中文提示词：RAGFlow 默认 system 是英文（"answer in detail"），会导致回答夹英文。
 // 新建会话一律带上这份中文配置（存量 6 个会话已通过 API 同步更新）。

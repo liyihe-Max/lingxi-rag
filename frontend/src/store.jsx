@@ -357,11 +357,16 @@ export function StoreProvider({ children }) {
           // 排队时不累计耗时（否则等待时间全算进回答耗时）；轮到后只重计一次
           // （bug 修复：增强链路每帧都带 queue:0，原先每帧重置 genT0 导致耗时只剩最后一帧间隔）
           if (queue > 0) {
-            patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: queue, queuedAt: performance.now() }));
+            // 排队起点记一次（2026-12-11 耗时口径补全）：queueStart 不随帧刷新
+            patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: queue, queueStart: m.queueStart || performance.now() }));
             return;
           }
           if (genT0 === t0) genT0 = performance.now();
-          patchMsg(chatId, aiId, (m) => ({ ...m, queueAhead: 0 }));
+          patchMsg(chatId, aiId, (m) => ({
+            ...m, queueAhead: 0,
+            // 轮到帧结算排队等待 = 现在 - 排队起点（含首帧前代理拿锁等待近似）
+            meta: { ...m.meta, queueMs: m.queueStart ? Math.round(performance.now() - m.queueStart) : (m.meta?.queueMs || 0) },
+          }));
         }
         if (reference) {
           refs = reference;

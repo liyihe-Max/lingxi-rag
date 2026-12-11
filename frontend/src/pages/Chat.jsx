@@ -160,7 +160,7 @@ function RenameSessionModal({ session, onClose }) {
   const canEditParams = role === 'admin' || role === 'developer' || role === 'editor';
   const [name, setName] = useState(String(session.name || '').replace(/-chat$/, ''));
   const [ids, setIds] = useState(session.dataset_ids || []);
-  const [topN, setTopN] = useState(session.top_n ?? 20);
+  const [topN, setTopN] = useState(session.top_n ?? CHAT_DEFAULTS.top_n);
   const [threshold, setThreshold] = useState(session.similarity_threshold ?? 0);
   const [busy, setBusy] = useState(false);
   const toggleDs = (id) => setIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
@@ -172,7 +172,7 @@ function RenameSessionModal({ session, onClose }) {
       if (canEditParams) {
         const old = [...(session.dataset_ids || [])].sort().join(',');
         if ([...ids].sort().join(',') !== old) patch.dataset_ids = ids;
-        if (topN !== (session.top_n ?? 20)) patch.top_n = topN;
+        if (topN !== (session.top_n ?? CHAT_DEFAULTS.top_n)) patch.top_n = topN;
         if (threshold !== (session.similarity_threshold ?? 0)) patch.similarity_threshold = threshold;
       }
       await updateSession(session.id, patch);
@@ -206,7 +206,7 @@ function RenameSessionModal({ session, onClose }) {
             </div>
           </Field>
           <div className="field-row">
-            <Field label="top_n" hint="实测推荐 20">
+            <Field label="top_n" hint="默认 8（与评测同口径）；广召回可调 20，但长上下文更慢">
               <input className="input" type="number" min={1} max={100} value={topN} onChange={(e) => setTopN(Math.max(1, Math.min(100, Number(e.target.value) || 20)))} />
             </Field>
             <Field label={`相似度阈值：${Number(threshold).toFixed(2)}`} hint="实测推荐 0，表示不过滤">
@@ -421,7 +421,11 @@ function AiMessage({ msg, question, sessionLabel, onCite, onRetry }) {
           {!msg.streaming && !msg.error && (
             <div className="msg-foot">
               <span><Icon name="layers" size={12} style={{ verticalAlign: -2 }} /> 命中 {refs.length} 个切片</span>
-              <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s</span>
+              <span><Icon name="clock" size={12} style={{ verticalAlign: -2 }} /> {Math.round((msg.meta?.ms || 0) / 100) / 10} s
+                {(msg.meta?.queueMs || 0) >= 500 && (
+                  <span className="muted" style={{ marginLeft: 4 }} title="回答耗时不含排队；此处补记排队等待">（含排队 {Math.round((msg.meta.queueMs) / 100) / 10} s）</span>
+                )}
+              </span>
               {msg.stopped && <span className="badge badge-amber">已停止生成</span>}
               {msg.notFound && <span className="badge badge-amber">未找到 · 拒绝编造</span>}
               {canFeedback && (
@@ -707,7 +711,7 @@ export default function ChatPage() {
           {/* 检索参数（top_n/阈值）仅管理员可见（2026-12-04 用户拍板） */}
           {session && isAdmin && (
             <span className="muted" style={{ fontSize: 12 }}>
-              {(session.dataset_ids || []).length} 个知识库 · top_n {session.top_n ?? 20} · 阈值 {Number(session.similarity_threshold ?? 0).toFixed(2)}
+              {(session.dataset_ids || []).length} 个知识库 · top_n {session.top_n ?? CHAT_DEFAULTS.top_n} · 阈值 {Number(session.similarity_threshold ?? 0).toFixed(2)}
             </span>
           )}
           {session && !isAdmin && (
