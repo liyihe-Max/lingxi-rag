@@ -24,7 +24,9 @@
 
 https://github.com/user-attachments/assets/f4668a59-f1ec-4740-ae61-933333d9915a
 
-> **原画画质**：上方内嵌播放器为适配 GitHub 附件 10MB 上限的压缩版（1600×900，进度条可任意拖动）。追求最佳清晰度请看 **[▶ 原画完整版（83MB，在线播放原片）](https://github.com/liyihe-Max/lingxi-rag/blob/main/docs/demo/lingxi-rag-full-demo.mp4)**。
+> **原画画质**：上方内嵌播放器为适配网页秒开与流畅拖动优化的版本（1600×900，进度条随点随跳）。追求原片画质可用：
+> - **[▶ 打开原画在线播放（83MB，新页面播放原片，拖动加载稍慢）](https://github.com/user-attachments/assets/baaca104-cee3-4ab0-b2e2-d8f9625fa439)**
+> - **[⬇ 下载原画 MP4 本地观看（83MB，本地播放画质无损、拖动最快）](https://github.com/liyihe-Max/lingxi-rag/blob/main/docs/demo/lingxi-rag-full-demo.mp4)**（打开后点页面上的 Download / View raw 下载）
 
 | 时间 | 内容 |
 |---|---|
